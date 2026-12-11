@@ -1,0 +1,23 @@
+// AELibrary/Darwin/Core/IO/File
+// Thin, allocation-free wrappers over the Darwin runtime surface.  The
+// runtime module (Darwin/Platform/darwin.ae) owns the libSystem import table.
+
+func File/Open(path: ptr<UInt8>, flags: Int32, mode: Int32) : Int32 {
+    return Runtime/Open(path, flags, mode)
+}
+
+func File/Read(fd: Int32, buffer: ptr<UInt8>, count: UInt64) : Int64 {
+    return Runtime/Read(fd, buffer, count)
+}
+
+func File/Write(fd: Int32, buffer: ptr<UInt8>, count: UInt64) : Int64 {
+    return Runtime/Write(fd, buffer, count)
+}
+
+func File/Close(fd: Int32) : Int32 {
+    return Runtime/Close(fd)
+}
+
+func File/Seek(fd: Int32, offset: Int64, whence: Int32) : Int64 {
+    return Runtime/Seek(fd, offset, whence)
+}

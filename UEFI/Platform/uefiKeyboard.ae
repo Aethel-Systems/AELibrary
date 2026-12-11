@@ -1,0 +1,67 @@
+// ============================================================================
+// Aethelium UEFI Keyboard Input Library - uefiKeyboard.ae
+// 工业级、零运行时开销、高度精简的键盘交互接口
+// ============================================================================
+
+func Kbd/Reset(sys/table: ptr<EFI/SYSTEM/TABLE>, verify: Bool) : UInt64 {
+    let con/in: UInt64 = Io/ConI(sys/table)
+    if con/in == 0 {
+        return EFI/NOT/READY
+    }
+    let reset/fn: UInt64 = Mem/LoadU64(con/in)
+    if reset/fn == 0 {
+        return EFI/NOT/READY
+    }
+    var v: UInt64 = 0
+    if verify {
+        v = 1
+    }
+    return Abi/Call2(reset/fn, con/in, v)
+}
+
+func Kbd/ReadK(sys/table: ptr<EFI/SYSTEM/TABLE>, key/out: ptr<EFI/INPUT/KEY>) : UInt64 {
+    let con/in: UInt64 = Io/ConI(sys/table)
+    if con/in == 0 {
+        return EFI/NOT/READY
+    }
+    let read/key/fn: UInt64 = Mem/LoadU64(con/in + 0x08)
+    if read/key/fn == 0 {
+        return EFI/NOT/READY
+    }
+    return Abi/Call2(read/key/fn, con/in, cast<UInt64>(key/out))
+}
+
+func Kbd/WaitK(sys/table: ptr<EFI/SYSTEM/TABLE>) : UInt64 {
+    let con/in: UInt64 = Io/ConI(sys/table)
+    if con/in == 0 {
+        return EFI/NOT/READY
+    }
+    let event: UInt64 = Mem/LoadU64(con/in + 0x10)
+    if event == 0 {
+        return EFI/NOT/READY
+    }
+    
+    let bs: ptr<EFI/BOOT/SERVICES> = Sys/BootS(sys/table)
+    let wait/for/event/fn: UInt64 = bs\wait/for/event
+    if wait/for/event/fn == 0 {
+        return EFI/NOT/READY
+    }
+    
+    var index: UInt64 = 0
+    let event/ptr: UInt64 = cast<UInt64>(&event)
+    let index/ptr: UInt64 = cast<UInt64>(&index)
+    
+    return Abi/Call3(wait/for/event/fn, 1, event/ptr, index/ptr)
+}
+
+func Kbd/ClearB(sys/table: ptr<EFI/SYSTEM/TABLE>) {
+    var key: EFI/INPUT/KEY
+    var count: UInt32 = 0
+    while count < 100 {
+        let st: UInt64 = Kbd/ReadK(sys/table, &key as ptr<EFI/INPUT/KEY>)
+        if st != EFI/SUCCESS {
+            break
+        }
+        count = count + 1
+    }
+}

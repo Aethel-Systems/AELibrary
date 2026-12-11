@@ -1,38 +1,47 @@
 // ============================================================================
 // Aethelium UEFI GUI Dashboard - main.ae
-// 工业级高帧率实时遥测仪表盘
+// 工业级高帧率实时遥测仪表盘（含 BIOS Setup 经典指针与完整硬件交互引擎）
 // ============================================================================
 
 @entry
 @gate(type: \efi)
 func efi/main(image/handle: ptr<Void>, sys/table: ptr<EFI/SYSTEM/TABLE>) : UInt64 {
-    // 1. 禁用 UEFI Watchdog（避免系统在 5 分钟后因无活动被固件复位）
+    // 1. 禁用 UEFI Watchdog
     Sys/DisableW(sys/table)
 
     // 2. 定位 UEFI 硬件图形输出协议 (GOP)
     let gop: UInt64 = Gop/Locate(sys/table)
     if gop == 0 {
-        return Sys/Halt(sys/table, 0x51) // GOP 未找到时抛出硬件异常代码
+        return Sys/Halt(sys/table, 0x51)
     }
 
-    // 3. 初始化双缓冲区（将渲染数据完全隔离在离屏 Buffer 中以防闪烁）
+    // 3. 初始化双缓冲区
     var back: AER/BACK/BUFFER
     if !Gfx/BufI(&back, gop, sys/table) {
         return Sys/Halt(sys/table, 0x52)
     }
 
-    // 4. 定义高清晰度工业 UI 文本样式（16色无阴影单色高反差）
+    // 4. 初始化鼠标上下文与硬件接口
+    var mse/ctx: MSE/CONTEXT
+    Mse/InitCT(&mse/ctx as ptr<MSE/CONTEXT>, back\width as Int32, back\height as Int32, 12, 19)
+
+    let pointer/proto: UInt64 = Mse/Locate(sys/table)
+    if pointer/proto != 0 {
+        Mse/Reset(pointer/proto, false)
+    }
+
+    // 5. 定义 UI 文本样式
     var title/style: AER/TEXT/STYLE
-    title/style\color = 0xFFFFFFFF  // 亮白
+    title/style\color = 0xFFFFFFFF  
     title/style\glow/color = 0x00000000
     title/style\shadow/color = 0x00000000
     title/style\glow/alpha = 0
     title/style\shadow/alpha = 0
-    title/style\scale = 2           // 双倍放大用于标题
+    title/style\scale = 2           
     title/style\tracking = 1
 
     var label/style: AER/TEXT/STYLE
-    label/style\color = 0xFF8FB9E8  // 经典天蓝
+    label/style\color = 0xFF8FB9E8  
     label/style\glow/color = 0x00000000
     label/style\shadow/color = 0x00000000
     label/style\glow/alpha = 0
@@ -41,7 +50,7 @@ func efi/main(image/handle: ptr<Void>, sys/table: ptr<EFI/SYSTEM/TABLE>) : UInt6
     label/style\tracking = 1
 
     var warning/style: AER/TEXT/STYLE
-    warning/style\color = 0xFFE7A3A0  // 橙红色，用于醒目通知
+    warning/style\color = 0xFFE7A3A0  
     warning/style\glow/color = 0x00000000
     warning/style\shadow/color = 0x00000000
     warning/style\glow/alpha = 0
@@ -56,83 +65,122 @@ func efi/main(image/handle: ptr<Void>, sys/table: ptr<EFI/SYSTEM/TABLE>) : UInt6
     var ticks: UInt64 = 0
     var loop/active: Bool = true
 
-    /* === 提前构建静态区域（避免大面积循环重绘） === */
+    var old/x: UInt32 = mse/ctx\x as UInt32
+    var old/y: UInt32 = mse/ctx\y as UInt32
+
     var whole/screen: AER/RECT
     Gfx/RectS(&whole/screen as ptr<AER/RECT>, 0, 0, back\width, back\height)
 
-    fprintf(stderr, "[FIRMWARE-UI] Launching UI Loop...\n")
+    // =========================================================================
+    // === 关键优化：静态 UI 元素在循环启动前全屏初始化绘制一次 ===
+    // =========================================================================
+    Gfx/FillR(&back, &whole/screen as ptr<AER/RECT>, 0xFF0C1218)
+
+    // 绘制标题栏
+    var title/rect: AER/RECT
+    Gfx/RectS(&title/rect as ptr<AER/RECT>, 0, 0, back\width, 42)
+    Gfx/FillR(&back, &title/rect as ptr<AER/RECT>, 0xFF3A6EA5)
+    Gfx/DrawL(&back, 18, 12, 68, 65, 83, 72, 66, 79, 65, 82, 68, 0, 9, &title/style as ptr<AER/TEXT/STYLE>) // "DASHBOARD"
+
+    // 绘制内存卡片静态标签
+    Gfx/DrawL(&back, 50, 100, 77, 69, 77, 79, 82, 89, 0, 0, 0, 0, 6, &label/style as ptr<AER/TEXT/STYLE>) // "MEMORY"
+    Gfx/DrawL(&back, 50, 130, 85, 83, 69, 68, 0, 0, 0, 0, 0, 0, 4, &label/style as ptr<AER/TEXT/STYLE>)   // "USED:"
+    Gfx/DrawL(&back, 50, 160, 84, 79, 84, 65, 76, 0, 0, 0, 0, 0, 5, &label/style as ptr<AER/TEXT/STYLE>)   // "TOTAL:"
+
+    // 绘制时间卡片静态标签
+    Gfx/DrawL(&back, 450, 100, 84, 73, 77, 69, 0, 0, 0, 0, 0, 0, 4, &label/style as ptr<AER/TEXT/STYLE>)  // "TIME"
+
+    // 绘制底部提示
+    Gfx/DrawL(&back, 50, back\height - 40, 80, 82, 69, 83, 83, 32, 69, 83, 67, 0, 9, &warning/style as ptr<AER/TEXT/STYLE>)
+
+    // 首次绘制鼠标
+    Gfx/DrawCursor(&back, old/x, old/y)
+
+    // 全屏首次刷写 VRAM
+    Gfx/FlushR(&back, &whole/screen as ptr<AER/RECT>)
 
     loop {
         if !loop/active {
             break
         }
 
-        /* 1. 采集当前系统时钟与内存分配状态 */
-        if Time/Get(sys/table, &time/now as ptr<EFI/TIME>) == 0 {
-            /* 采集成功 */
+        /* 1. 每 30 帧（约 0.5 秒）才触发一次 RTC 硬件时钟与动态卡片重绘，彻底避免 I/O 阻塞 */
+        if (ticks % 30) == 0 {
+            if Time/Get(sys/table, &time/now as ptr<EFI/TIME>) == 0 {
+                // 仅刷新时间数值区域 (局部脏矩形: x=450, y=130, w=150, h=30)
+                var time/rect: AER/RECT
+                Gfx/RectS(&time/rect as ptr<AER/RECT>, 450, 130, 150, 30)
+                Gfx/FillR(&back, &time/rect as ptr<AER/RECT>, 0xFF0C1218)
+
+                Gfx/DrawT(&back, 450, 130, time/now\hour as UInt32, &title/style as ptr<AER/TEXT/STYLE>)
+                Gfx/DrawGL(&back, 475, 130, 58, 0xFFFFFFFF, 1, 255) // ":"
+                Gfx/DrawT(&back, 490, 130, time/now\minute as UInt32, &title/style as ptr<AER/TEXT/STYLE>)
+                Gfx/DrawGL(&back, 515, 130, 58, 0xFFFFFFFF, 1, 255) // ":"
+                Gfx/DrawT(&back, 530, 130, time/now\second as UInt32, &title/style as ptr<AER/TEXT/STYLE>)
+
+                Gfx/FlushR(&back, &time/rect as ptr<AER/RECT>)
+            }
         }
-        
-        /* 为避免高频 I/O 导致卡顿，每 64 帧触发一次物理内存页重读 */
-        if (ticks & 63) == 0 {
+
+        /* 2. 每 120 帧（约 2 秒）触发一次物理内存页重读 */
+        if (ticks % 120) == 0 {
             Mem/QueryM(sys/table, &total/mb as ptr<UInt32>, &used/mb as ptr<UInt32>)
+
+            // 仅刷新内存数值区域 (局部脏矩形: x=150, y=130, w=180, h=60)
+            var mem/rect: AER/RECT
+            Gfx/RectS(&mem/rect as ptr<AER/RECT>, 150, 130, 180, 60)
+            Gfx/FillR(&back, &mem/rect as ptr<AER/RECT>, 0xFF0C1218)
+
+            Gfx/DrawU(&back, 150, 130, used/mb, 1, &title/style as ptr<AER/TEXT/STYLE>)
+            Gfx/DrawU(&back, 150, 160, total/mb, 1, &title/style as ptr<AER/TEXT/STYLE>)
+
+            Gfx/FlushR(&back, &mem/rect as ptr<AER/RECT>)
         }
 
-        /* 2. 擦除画布并填充主色调 (深海蓝 0xFF0C1218) */
-        Gfx/FillR(&back, &whole/screen as ptr<AER/RECT>, 0xFF0C1218)
+        /* 3. 非阻塞轮询硬件鼠标位移 */
+        Mse/Poll(pointer/proto, &mse/ctx as ptr<MSE/CONTEXT>)
 
-        /* 3. 绘制标题栏（亮白底板 + 暗青文字） */
-        var title/rect: AER/RECT
-        Gfx/RectS(&title/rect as ptr<AER/RECT>, 0, 0, back\width, 42)
-        Gfx/FillR(&back, &title/rect as ptr<AER/RECT>, 0xFF3A6EA5)
-        
-        Gfx/DrawL(&back, 18, 12, 68, 65, 83, 72, 66, 79, 65, 82, 68, 0, 9, &title/style as ptr<AER/TEXT/STYLE>) // "DASHBOARD"
+        let cur/x: UInt32 = mse/ctx\x as UInt32
+        let cur/y: UInt32 = mse/ctx\y as UInt32
 
-        /* 4. 渲染内存监控卡片 */
-        // "MEMORY"
-        Gfx/DrawL(&back, 50, 100, 77, 69, 77, 79, 82, 89, 0, 0, 0, 0, 6, &label/style as ptr<AER/TEXT/STYLE>)
-        // "USED:"
-        Gfx/DrawL(&back, 50, 130, 85, 83, 69, 68, 0, 0, 0, 0, 0, 0, 4, &label/style as ptr<AER/TEXT/STYLE>)
-        Gfx/DrawU(&back, 150, 130, used/mb, 1, &title/style as ptr<AER/TEXT/STYLE>)
-        // "TOTAL:"
-        Gfx/DrawL(&back, 50, 160, 84, 79, 84, 65, 76, 0, 0, 0, 0, 0, 5, &label/style as ptr<AER/TEXT/STYLE>)
-        Gfx/DrawU(&back, 150, 160, total/mb, 1, &title/style as ptr<AER/TEXT/STYLE>)
+        // =========================================================================
+        // === 关键优化：鼠标脏矩形擦除与局部刷写 (每帧只需传输 352 像素数据) ===
+        // =========================================================================
+        if cur/x != old/x || cur/y != old/y {
+            // A. 擦除上一帧旧光标区域 (16x22 矩形)
+            var old/cursor/rect: AER/RECT
+            Gfx/RectS(&old/cursor/rect as ptr<AER/RECT>, old/x, old/y, 16, 22)
+            Gfx/FillR(&back, &old/cursor/rect as ptr<AER/RECT>, 0xFF0C1218)
+            Gfx/FlushR(&back, &old/cursor/rect as ptr<AER/RECT>)
 
-        /* 5. 渲染实时硬件时间卡片 */
-        // "TIME"
-        Gfx/DrawL(&back, 450, 100, 84, 73, 77, 69, 0, 0, 0, 0, 0, 0, 4, &label/style as ptr<AER/TEXT/STYLE>)
-        // 绘制 HH:MM:SS
-        Gfx/DrawT(&back, 450, 130, time/now\hour as UInt32, &title/style as ptr<AER/TEXT/STYLE>)
-        Gfx/DrawGL(&back, 475, 130, 58, 0xFFFFFFFF, 1, 255) // 冒号 ":"
-        Gfx/DrawT(&back, 490, 130, time/now\minute as UInt32, &title/style as ptr<AER/TEXT/STYLE>)
-        Gfx/DrawGL(&back, 515, 130, 58, 0xFFFFFFFF, 1, 255) // 冒号 ":"
-        Gfx/DrawT(&back, 530, 130, time/now\second as UInt32, &title/style as ptr<AER/TEXT/STYLE>)
+            // B. 绘制新光标并同步新区域显存
+            Gfx/DrawCursor(&back, cur/x, cur/y)
+            var new/cursor/rect: AER/RECT
+            Gfx/RectS(&new/cursor/rect as ptr<AER/RECT>, cur/x, cur/y, 16, 22)
+            Gfx/FlushR(&back, &new/cursor/rect as ptr<AER/RECT>)
 
-        /* 6. 绘制尾部控制台指南 */
-        // "PRESS ESC TO RET FIRMWARE"
-        Gfx/DrawL(&back, 50, back\height - 40, 80, 82, 69, 83, 83, 32, 69, 83, 67, 0, 9, &warning/style as ptr<AER/TEXT/STYLE>)
+            // C. 更新旧坐标记录
+            old/x = cur/x
+            old/y = cur/y
+        }
 
-        /* 7. 双缓冲同步：将渲染好的离屏 Buffer 整体刷写至物理显存 */
-        Gfx/FlushR(&back, &whole/screen as ptr<AER/RECT>)
-
-        /* 8. 非阻塞键盘轮询 */
+        /* 4. 非阻塞键盘轮询 */
         var key: EFI/INPUT/KEY
         if Io/ReadK(sys/table, &key) == 0 {
-            /* 如果按下了 Esc 键（ScanCode 0x17，即 23） */
             if key\scan/code == 23 || key\unicode/char == 27 {
                 loop/active = false
             }
         }
 
-        /* 9. 精确帧率节拍控制（限制每帧循环大约 16ms，合 60 帧） */
+        /* 5. 精确 60FPS 节拍控制 (16ms) */
         Sys/Stall(sys/table, 16000)
         ticks = ticks + 1
     }
 
-    /* 清理屏幕，关闭并安全退出 */
+    // 清屏退出
     Gfx/FillR(&back, &whole/screen as ptr<AER/RECT>, 0x00000000)
     Gfx/FlushR(&back, &whole/screen as ptr<AER/RECT>)
 
-    /* 物理退还缓存池以防泄露 */
     if back\base != 0 && back\base != back\frame/buffer {
         Mem/FreeP(sys/table, back\base)
     }

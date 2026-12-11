@@ -2,7 +2,12 @@
 
 **This repository is written entirely in the Aethelium (.ae) language and contains no other programming languages.**
 
-AELibrary is a multi-platform core fundamental library designed specifically for the Aethelium compiler (`aethelc`). It currently provides low-level logic implementation and development scaffolding for both **Windows** (based on dependency-free Native API calls) and **UEFI** (bare-metal firmware environment) platforms.
+AELibrary is the **first-class core library of the Aethelium language**.  It
+currently provides the portable core (`Core/`), native Darwin (`Darwin/`),
+native Windows (`Windows/`, dependency-free Native API), UEFI (`UEFI/`) and a
+minimal Linux contract (`Linux/`).  Target runtimes, ABI profiles and binary
+blueprints live here too; the compiler keeps only the mechanisms that consume
+them.
 
 These library files participate in the compilation process directly as source code, ensuring that the final generated programs (such as Windows EXE or UEFI EFI firmware) remain independent, lightweight, and free from the need for additional dynamic link libraries (DLLs).
 
@@ -29,6 +34,12 @@ Strictly follows Aethelium's naming conventions:
 
 ```
 AELibrary/
+├── Library.aecf                  # package manifest: targets/runtime/ABI/format
+├── Core/                         # PortableCore: memory/string/error/collections
+├── Darwin/                       # macOS native runtime + IO/memory surface
+├── Linux/                        # Linux contract constants (small by design)
+├── ABI/                          # .aecb ABI profiles (Darwin/Linux)
+├── Formats/                      # .aecb binary blueprints (ELF arm64 today)
 ├── UEFI/                         # UEFI firmware environment related libraries
 │   ├── Gfx/                      # Low-level GOP video memory operations and bitmap font rendering
 │   ├── Platform/                 # UEFI System Table, Boot/Runtime Services adaptation
@@ -49,7 +60,14 @@ AELibrary/
 ## Integration and Usage Guide
 
 ### 1. Preparation
-Add the `lib:yes` parameter to your aecf configuration file, or download/clone this repository locally and add its path to your system environment variables (e.g., `AELibraryPATH`) to reference it during compilation.
+AELibrary is the language core, not an optional "extra".  Either export
+`AELibraryPATH` (the compiler also discovers a sibling `AELibrary/` checkout)
+or use the AECF `lib:yes` route.  `--lib` continues to weave library sources
+directly into the compilation unit; unused declarations are removed by DCE.
+
+The package manifest `Library.aecf` maps each target to its runtime module,
+ABI profile and format blueprint.  The compiler resolves those paths and does
+not hard-code `darwin.ae`, `darwin-arm64.aecb` or `elf-arm64.aecb`.
 
 ---
 

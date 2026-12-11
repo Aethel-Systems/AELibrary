@@ -94,7 +94,7 @@ func Gfx/ColorBC(dst: UInt32, src: UInt32, alpha: UInt32) : UInt32 {
     let inv/alpha: UInt32 = ALPHA/MAX - alpha
     let numer: UInt64 = ((src as UInt64) * (alpha as UInt64)) + ((dst as UInt64) * (inv/alpha as UInt64)) + 127
     let alpha/max/u64: UInt64 = ALPHA/MAX as UInt64
-    return cast<UInt32>(numer / alpha/max/u64)
+    return cast<UInt32>(numer ÷ alpha/max/u64)
 }
 
 func Gfx/ColorB(dst: UInt32, src: UInt32, alpha: UInt32) : UInt32 {
@@ -134,36 +134,50 @@ func Gfx/PixelB(back: ptr<AER/BACK/BUFFER>, x: UInt32, y: UInt32, color: UInt32,
     Gfx/PixelS(back, x, y, Gfx/ColorB(base, color, alpha))
 }
 
+// Gfx/uefiGfx.ae
+
 func Gfx/FillR(back: ptr<AER/BACK/BUFFER>, rect: ptr<AER/RECT>, color: UInt32) {
+    let base: UInt64 = back\base
+    let stride: UInt64 = back\stride as UInt64
     let yy: UInt32 = 0
     while yy < rect\h {
-        let py: UInt32 = rect\y + yy
-        let xx: UInt32 = 0
-        while xx < rect\w {
-            let px: UInt32 = rect\x + xx
-            if px < back\width && py < back\height {
-                Gfx/PixelS(back, px, py, color)
+        let py: UInt64 = (rect\y + yy) as UInt64
+        if py < (back\height as UInt64) {
+            let row/pixels: ptr<UInt32> = cast<ptr<UInt32>>(base + (py * stride * 4))
+            let xx: UInt32 = 0
+            while xx < rect\w {
+                let px: UInt32 = rect\x + xx
+                if px < back\width {
+                    row/pixels[px] = color
+                }
+                xx = xx + 1
             }
-            xx = xx + 1
         }
         yy = yy + 1
     }
 }
 
 func Gfx/FlushR(back: ptr<AER/BACK/BUFFER>, rect: ptr<AER/RECT>) {
-    let src: ptr<UInt32> = cast<ptr<UInt32>>(back\base)
-    let dst: ptr<UInt32> = cast<ptr<UInt32>>(back\frame/buffer)
+    let src/base: UInt64 = back\base
+    let dst/base: UInt64 = back\frame/buffer
+    let stride: UInt64 = back\stride as UInt64
+
     let yy: UInt32 = 0
     while yy < rect\h {
-        let py: UInt32 = rect\y + yy
-        let xx: UInt32 = 0
-        while xx < rect\w {
-            let px: UInt32 = rect\x + xx
-            if px < back\width && py < back\height {
-                let idx: UInt64 = (py as UInt64) * (back\stride as UInt64) + (px as UInt64)
-                dst[idx] = src[idx]
+        let py: UInt64 = (rect\y + yy) as UInt64
+        if py < (back\height as UInt64) {
+            let row/off: UInt64 = py * stride * 4
+            let src/row: ptr<UInt32> = cast<ptr<UInt32>>(src/base + row/off)
+            let dst/row: ptr<UInt32> = cast<ptr<UInt32>>(dst/base + row/off)
+
+            let xx: UInt32 = 0
+            while xx < rect\w {
+                let px: UInt32 = rect\x + xx
+                if px < back\width {
+                    dst/row[px] = src/row[px]
+                }
+                xx = xx + 1
             }
-            xx = xx + 1
         }
         yy = yy + 1
     }
@@ -188,5 +202,61 @@ func Gfx/AlphaM(alpha: UInt32, factor: UInt32) : UInt32 {
     }
     let numer: UInt64 = ((alpha as UInt64) * (factor as UInt64)) + 127
     let alpha/max/u64: UInt64 = ALPHA/MAX as UInt64
-    return cast<UInt32>(numer / alpha/max/u64)
+    return cast<UInt32>(numer ÷ alpha/max/u64)
+}
+
+// ============================================================================
+// 经典 BIOS Setup 工业级箭头光标 (12x19 Bitmap 编码)
+// 0: 透明, 1: 纯黑外边框 (0xFF000000), 2: 纯白内填充 (0xFFFFFFFF)
+// ============================================================================
+// ============================================================================
+// 沿中轴线斜向倾斜 + 高对比黑包边 + 加长版经典箭头光标 (12x19 Bitmap)
+// 0: 透明, 1: 纯黑加粗外边框 (0xFF000000), 2: 纯白内填充 (0xFFFFFFFF)
+// ============================================================================
+
+func Gfx/CursorRow(row: UInt32) : UInt32 {
+    // 2-bit per pixel 打包编码 (12 像素/行, 00=透明, 01=黑框, 10=白芯)
+    if row == 0  { return 0x00000001 } // 1,0,0,0,0,0,0,0,0,0,0,0 (顶点黑边)
+    if row == 1  { return 0x00000005 } // 1,1,0,0,0,0,0,0,0,0,0,0
+    if row == 2  { return 0x00000019 } // 1,2,1,0,0,0,0,0,0,0,0,0
+    if row == 3  { return 0x00000069 } // 1,2,2,1,0,0,0,0,0,0,0,0
+    if row == 4  { return 0x000001A9 } // 1,2,2,2,1,0,0,0,0,0,0,0
+    if row == 5  { return 0x000006A9 } // 1,2,2,2,2,1,0,0,0,0,0,0
+    if row == 6  { return 0x00001AA9 } // 1,2,2,2,2,2,1,0,0,0,0,0
+    if row == 7  { return 0x00006AA9 } // 1,2,2,2,2,2,2,1,0,0,0,0
+    if row == 8  { return 0x0001AAA9 } // 1,2,2,2,2,2,2,2,1,0,0,0
+    if row == 9  { return 0x0006AAA9 } // 1,2,2,2,2,2,2,2,2,1,0,0
+    if row == 10 { return 0x001AAAA9 } // 1,2,2,2,2,2,2,2,2,2,1,0
+    if row == 11 { return 0x00556AA9 } // 1,2,2,2,2,2,2,1,1,1,1,1 (倒钩黑边切线)
+    if row == 12 { return 0x000069A9 } // 1,2,2,1, 2,2,1, 0,0,0,0 (尾巴沿中轴线斜向45°伸出)
+    if row == 13 { return 0x00006919 } // 1,2,1,0, 1,2,2,1, 0,0,0,0
+    if row == 14 { return 0x0001A405 } // 1,1,0,0, 0,1,2,2,1, 0,0,0
+    if row == 15 { return 0x0001A400 } // 0,0,0,0, 0,1,2,2,1, 0,0,0 (斜向加长)
+    if row == 16 { return 0x00069000 } // 0,0,0,0, 0,0,1,2,2,1, 0,0 (斜向加长)
+    if row == 17 { return 0x00069000 } // 0,0,0,0, 0,0,1,2,2,1, 0,0 (斜向加长)
+    if row == 18 { return 0x00054000 } // 0,0,0,0, 0,0,0,1,1,1, 0,0 (尾巴尖端立体黑边封口)
+    return 0
+}
+
+func Gfx/DrawCursor(back: ptr<AER/BACK/BUFFER>, cur/x: UInt32, cur/y: UInt32) {
+    let row: UInt32 = 0
+    while row < 19 {
+        let mask: UInt32 = Gfx/CursorRow(row)
+        let col: UInt32 = 0
+        while col < 12 {
+            let pixel/type: UInt32 = (mask >> (col * 2)) & 0x3
+            let px: UInt32 = cur/x + col
+            let py: UInt32 = cur/y + row
+
+            if pixel/type == 1 {
+                // 1 -> 高对比度纯黑外轮廓
+                Gfx/PixelS(back, px, py, 0xFF000000)
+            } else if pixel/type == 2 {
+                // 2 -> 亮白核心填充
+                Gfx/PixelS(back, px, py, 0xFFFFFFFF)
+            }
+            col = col + 1
+        }
+        row = row + 1
+    }
 }

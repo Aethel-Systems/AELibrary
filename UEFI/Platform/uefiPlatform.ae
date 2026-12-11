@@ -485,8 +485,7 @@ func Mem/QueryM(sys/table: ptr<EFI/SYSTEM/TABLE>, total/mb/out: ptr<UInt32>, use
 
     Mem/FreeP(sys/table, map/buffer)
 
-    // 4096 / 1048576 = 1 / 256. 因此 pages / 256 即可得到 MB.
-    // 依然使用步进法绕开变量除法语法
+    // 4096  ÷  1048576 = 1  ÷  256. 因此 pages  ÷  256 即可得到 MB.
     let t/pages: UInt64 = total/pages
     let u/pages: UInt64 = total/pages - free/pages
     let t/mb: UInt64 = 0

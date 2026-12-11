@@ -1,0 +1,19 @@
+// AELibrary/Darwin/Core/Memory/Allocator
+// Darwin allocation facade; the weaver resolves libSystem malloc/free.
+
+func Mem/Alloc(size: UInt64) : ptr<UInt8> {
+    return Runtime/Alloc(size)
+}
+
+func Mem/Free(pointer: ptr<UInt8>) : Void {
+    Runtime/Free(pointer)
+}
+
+func Mem/Map(length: UInt64, protection: Int32) : ptr<UInt8> {
+    return Runtime/Map(nil, length, protection,
+                       Runtime/Map/Private | Runtime/Map/Anonymous, -1, 0)
+}
+
+func Mem/Unmap(address: ptr<UInt8>, length: UInt64) : Int32 {
+    return Runtime/Unmap(address, length)
+}

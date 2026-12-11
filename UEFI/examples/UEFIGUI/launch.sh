@@ -12,10 +12,8 @@ EFI_APP="BOOTX64.EFI"
 DISK_IMG="esp.img"
 
 aethelc main.ae \
-        "$UEFI_LIB_DIR/Gfx/uefiFont.ae" \
-        "$UEFI_LIB_DIR/Gfx/uefiGfx.ae" \
-        "$UEFI_LIB_DIR/Platform/uefiPlatform.ae" \
-        --format efi \
+        --lib UEFI \
+        --format pe \
         -o "$EFI_APP"
 
 # 创建一个 128MB 的 ESP 镜像
@@ -33,4 +31,4 @@ mcopy -i esp.img BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 
 echo "✅ esp.img 创建完成，BOOTX64.EFI 已复制到 EFI/BOOT/"
 
-qemu-system-x86_64 -drive if=pflash,format=raw,readonly=on,file=/opt/homebrew/share/qemu/edk2-x86_64-code.fd -drive format=raw,file=esp.img -net none -m 512M -serial stdio
+qemu-system-x86_64 -drive if=pflash,format=raw,readonly=on,file=/opt/homebrew/share/qemu/edk2-x86_64-code.fd -drive format=raw,file=esp.img -net none -m 512M -debugcon stdio -device usb-mouse -usb

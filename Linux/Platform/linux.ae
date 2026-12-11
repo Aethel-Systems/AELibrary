@@ -1,0 +1,14 @@
+// AELibrary/Linux/Platform/linux
+// Linux keeps the small surface: ABI-driven write/exit live in the compiler's
+// AECB runtime profile.  Values below are the native Linux open(2) contract.
+
+const Linux/Open/ReadOnly:  Int32 = 0
+const Linux/Open/WriteOnly: Int32 = 1
+const Linux/Open/ReadWrite: Int32 = 2
+const Linux/Open/Create:    Int32 = 0x0040
+const Linux/Open/Truncate:  Int32 = 0x0200
+const Linux/Open/Append:    Int32 = 0x0400
+
+const Linux/Seek/Set:  Int32 = 0
+const Linux/Seek/Cur:  Int32 = 1
+const Linux/Seek/End:  Int32 = 2

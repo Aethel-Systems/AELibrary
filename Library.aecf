@@ -1,0 +1,19 @@
+> [Package]
+[Name]: [AELibrary]
+[Version]: [1.0]
+
+> [Target/Darwin]
+[Runtime]: [Darwin/Platform/darwin.ae]
+[ABI]: [ABI/darwin-arm64.aecb]
+[Format]: [Formats/elf-arm64.aecb]
+
+> [Target/Linux]
+[Runtime]: [Linux/Platform/linux.ae]
+[ABI]: [ABI/linux-arm64.aecb]
+[Format]: [Formats/elf-arm64.aecb]
+
+> [Target/Windows]
+[Runtime]: [Windows/Core/IO/winABI.ae]
+
+> [Target/UEFI]
+[Runtime]: [UEFI/Platform/uefiPlatform.ae]

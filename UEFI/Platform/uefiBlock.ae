@@ -1,0 +1,491 @@
+/*
+ * =========================================================================
+ * AELibrary · UEFI Platform · 裸块设备（EFI_BLOCK_IO_PROTOCOL）
+ * Aethelium Native Implementation
+ * =========================================================================
+ *
+ * 权威依据：
+ *   - UEFI 2.x 规范 13.9 EFI_BLOCK_IO_PROTOCOL / EFI_BLOCK_IO_MEDIA
+ *   - AethelOS/docs/AEFS-LAYOUT.md §1（物理几何）、§3.1（引导期读取顺序）
+ *
+ * 设计纪律（与 uefiPlatform.ae 完全一致）：
+ *   - 一切固件调用走 Abi/CallN 裸函数指针 + hardware{} reg<> 装参；
+ *   - 绝不静默：任何非 0 EFI_STATUS、非 2 的幂的设备块大小、越界 LBA
+ *     都返回明确错误码，不做"尽力而为"的降级；
+ *   - 本文件只**新增**符号，不修改 uefiPlatform.ae / uefiGfx.ae / uefiFont.ae
+ *     的任何既有签名或行为。
+ *
+ * 为什么 Abi/Call6 在本文件而不是 uefiPlatform.ae：
+ *   EFI_BOOT_SERVICES.LoadImage 是 6 参数调用（UEFI x64 下第 5、6 个参数
+ *   走 [rsp+0x20]/[rsp+0x28]），既有 Call2/Call3/Call5 无法表达。
+ *   为了不触碰 uefiPlatform.ae 的既有行为，Call6 与块设备放在同一新文件里。
+ *
+ * 【落点说明】本副本位于工作区的 AELibrary 镜像目录。由于本会话的写入范围
+ * 被限制在 /Users/jyld/Documents/GitHub/AethelOSDEV 之内，无法直接写入
+ * /Users/jyld/Documents/GitHub/AELibrary。安装方式见交付说明：
+ *   cp AELibrary/UEFI/Platform/uefiBlock.ae \
+ *      /Users/jyld/Documents/GitHub/AELibrary/UEFI/Platform/uefiBlock.ae
+ * 在安装之前，AethelOS 的 stage1 构建目标会自动把本文件注入构建期库镜像。
+ *
+ * 命名规范遵守 AethelOS 术语禁令：无 inode/mount/driver/fd/process/task 等。
+ */
+
+const EFI/SUCCESS: UInt64 = 0
+const EFI/INVALID/PARAMETER: UInt64 = 0x8000000000000002
+const EFI/UNSUPPORTED: UInt64 = 0x8000000000000003
+const EFI/BAD/BUFFER/SIZE: UInt64 = 0x8000000000000004
+const EFI/DEVICE/ERROR: UInt64 = 0x8000000000000007
+const EFI/WRITE/PROTECTED: UInt64 = 0x8000000000000008
+const EFI/OUT/OF/RESOURCES: UInt64 = 0x8000000000000009
+const EFI/NO/MEDIA: UInt64 = 0x800000000000000C
+const EFI/NOT/FOUND: UInt64 = 0x800000000000000E
+
+/* EFI_BLOCK_IO_PROTOCOL（UEFI 规范顺序，64 位对齐） */
+const BIP/OFF/REVISION: UInt64 = 0x00
+const BIP/OFF/MEDIA: UInt64 = 0x08
+const BIP/OFF/RESET: UInt64 = 0x10
+const BIP/OFF/READ: UInt64 = 0x18
+const BIP/OFF/WRITE: UInt64 = 0x20
+const BIP/OFF/FLUSH: UInt64 = 0x28
+
+/* EFI_BLOCK_IO_MEDIA（UEFI 规范顺序） */
+const BIM/OFF/MEDIA/ID: UInt64 = 0x00
+const BIM/OFF/REMOVABLE: UInt64 = 0x04
+const BIM/OFF/PRESENT: UInt64 = 0x05
+const BIM/OFF/LOGICAL/PARTITION: UInt64 = 0x06
+const BIM/OFF/READ/ONLY: UInt64 = 0x07
+const BIM/OFF/WRITE/CACHING: UInt64 = 0x08
+const BIM/OFF/BLOCK/SIZE: UInt64 = 0x0C
+const BIM/OFF/IO/ALIGN: UInt64 = 0x10
+const BIM/OFF/LAST/BLOCK: UInt64 = 0x18
+
+/* 本实现支持的最大**设备逻辑块**字节数。
+ * 依据：AEFS 文件系统块 = 4096（AEFS-LAYOUT.md §2.2），设备逻辑块只可能
+ * 更小（512/1024/2048/4096）或为 4096 的整数倍。为避免在无动态内存的
+ * 字节级封装里按设备块大小开辟无界缓冲，本实现显式拒绝大于 4096 的设备块，
+ * 返回 EFI_UNSUPPORTED 而不是静默截断。 */
+const BLOCK/MAX/DEVICE/BLOCK: UInt64 = 4096
+
+/* 最近一次 Block/Init 记录的固件系统表；Block/Locate 的显式前置条件。 */
+var Block/g/sys/table: UInt64 = 0
+
+/* 显式掩码的标量读取。
+ * 原因（实测）：Aethelium 当前对 UInt8/UInt16/UInt32 的返回值不做位宽截断，
+ * RAX 的高位会带出相邻字节（例如 Media->BlockSize=512 读成
+ * 0x0000000800000200，其中高 32 位是紧随其后的 IoAlign=8）。
+ * 因此本模块所有窄宽度读取一律先提升到 UInt64 再掩码，绝不依赖隐式截断。 */
+func Block/LdU8(addr: UInt64) : UInt8 {
+    let p: ptr<UInt8> = cast<ptr<UInt8>>(addr)
+    let v: UInt64 = (p[0] as UInt64) & 0xFF
+    return v as UInt8
+}
+
+func Block/LdU16(addr: UInt64) : UInt16 {
+    let p: ptr<UInt16> = cast<ptr<UInt16>>(addr)
+    let v: UInt64 = (p[0] as UInt64) & 0xFFFF
+    return v as UInt16
+}
+
+func Block/Rd32(addr: UInt64) : UInt32 {
+    let p: ptr<UInt32> = cast<ptr<UInt32>>(addr)
+    let v: UInt64 = (p[0] as UInt64) & 0xFFFFFFFF
+    return v as UInt32
+}
+
+/* -------------------------------------------------------------------------
+ * Abi/Call6 —— 6 参数固件调用（LoadImage 等）
+ * 第 5、6 参数按 UEFI x64 调用约定落在 [rsp+0x20] / [rsp+0x28]。
+ * ------------------------------------------------------------------------- */
+hardware func Abi/Call6(target: UInt64, a0: UInt64, a1: UInt64, a2: UInt64,
+                        a3: UInt64, a4: UInt64, a5: UInt64): UInt64 {
+    hardware {
+        var rax: reg<"rax", UInt64>
+        var rcx: reg<"rcx", UInt64>
+        var rdx: reg<"rdx", UInt64>
+        var r8:  reg<"r8",  UInt64>
+        var r9:  reg<"r9",  UInt64>
+        var rsp: reg<"rsp", UInt64>
+        var r10: reg<"r10", UInt64>
+        var r11: reg<"r11", UInt64>
+
+        let old/sp: UInt64 = rsp
+        let work/sp: UInt64 = old/sp - 80
+        let final/sp: UInt64 = work/sp - (work/sp % 16)
+
+        let arg5/slot: ptr<UInt64> = cast<ptr<UInt64>>(final/sp + 32)
+        arg5/slot[0] = a4
+        let arg6/slot: ptr<UInt64> = cast<ptr<UInt64>>(final/sp + 40)
+        arg6/slot[0] = a5
+
+        r11 = final/sp
+        r10 = target
+        rcx = a0
+        rdx = a1
+        r8  = a2
+        r9  = a3
+
+        rsp = r11
+        rax = r10
+        hardware\isa\call()
+
+        r10 = rax
+        rsp = old/sp
+
+        let ret/val: UInt64 = r10
+        return ret/val
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * 协议身份
+ * ------------------------------------------------------------------------- */
+
+/* EFI_BLOCK_IO_PROTOCOL_GUID = 964E5B21-6459-11D2-8E39-00A0C969723B */
+func Block/GuidB(out: ptr<EFI/GUID>) {
+    let raw: ptr<UInt8> = cast<ptr<UInt8>>(out)
+    raw[0] = 0x21
+    raw[1] = 0x5B
+    raw[2] = 0x4E
+    raw[3] = 0x96
+    raw[4] = 0x59
+    raw[5] = 0x64
+    raw[6] = 0xD2
+    raw[7] = 0x11
+    raw[8] = 0x8E
+    raw[9] = 0x39
+    raw[10] = 0x00
+    raw[11] = 0xA0
+    raw[12] = 0xC9
+    raw[13] = 0x69
+    raw[14] = 0x72
+    raw[15] = 0x3B
+}
+
+/* 记录固件系统表；此后 Block/Locate 才可用。 */
+func Block/Init(sys/table: ptr<EFI/SYSTEM/TABLE>) {
+    Block/g/sys/table = cast<UInt64>(sys/table)
+}
+
+/* -------------------------------------------------------------------------
+ * 定位
+ * ------------------------------------------------------------------------- */
+
+/* 在**指定句柄**上取块设备协议（引导期首选：LoadedImage->DeviceHandle）。
+ * 返回 EFI_STATUS；成功时 *out/protocol 为协议指针。 */
+func Block/Attach(sys/table: ptr<EFI/SYSTEM/TABLE>, device/handle: UInt64,
+                  out/protocol: ptr<UInt64>) : UInt64 {
+    if sys/table == 0 || device/handle == 0 || out/protocol == 0 {
+        return EFI/INVALID/PARAMETER
+    }
+    let bs: ptr<EFI/BOOT/SERVICES> = Sys/BootS(sys/table)
+    let bs/base: UInt64 = cast<UInt64>(bs)
+    let handle/protocol/fn: UInt64 = Mem/LoadU64(bs/base + BS/OFFSET/HANDLE/PROTOCOL)
+    if handle/protocol/fn == 0 {
+        return EFI/UNSUPPORTED
+    }
+    var guid: EFI/GUID
+    Block/GuidB(&guid as ptr<EFI/GUID>)
+    var proto: UInt64 = 0
+    let st: UInt64 = Abi/Call3(handle/protocol/fn, device/handle,
+                               cast<UInt64>(&guid), cast<UInt64>(&proto))
+    if st != EFI/SUCCESS {
+        return st
+    }
+    if proto == 0 {
+        return EFI/NOT/FOUND
+    }
+    out/protocol[0] = proto
+    return EFI/SUCCESS
+}
+
+/* 定位**第一个可用块设备**并把协议指针写入 *out/protocol。
+ * 前置条件：先调用 Block/Init(sys/table)。
+ * 选择口径（保守）：优先 MediaPresent != 0 且 LogicalPartition == 0
+ * （整盘，而非分区视图），否则退回第一个可取到协议的句柄。
+ * 返回 EFI_STATUS；句柄数组用后即归还（FreePool），不泄漏。 */
+func Block/Locate(out/protocol: ptr<UInt64>) : UInt64 {
+    if out/protocol == 0 {
+        return EFI/INVALID/PARAMETER
+    }
+    if Block/g/sys/table == 0 {
+        return EFI/INVALID/PARAMETER
+    }
+    let sys/table: ptr<EFI/SYSTEM/TABLE> = cast<ptr<EFI/SYSTEM/TABLE>>(Block/g/sys/table)
+    let bs: ptr<EFI/BOOT/SERVICES> = Sys/BootS(sys/table)
+    let bs/base: UInt64 = cast<UInt64>(bs)
+    let locate/handle/buffer/fn: UInt64 = Mem/LoadU64(bs/base + BS/OFFSET/LOCATE/HANDLE/BUFFER)
+    let handle/protocol/fn: UInt64 = Mem/LoadU64(bs/base + BS/OFFSET/HANDLE/PROTOCOL)
+    let free/pool/fn: UInt64 = Mem/LoadU64(bs/base + BS/OFFSET/FREE/POOL)
+
+    if locate/handle/buffer/fn == 0 || handle/protocol/fn == 0 {
+        return EFI/UNSUPPORTED
+    }
+
+    var guid: EFI/GUID
+    Block/GuidB(&guid as ptr<EFI/GUID>)
+    var count: UInt64 = 0
+    var buffer: UInt64 = 0
+    let st: UInt64 = Abi/Call5(locate/handle/buffer/fn, EFI/LOCATE/BY/PROTOCOL,
+                               cast<UInt64>(&guid), 0,
+                               cast<UInt64>(&count), cast<UInt64>(&buffer))
+    if st != EFI/SUCCESS || count == 0 || buffer == 0 {
+        if buffer != 0 && free/pool/fn != 0 {
+            Abi/Call2(free/pool/fn, buffer, 0)
+        }
+        return EFI/NOT/FOUND
+    }
+
+    var chosen: UInt64 = 0
+    var fallback: UInt64 = 0
+    var i: UInt64 = 0
+    while i < count {
+        let handle: UInt64 = Mem/LoadU64(buffer + i * 8)
+        var proto: UInt64 = 0
+        let st2: UInt64 = Abi/Call3(handle/protocol/fn, handle,
+                                    cast<UInt64>(&guid), cast<UInt64>(&proto))
+        if st2 == EFI/SUCCESS && proto != 0 {
+            if fallback == 0 {
+                fallback = proto
+            }
+            let media: UInt64 = Mem/LoadU64(proto + BIP/OFF/MEDIA)
+            if media != 0 {
+                let present: UInt8 = Block/LdU8(media + BIM/OFF/PRESENT)
+                let logical: UInt8 = Block/LdU8(media + BIM/OFF/LOGICAL/PARTITION)
+                if present != 0 && logical == 0 {
+                    chosen = proto
+                    break
+                }
+            }
+        }
+        i = i + 1
+    }
+    if chosen == 0 {
+        chosen = fallback
+    }
+    if buffer != 0 && free/pool/fn != 0 {
+        Abi/Call2(free/pool/fn, buffer, 0)
+    }
+    if chosen == 0 {
+        return EFI/NOT/FOUND
+    }
+    out/protocol[0] = chosen
+    return EFI/SUCCESS
+}
+
+/* -------------------------------------------------------------------------
+ * 介质描述（只读访问器）
+ * ------------------------------------------------------------------------- */
+
+func Block/Media(proto: UInt64) : UInt64 {
+    if proto == 0 {
+        return 0
+    }
+    return Mem/LoadU64(proto + BIP/OFF/MEDIA)
+}
+
+func Block/MediaId(proto: UInt64) : UInt32 {
+    let media: UInt64 = Block/Media(proto)
+    if media == 0 {
+        return 0
+    }
+    return Block/Rd32(media + BIM/OFF/MEDIA/ID)
+}
+
+func Block/LastLba(proto: UInt64) : UInt64 {
+    let media: UInt64 = Block/Media(proto)
+    if media == 0 {
+        return 0
+    }
+    return Mem/LoadU64(media + BIM/OFF/LAST/BLOCK)
+}
+
+func Block/BlockSize(proto: UInt64) : UInt32 {
+    let media: UInt64 = Block/Media(proto)
+    if media == 0 {
+        return 0
+    }
+    return Block/Rd32(media + BIM/OFF/BLOCK/SIZE)
+}
+
+func Block/IoAlign(proto: UInt64) : UInt32 {
+    let media: UInt64 = Block/Media(proto)
+    if media == 0 {
+        return 0
+    }
+    return Block/Rd32(media + BIM/OFF/IO/ALIGN)
+}
+
+func Block/ReadOnly(proto: UInt64) : Bool {
+    let media: UInt64 = Block/Media(proto)
+    if media == 0 {
+        return true
+    }
+    return Block/LdU8(media + BIM/OFF/READ/ONLY) != 0
+}
+
+func Block/MediaPresent(proto: UInt64) : Bool {
+    let media: UInt64 = Block/Media(proto)
+    if media == 0 {
+        return false
+    }
+    return Block/LdU8(media + BIM/OFF/PRESENT) != 0
+}
+
+/* 设备逻辑块大小必须为 2 的幂且 <= BLOCK/MAX/DEVICE/BLOCK；否则返回 0。 */
+func Block/DeviceBlockOk(proto: UInt64) : UInt64 {
+    let bs: UInt64 = cast<UInt64>(Block/BlockSize(proto))
+    if bs == 0 {
+        return 0
+    }
+    if (bs & (bs - 1)) != 0 {
+        return 0
+    }
+    if bs > BLOCK/MAX/DEVICE/BLOCK {
+        return 0
+    }
+    return bs
+}
+
+/* -------------------------------------------------------------------------
+ * 读写
+ * ------------------------------------------------------------------------- */
+
+/* 读 count 个**设备逻辑块**（每块 BlockSize 字节）到 buf。
+ * 校验：协议/缓冲非空、count>0、介质在位、块大小为 2 的幂、LBA 不越界、
+ * 缓冲满足 IoAlign。任何一条不满足都返回明确错误码。 */
+func Block/Read(proto: UInt64, lba: UInt64, count: UInt64, buf: UInt64) : UInt64 {
+    if proto == 0 || buf == 0 || count == 0 {
+        return EFI/INVALID/PARAMETER
+    }
+    let media: UInt64 = Block/Media(proto)
+    if media == 0 {
+        return EFI/DEVICE/ERROR
+    }
+    if Block/LdU8(media + BIM/OFF/PRESENT) == 0 {
+        return EFI/NO/MEDIA
+    }
+    let bs: UInt64 = Block/DeviceBlockOk(proto)
+    if bs == 0 {
+        return EFI/UNSUPPORTED
+    }
+    let last: UInt64 = Mem/LoadU64(media + BIM/OFF/LAST/BLOCK)
+    if lba > last {
+        return EFI/INVALID/PARAMETER
+    }
+    if (count - 1) > (last - lba) {
+        return EFI/INVALID/PARAMETER
+    }
+    /* count * bs 的溢出护栏：单次超过 2^28 个设备块即拒绝 */
+    if count > 0x10000000 {
+        return EFI/BAD/BUFFER/SIZE
+    }
+    let span: UInt64 = count * bs
+    let align: UInt64 = cast<UInt64>(Block/Rd32(media + BIM/OFF/IO/ALIGN))
+    if align > 1 {
+        if (buf % align) != 0 {
+            return EFI/INVALID/PARAMETER
+        }
+    }
+    let read/fn: UInt64 = Mem/LoadU64(proto + BIP/OFF/READ)
+    if read/fn == 0 {
+        return EFI/UNSUPPORTED
+    }
+    let media/id: UInt64 = cast<UInt64>(Block/Rd32(media + BIM/OFF/MEDIA/ID))
+    return Abi/Call5(read/fn, proto, media/id, lba, span, buf)
+}
+
+/* 写 count 个设备逻辑块。只读介质**显式**返回 EFI_WRITE_PROTECTED，
+ * 绝不静默丢弃。其余校验与 Block/Read 相同。 */
+func Block/Write(proto: UInt64, lba: UInt64, count: UInt64, buf: UInt64) : UInt64 {
+    if proto == 0 || buf == 0 || count == 0 {
+        return EFI/INVALID/PARAMETER
+    }
+    let media: UInt64 = Block/Media(proto)
+    if media == 0 {
+        return EFI/DEVICE/ERROR
+    }
+    if Block/LdU8(media + BIM/OFF/PRESENT) == 0 {
+        return EFI/NO/MEDIA
+    }
+    if Block/LdU8(media + BIM/OFF/READ/ONLY) != 0 {
+        return EFI/WRITE/PROTECTED
+    }
+    let bs: UInt64 = Block/DeviceBlockOk(proto)
+    if bs == 0 {
+        return EFI/UNSUPPORTED
+    }
+    let last: UInt64 = Mem/LoadU64(media + BIM/OFF/LAST/BLOCK)
+    if lba > last {
+        return EFI/INVALID/PARAMETER
+    }
+    if (count - 1) > (last - lba) {
+        return EFI/INVALID/PARAMETER
+    }
+    if count > 0x10000000 {
+        return EFI/BAD/BUFFER/SIZE
+    }
+    let span: UInt64 = count * bs
+    let align: UInt64 = cast<UInt64>(Block/Rd32(media + BIM/OFF/IO/ALIGN))
+    if align > 1 {
+        if (buf % align) != 0 {
+            return EFI/INVALID/PARAMETER
+        }
+    }
+    let write/fn: UInt64 = Mem/LoadU64(proto + BIP/OFF/WRITE)
+    if write/fn == 0 {
+        return EFI/UNSUPPORTED
+    }
+    let media/id: UInt64 = cast<UInt64>(Block/Rd32(media + BIM/OFF/MEDIA/ID))
+    return Abi/Call5(write/fn, proto, media/id, lba, span, buf)
+}
+
+/* -------------------------------------------------------------------------
+ * 字节级封装：内部按**设备逻辑块**对齐。
+ *   - 完全对齐（offset 与 len 都是设备块大小的整数倍）时单次直读；
+ *   - 否则逐设备块读入 4KB 暂存缓冲，再拷贝重叠区间（支持非 512 设备块
+ *     与任意字节 offset/len）；
+ *   - 设备块大于 4096 时显式返回 EFI_UNSUPPORTED（见 BLOCK/MAX/DEVICE/BLOCK）。
+ * ------------------------------------------------------------------------- */
+func Block/ReadBytes(proto: UInt64, abs/offset: UInt64, len: UInt64, buf: UInt64) : UInt64 {
+    if proto == 0 || buf == 0 || len == 0 {
+        return EFI/INVALID/PARAMETER
+    }
+    let bs: UInt64 = Block/DeviceBlockOk(proto)
+    if bs == 0 {
+        return EFI/UNSUPPORTED
+    }
+    if Block/MediaPresent(proto) == false {
+        return EFI/NO/MEDIA
+    }
+    let first/block: UInt64 = abs/offset ÷ bs
+    let head: UInt64 = abs/offset % bs
+    if head == 0 && (len % bs) == 0 {
+        return Block/Read(proto, first/block, len ÷ bs, buf)
+    }
+
+    var scratch: [4096]UInt8
+    let scratch/base: UInt64 = cast<UInt64>(&scratch[0])
+    var done: UInt64 = 0
+    var blk: UInt64 = first/block
+    while done < len {
+        let st: UInt64 = Block/Read(proto, blk, 1, scratch/base)
+        if st != EFI/SUCCESS {
+            return st
+        }
+        let within: UInt64 = (abs/offset + done) % bs
+        var chunk: UInt64 = bs - within
+        if chunk > (len - done) {
+            chunk = len - done
+        }
+        let src: ptr<UInt8> = cast<ptr<UInt8>>(scratch/base + within)
+        let dst: ptr<UInt8> = cast<ptr<UInt8>>(buf + done)
+        var k: UInt64 = 0
+        while k < chunk {
+            dst[k] = src[k]
+            k = k + 1
+        }
+        done = done + chunk
+        blk = blk + 1
+    }
+    return EFI/SUCCESS
+}

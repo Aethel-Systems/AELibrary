@@ -1,0 +1,15 @@
+// AELibrary/PortableCore/Error
+// Stable error envelope shared by every platform backend.
+
+const Err/Ok: Int32 = 0
+const Err/NoMemory: Int32 = 1
+const Err/Invalid: Int32 = 2
+const Err/NotFound: Int32 = 3
+const Err/Permission: Int32 = 4
+const Err/Io: Int32 = 5
+const Err/Bounds: Int32 = 6
+const Err/Unsupported: Int32 = 7
+
+func Err/IsError(code: Int32) : Bool {
+    return code != Err/Ok
+}

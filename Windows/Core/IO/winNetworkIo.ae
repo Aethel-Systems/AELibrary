@@ -142,7 +142,7 @@ func Win/IO/Net/afd/open(flow/out: UInt64,
 
     Win/IO/Net/unicode/init/ascii(&afd/path,
                                   &afd/path/storage,
-                                  cast<UInt64>("\\Device\\Afd\\Endpoint"))
+                                  cast<UInt64>("\Device\Afd\Endpoint"))
     Win/IO/Net/object/init(&afd/object, &afd/path, Win/IO/Net/OBJ/CASE/INSENSITIVE)
     afd/open/size = Win/IO/Net/afd/open/ea/build(&afd/open, transport/name)
 

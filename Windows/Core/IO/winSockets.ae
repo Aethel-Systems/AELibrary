@@ -153,7 +153,7 @@ func Win/Net/socket(af: Int32, type: Int32, protocolr: Int32) : UInt64 {
     
     let path: Win/IO/Native/UnicodeString
     let path/storage: Win/IO/Native/UnicodeBuffer64
-    Win/IO/Native/unicode/init/ascii(&path, &path/storage, cast<UInt64>("\\Device\\Afd\\Endpoint"))
+    Win/IO/Native/unicode/init/ascii(&path, &path/storage, cast<UInt64>("\Device\Afd\Endpoint"))
     
     let obj/attrs: Win/IO/Native/ObjectAttributes
     Win/IO/Native/object/init(&obj/attrs, &path, 0x40) // OBJ_CASE_INSENSITIVE
@@ -174,9 +174,9 @@ func Win/Net/socket(af: Int32, type: Int32, protocolr: Int32) : UInt64 {
     ea\name[15] = 0
     
     let transport: ptr<UInt16> = cast<ptr<UInt16>>(&ea\transport[0])
-    let transport/src: ptr<UInt8> = cast<ptr<UInt8>>(cast<UInt64>("\\Device\\Tcp"))
+    let transport/src: ptr<UInt8> = cast<ptr<UInt8>>(cast<UInt64>("\Device\Tcp"))
     if type == 2 {
-        transport/src = cast<ptr<UInt8>>(cast<UInt64>("\\Device\\Udp"))
+        transport/src = cast<ptr<UInt8>>(cast<UInt64>("\Device\Udp"))
     }
     
     idx = 0

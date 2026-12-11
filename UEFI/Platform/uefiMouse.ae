@@ -1,0 +1,287 @@
+// ============================================================================
+// Aethelium UEFI Mouse Input Library - uefiMouse.ae
+// 工业级、零拷贝、完全遵循 UEFI 2.10 规范的硬件级指针协议封装与交互引擎
+// ============================================================================
+
+@packed
+struct EFI/SIMPLE/POINTER/MODE {
+    resolution/x: UInt64       
+    resolution/y: UInt64       
+    resolution/z: UInt64       
+    left/button: UInt8         
+    right/button: UInt8        
+}
+
+@packed
+struct EFI/SIMPLE/POINTER/STATE {
+    rel/x: Int32               
+    rel/y: Int32               
+    rel/z: Int32               
+    btn/left: UInt8            
+    btn/right: UInt8           
+}
+
+@packed
+struct EFI/SIMPLE/POINTER/PROTOCOL {
+    reset: UInt64              
+    get/state: UInt64          
+    wait/for/input: UInt64     
+    mode: ptr<EFI/SIMPLE/POINTER/MODE>
+}
+
+struct MSE/CONTEXT {
+    x: Int32                   
+    y: Int32                   
+    z: Int32                   
+    min/x: Int32               
+    min/y: Int32               
+    max/x: Int32               
+    max/y: Int32               
+    sens/num: Int32            
+    sens/den: Int32            
+    btn/left: Bool             
+    btn/right: Bool            
+    left/clicked: Bool         
+    right/clicked: Bool        
+}
+
+func Mse/GuidB(out: ptr<EFI/GUID>) {
+    let raw: ptr<UInt8> = cast<ptr<UInt8>>(out)
+    raw[0]  = 0x87
+    raw[1]  = 0x8C
+    raw[2]  = 0x87
+    raw[3]  = 0x31
+    raw[4]  = 0x75
+    raw[5]  = 0x0B
+    raw[6]  = 0xD5
+    raw[7]  = 0x11
+    raw[8]  = 0x9A
+    raw[9]  = 0x4F
+    raw[10] = 0x00
+    raw[11] = 0x90
+    raw[12] = 0x27
+    raw[13] = 0x3F
+    raw[14] = 0xC1
+    raw[15] = 0x4D
+}
+
+func Mse/Locate(sys/table: ptr<EFI/SYSTEM/TABLE>) : UInt64 {
+    let bs: ptr<EFI/BOOT/SERVICES> = Sys/BootS(sys/table)
+    let bs/base: UInt64 = cast<UInt64>(bs)
+    let locate/protocol/fn: UInt64 = Mem/LoadU64(bs/base + BS/OFFSET/LOCATE/PROTOCOL)
+    let locate/handle/buffer/fn: UInt64 = Mem/LoadU64(bs/base + BS/OFFSET/LOCATE/HANDLE/BUFFER)
+    let handle/protocol/fn: UInt64 = Mem/LoadU64(bs/base + BS/OFFSET/HANDLE/PROTOCOL)
+    
+    var guid/value: EFI/GUID
+    var pointer/proto: UInt64 = 0
+    var handle/count: UInt64 = 0
+    var handle/buffer: UInt64 = 0
+
+    Mse/GuidB(&guid/value as ptr<EFI/GUID>)
+
+    if locate/protocol/fn != 0 {
+        let st0: UInt64 = Abi/Call3(locate/protocol/fn, cast<UInt64>(&guid/value), 0, cast<UInt64>(&pointer/proto))
+        if st0 == EFI/SUCCESS && pointer/proto != 0 {
+            Mse/Drain(pointer/proto)
+            Mse/Reset(pointer/proto, false) // 使用快速复位
+            Mse/Drain(pointer/proto)
+            return pointer/proto
+        }
+    }
+
+    if locate/handle/buffer/fn == 0 || handle/protocol/fn == 0 {
+        return 0
+    }
+
+    let st1: UInt64 = Abi/Call5(locate/handle/buffer/fn, EFI/LOCATE/BY/PROTOCOL, cast<UInt64>(&guid/value), 0, cast<UInt64>(&handle/count), cast<UInt64>(&handle/buffer))
+    if st1 != EFI/SUCCESS || handle/count == 0 || handle/buffer == 0 {
+        return 0
+    }
+
+    var idx: UInt64 = 0
+    var active/proto: UInt64 = 0
+
+    while idx < handle/count {
+        let handle/ptr: ptr<UInt64> = cast<ptr<UInt64>>(handle/buffer)
+        let current/handle: UInt64 = handle/ptr[idx]
+        var candidate/proto: UInt64 = 0
+        
+        let st2: UInt64 = Abi/Call3(handle/protocol/fn, current/handle, cast<UInt64>(&guid/value), cast<UInt64>(&candidate/proto))
+        if st2 == EFI/SUCCESS && candidate/proto != 0 {
+            active/proto = candidate/proto
+            break
+        }
+        idx = idx + 1
+    }
+
+    if active/proto != 0 {
+        Mse/Drain(active/proto)
+        Mse/Reset(active/proto, false)
+        Mse/Drain(active/proto)
+    }
+
+    Mem/FreeP(sys/table, handle/buffer)
+    return active/proto
+}
+
+func Mse/Reset(pointer/proto: UInt64, extended/verify: Bool) : UInt64 {
+    if pointer/proto == 0 {
+        return EFI/NOT/READY
+    }
+    let proto/struct: ptr<EFI/SIMPLE/POINTER/PROTOCOL> = cast<ptr<EFI/SIMPLE/POINTER/PROTOCOL>>(pointer/proto)
+    let reset/fn: UInt64 = proto/struct\reset
+    if reset/fn == 0 {
+        return EFI/NOT/READY
+    }
+    var verify/val: UInt64 = 0
+    if extended/verify {
+        verify/val = 1
+    }
+    return Abi/Call2(reset/fn, pointer/proto, verify/val)
+}
+
+func Mse/GetS(pointer/proto: UInt64, state/out: ptr<EFI/SIMPLE/POINTER/STATE>) : UInt64 {
+    if pointer/proto == 0 {
+        return EFI/NOT/READY
+    }
+    let proto/struct: ptr<EFI/SIMPLE/POINTER/PROTOCOL> = cast<ptr<EFI/SIMPLE/POINTER/PROTOCOL>>(pointer/proto)
+    let get/state/fn: UInt64 = proto/struct\get/state
+    if get/state/fn == 0 {
+        return EFI/NOT/READY
+    }
+    return Abi/Call2(get/state/fn, pointer/proto, cast<UInt64>(state/out))
+}
+
+func Mse/Drain(pointer/proto: UInt64) {
+    if pointer/proto == 0 {
+        return
+    }
+    var temp/state: EFI/SIMPLE/POINTER/STATE
+    var drain/count: UInt32 = 0
+    while drain/count < 256 {
+        let st: UInt64 = Mse/GetS(pointer/proto, &temp/state as ptr<EFI/SIMPLE/POINTER/STATE>)
+        if st != EFI/SUCCESS {
+            break
+        }
+        drain/count = drain/count + 1
+    }
+}
+
+func Mse/InitCT(ctx: ptr<MSE/CONTEXT>, screen/w: Int32, screen/h: Int32, cursor/w: Int32, cursor/h: Int32) {
+    ctx\min/x = 0
+    ctx\min/y = 0
+    ctx\max/x = screen/w - cursor/w
+    ctx\max/y = screen/h - cursor/h
+    if ctx\max/x < 0 { ctx\max/x = 0 }
+    if ctx\max/y < 0 { ctx\max/y = 0 }
+
+    ctx\x = screen/w ÷ 2
+    ctx\y = screen/h ÷ 2
+    ctx\z = 0
+    ctx\sens/num = 1
+    ctx\sens/den = 1  
+    ctx\btn/left = false
+    ctx\btn/right = false
+    ctx\left/clicked = false
+    ctx\right/clicked = false
+}
+
+// ============================================================================
+// 核心修复：安全解析 32 位带符号硬件位移，防止零扩展溢出与 Raw Counts 飞溅
+// ============================================================================
+func Mse/ParseRel(raw/val: UInt32) : Int32 {
+    if (raw/val & 0x80000000) != 0 {
+        // 负数处理：求补码绝对值
+        var abs/val: UInt32 = (0xFFFFFFFF - raw/val) + 1
+        
+        // 1. 真机高 DPI 原始计数归一化
+        if abs/val > 100 { abs/val = abs/val ÷ 64 }
+        
+        // 2. 降低整体灵敏度：按 80% 速度衰减 (乘以 3 ÷ 5)
+        if abs/val > 2 { abs/val = (abs/val * 4) ÷ 5 }
+        
+        // 3. 降低单帧最大步长上限 (从 25 降至 10 像素)
+        if abs/val > 10 { abs/val = 15 }
+        
+        let neg/res: Int32 = 0 - (abs/val as Int32)
+        return neg/res
+    } else {
+        // 正数处理
+        var pos/val: UInt32 = raw/val
+        
+        if pos/val > 100 { pos/val = pos/val ÷ 64 }
+        
+        // 按 60% 速度衰减
+        if pos/val > 2 { pos/val = (pos/val * 3) ÷ 5 }
+        
+        // 限幅最大 10 像素
+        if pos/val > 10 { pos/val = 10 }
+        
+        return pos/val as Int32
+    }
+}
+
+func Mse/Poll(pointer/proto: UInt64, ctx: ptr<MSE/CONTEXT>) : Bool {
+    if pointer/proto == 0 || ctx == 0 {
+        return false
+    }
+
+    var state: EFI/SIMPLE/POINTER/STATE
+    let status: UInt64 = Mse/GetS(pointer/proto, &state as ptr<EFI/SIMPLE/POINTER/STATE>)
+    if status != EFI/SUCCESS {
+        ctx\left/clicked = false
+        ctx\right/clicked = false
+        return false
+    }
+
+    // 使用安全解析器，提取 X, Y, Z 位移
+    let dx: Int32 = Mse/ParseRel(cast<UInt32>(state\rel/x))
+    let dy: Int32 = Mse/ParseRel(cast<UInt32>(state\rel/y))
+    let dz: Int32 = Mse/ParseRel(cast<UInt32>(state\rel/z))
+
+    // 坐标累加
+    ctx\x = ctx\x + dx
+    ctx\y = ctx\y + dy
+    ctx\z = ctx\z + dz
+
+    // 屏显绝对边界卡位
+    if ctx\x < ctx\min/x { ctx\x = ctx\min/x }
+    if ctx\y < ctx\min/y { ctx\y = ctx\min/y }
+    if ctx\x > ctx\max/x { ctx\x = ctx\max/x }
+    if ctx\y > ctx\max/y { ctx\y = ctx\max/y }
+
+    // 按键状态与下压边沿检测
+    let new/left: Bool = (state\btn/left != 0)
+    let new/right: Bool = (state\btn/right != 0)
+
+    ctx\left/clicked = (new/left && !ctx\btn/left)
+    ctx\right/clicked = (new/right && !ctx\btn/right)
+
+    ctx\btn/left = new/left
+    ctx\btn/right = new/right
+
+    return true
+}
+
+func Mse/WaitI(sys/table: ptr<EFI/SYSTEM/TABLE>, pointer/proto: UInt64) : UInt64 {
+    if pointer/proto == 0 {
+        return EFI/NOT/READY
+    }
+    let proto/struct: ptr<EFI/SIMPLE/POINTER/PROTOCOL> = cast<ptr<EFI/SIMPLE/POINTER/PROTOCOL>>(pointer/proto)
+    let event: UInt64 = proto/struct\wait/for/input
+    if event == 0 {
+        return EFI/NOT/READY
+    }
+
+    let bs: ptr<EFI/BOOT/SERVICES> = Sys/BootS(sys/table)
+    let wait/fn: UInt64 = bs\wait/for/event
+    if wait/fn == 0 {
+        return EFI/NOT/READY
+    }
+
+    var index: UInt64 = 0
+    let event/ptr: UInt64 = cast<UInt64>(&event)
+    let index/ptr: UInt64 = cast<UInt64>(&index)
+
+    return Abi/Call3(wait/fn, 1, event/ptr, index/ptr)
+}

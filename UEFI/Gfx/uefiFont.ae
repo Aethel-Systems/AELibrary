@@ -761,26 +761,26 @@ func Gfx/DrawU(back: ptr<AER/BACK/BUFFER>, x: UInt32, y: UInt32, value: UInt32, 
     let pos: UInt32 = 0
     let advance: UInt32 = Gfx/TextA(style)
     while div > 0 {
-        let digit: UInt32 = (value / div) % DEC/TEN
+        let digit: UInt32 = (value ÷ div) % DEC/TEN
         if digit != 0 || started != 0 || div == 1 || min/digits > pos + 1 {
             Gfx/DrawG(back, x + (pos * advance), y, cast<UInt8>(48 + digit), style)
             started = 1
             pos = pos + 1
         }
-        div = div / DEC/TEN
+        div = div ÷ DEC/TEN
     }
 }
 
 func Gfx/DrawT(back: ptr<AER/BACK/BUFFER>, x: UInt32, y: UInt32, value: UInt32, style: ptr<AER/TEXT/STYLE>) {
     let advance: UInt32 = Gfx/TextA(style)
-    Gfx/DrawG(back, x, y, cast<UInt8>(48 + ((value / DEC/TEN) % DEC/TEN)), style)
+    Gfx/DrawG(back, x, y, cast<UInt8>(48 + ((value ÷ DEC/TEN) % DEC/TEN)), style)
     Gfx/DrawG(back, x + advance, y, cast<UInt8>(48 + (value % DEC/TEN)), style)
 }
 
 func Gfx/DrawF(back: ptr<AER/BACK/BUFFER>, x: UInt32, y: UInt32, value: UInt32, style: ptr<AER/TEXT/STYLE>) {
     let advance: UInt32 = Gfx/TextA(style)
-    Gfx/DrawG(back, x, y, cast<UInt8>(48 + ((value / DEC/THOUSAND) % DEC/TEN)), style)
-    Gfx/DrawG(back, x + advance, y, cast<UInt8>(48 + ((value / DEC/HUNDRED) % DEC/TEN)), style)
-    Gfx/DrawG(back, x + (2 * advance), y, cast<UInt8>(48 + ((value / DEC/TEN) % DEC/TEN)), style)
+    Gfx/DrawG(back, x, y, cast<UInt8>(48 + ((value ÷ DEC/THOUSAND) % DEC/TEN)), style)
+    Gfx/DrawG(back, x + advance, y, cast<UInt8>(48 + ((value ÷ DEC/HUNDRED) % DEC/TEN)), style)
+    Gfx/DrawG(back, x + (2 * advance), y, cast<UInt8>(48 + ((value ÷ DEC/TEN) % DEC/TEN)), style)
     Gfx/DrawG(back, x + (3 * advance), y, cast<UInt8>(48 + (value % DEC/TEN)), style)
 }

@@ -1,0 +1,44 @@
+// AELibrary/PortableCore/Collections/Ring
+// Caller-owned byte ring.  No allocator and no platform ABI dependency.
+
+struct Core/Ring {
+    data: ptr<UInt8>
+    capacity: UInt64
+    head: UInt64
+    tail: UInt64
+    size: UInt64
+}
+
+func Ring/Init(ring: ptr<Core/Ring>, storage: ptr<UInt8>, capacity: UInt64) : Void {
+    ring\data = storage
+    ring\capacity = capacity
+    ring\head = 0
+    ring\tail = 0
+    ring\size = 0
+}
+
+func Ring/Reset(ring: ptr<Core/Ring>) : Void {
+    ring\head = 0
+    ring\tail = 0
+    ring\size = 0
+}
+
+func Ring/Push(ring: ptr<Core/Ring>, value: UInt8) : Bool {
+    if ring\size >= ring\capacity {
+        return false
+    }
+    ring\data[ring\tail] = value
+    ring\tail = (ring\tail + 1) % ring\capacity
+    ring\size = ring\size + 1
+    return true
+}
+
+func Ring/Pop(ring: ptr<Core/Ring>, out: ptr<UInt8>) : Bool {
+    if ring\size == 0 {
+        return false
+    }
+    out[0] = ring\data[ring\head]
+    ring\head = (ring\head + 1) % ring\capacity
+    ring\size = ring\size - 1
+    return true
+}

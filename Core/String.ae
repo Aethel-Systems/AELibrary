@@ -1,0 +1,49 @@
+// AELibrary/PortableCore/String
+// NUL-terminated UTF-8 byte strings; no locale, no hidden allocation.
+
+func Str/Len(text: ptr<UInt8>) : UInt64 {
+    if text == nil {
+        return 0
+    }
+    var n: UInt64 = 0
+    while text[n] != 0 {
+        n = n + 1
+    }
+    return n
+}
+
+func Str/Copy(dst: ptr<UInt8>, src: ptr<UInt8>) : UInt64 {
+    var i: UInt64 = 0
+    while src[i] != 0 {
+        dst[i] = src[i]
+        i = i + 1
+    }
+    dst[i] = 0 as UInt8
+    return i
+}
+
+func Str/Compare(a: ptr<UInt8>, b: ptr<UInt8>) : Int32 {
+    var i: UInt64 = 0
+    while a[i] != 0 && b[i] != 0 {
+        if a[i] != b[i] {
+            return (a[i] as Int32) - (b[i] as Int32)
+        }
+        i = i + 1
+    }
+    return (a[i] as Int32) - (b[i] as Int32)
+}
+
+func Str/Equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    return Str/Compare(a, b) == 0
+}
+
+func Str/Starts(a: ptr<UInt8>, prefix: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while prefix[i] != 0 {
+        if a[i] != prefix[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
