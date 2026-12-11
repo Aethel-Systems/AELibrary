@@ -60,14 +60,39 @@ AELibrary/
 ## Integration and Usage Guide
 
 ### 1. Preparation
-AELibrary is the language core, not an optional "extra".  Either export
-`AELibraryPATH` (the compiler also discovers a sibling `AELibrary/` checkout)
-or use the AECF `lib:yes` route.  `--lib` continues to weave library sources
-directly into the compilation unit; unused declarations are removed by DCE.
+AELibrary is the language core, not an optional "extra".  The portable Aethelium
+repository installs it at `<Aethelium>/Library`:
+
+```sh
+# from the Aethelium repository root
+./setup.sh        # macOS / Linux
+setup.bat         # Windows
+```
+
+The compiler resolves the core library only at `<install-root>/Library`; no
+`AELibraryPATH` is needed.  `--lib` and `AELibraryPATH` remain only as a
+deprecated compatibility path.
 
 The package manifest `Library.aecf` maps each target to its runtime module,
-ABI profile and format blueprint.  The compiler resolves those paths and does
-not hard-code `darwin.ae`, `darwin-arm64.aecb` or `elf-arm64.aecb`.
+ABI profile and format blueprint, and owns the `[Module]` logical-name map used
+by the compiler:
+
+```aecf
+> [Module]
+[String]: [Core/String.ae]
+[Collections/Ring]: [Core/Collections/Ring.ae]
+
+> [Target/Darwin]
+[Module/IO/File]: [Darwin/Core/IO/File.ae]
+```
+
+Source imports use the `CORE\` prefix (backslash hierarchy, never a dot):
+
+```ae
+import CORE\String
+import CORE\Collections\Ring
+import CORE\IO\File        // target-overridden to Darwin/Windows in Library.aecf
+```
 
 ---
 
@@ -78,10 +103,13 @@ For Windows applications, you can compile directly using `--format exe`.
 **Example compilation command:**
 ```bash
 aethelc main.ae \
-        /lib:. \
         /format:exe \
         /o:app.exe
 ```
+
+The source declares its imports; the project `config.aecf` declares any
+third-party packages under `[External]` and binary-library blueprints under
+`[AECB]`.  `--lib` is no longer needed.
 
 *Note: The `Core/IO` and `Core/Math` modules under the Windows directory provide near-NT-native system call interfaces, making them ideal for writing lightweight and secure desktop tools.*
 
@@ -93,7 +121,7 @@ For UEFI firmware programs, you need to compile them into the `efi` format, whic
 
 **Example compilation command:**
 ```bash
-aethelc main.ae /lib:. /:format:efi /o:BOOTX64.EFI
+aethelc main.ae /format:efi /o:BOOTX64.EFI
 ```
 
 **Test Run:**
