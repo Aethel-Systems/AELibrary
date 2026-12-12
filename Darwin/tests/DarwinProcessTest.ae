@@ -1,0 +1,176 @@
+// ---------------------------------------------------------------------------
+// DarwinProcessTest - identity, argv/environ, posix_spawn, fork/execve, wait.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\File
+import CORE\Darwin\Process
+
+func Test/Append/Unsigned(buffer: ptr<UInt8>, position: Int32,
+                          value: UInt64) : Int32 {
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = value
+    if current == 0 {
+        buffer[position] = 48
+        return position + 1
+    }
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    while count > 0 {
+        count = count - 1
+        buffer[position] = digits[count]
+        position = position + 1
+    }
+    return position
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var text: [16]UInt8
+    let count: Int32 = Test/Append/Unsigned(&text[0], 0, cast<UInt64>(code))
+    text[count] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(count + 1))
+    return code
+}
+
+func Test/Wait/Good(pid: Int32, code: Int32) : Int32 {
+    if pid <= 0 {
+        return Test/Fail(code)
+    }
+    var status: Int32 = 0
+    if Darwin/Process/wait(pid, &status) != pid {
+        return Test/Fail(code + 1)
+    }
+    if !Darwin/Process/Status/Exited(status) {
+        return Test/Fail(code + 2)
+    }
+    if Darwin/Process/Status/Exit/Code(status) != 0 {
+        return Test/Fail(code + 3)
+    }
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    if Darwin/Process/Id() <= 0 {
+        return Test/Fail(1)
+    }
+    if Darwin/Process/Parent/Id() <= 0 {
+        return Test/Fail(2)
+    }
+    if Darwin/Process/User/Id() < 0 || Darwin/Process/Effective/User/Id() < 0 {
+        return Test/Fail(3)
+    }
+    if Darwin/Process/Group/Id() < 0 || Darwin/Process/Effective/Group/Id() < 0 {
+        return Test/Fail(4)
+    }
+    if Darwin/Args/count() < 1 {
+        return Test/Fail(5)
+    }
+    if Darwin/Args/get(0) == nil {
+        return Test/Fail(6)
+    }
+    if Darwin/Args/get(Darwin/Args/count()) != nil {
+        return Test/Fail(7)
+    }
+    if Darwin/Args/Environment() == nil {
+        return Test/Fail(8)
+    }
+    if Darwin/Env/Get(cast<ptr<UInt8>>("HOME")) == nil {
+        return Test/Fail(9)
+    }
+    if !Darwin/Env/set(cast<ptr<UInt8>>("AELPROBE"), cast<ptr<UInt8>>("1")) {
+        return Test/Fail(10)
+    }
+    let check: ptr<UInt8> = Darwin/Env/Get(cast<ptr<UInt8>>("AELPROBE"))
+    if check == nil || check[0] != 49 {
+        return Test/Fail(11)
+    }
+    if !Darwin/Env/unset(cast<ptr<UInt8>>("AELPROBE")) {
+        return Test/Fail(12)
+    }
+    if Darwin/Env/Get(cast<ptr<UInt8>>("AELPROBE")) != nil {
+        return Test/Fail(13)
+    }
+
+    var arguments: [2]UInt64
+    arguments[0] = cast<UInt64>(cast<ptr<UInt8>>("true"))
+    arguments[1] = 0
+    let vector: ptr<ptr<UInt8>> = cast<ptr<ptr<UInt8>>>(&arguments[0])
+    let path: ptr<UInt8> = cast<ptr<UInt8>>("/usr/bin/true")
+
+    // posix_spawn(2) with the real environ vector.
+    var pid: Int32 = 0
+    if Darwin/Process/spawn(path, vector, Darwin/Args/Environment(), &pid) != 0 {
+        return Test/Fail(14)
+    }
+    let spawned: Int32 = Test/Wait/Good(pid, 15)
+    if spawned != 0 {
+        return spawned
+    }
+
+    // posix_spawnp(2) resolves through PATH.
+    var located: Int32 = 0
+    if Darwin/Process/Spawn/Path(&located, cast<ptr<UInt8>>("true"), nil, nil,
+                                 vector, Darwin/Args/Environment()) != 0 {
+        return Test/Fail(19)
+    }
+    let located/checked: Int32 = Test/Wait/Good(located, 20)
+    if located/checked != 0 {
+        return located/checked
+    }
+
+    // wait4(2) fills rusage.
+    var measured: Int32 = 0
+    if Darwin/Process/Spawn(&measured, path, nil, nil, vector, nil) != 0 {
+        return Test/Fail(24)
+    }
+    if measured <= 0 {
+        return Test/Fail(25)
+    }
+    var status: Int32 = 0
+    var usage: Darwin/Rusage
+    if Darwin/Process/Wait/Usage(measured, &status, 0, &usage) != measured {
+        return Test/Fail(26)
+    }
+    if !Darwin/Process/Status/Exited(status) {
+        return Test/Fail(27)
+    }
+    if Darwin/Process/Status/Exit/Code(status) != 0 {
+        return Test/Fail(28)
+    }
+    if usage\max/resident < 0 {
+        return Test/Fail(29)
+    }
+
+    // fork(2) + execve(2).
+    let child: Int32 = Darwin/Process/Fork()
+    if child == 0 {
+        Darwin/Process/Exec(path, vector, Darwin/Args/Environment())
+        Darwin/Process/Quick/Terminate(1)
+        return 30
+    }
+    if child < 0 {
+        return Test/Fail(31)
+    }
+    var child/status: Int32 = 0
+    if Darwin/Process/Wait/Id(child, &child/status, 0) != child {
+        return Test/Fail(32)
+    }
+    if !Darwin/Process/Status/Exited(child/status) {
+        return Test/Fail(33)
+    }
+    if Darwin/Process/Status/Exit/Code(child/status) != 0 {
+        return Test/Fail(34)
+    }
+    if Darwin/Process/Status/Signalled(child/status) {
+        return Test/Fail(35)
+    }
+
+    print("DarwinProcessTest: ok")
+    return 0
+}

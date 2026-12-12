@@ -1,0 +1,760 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Gdi - GDI32 / MSIMG32 for Windows x64.
+//
+// A drawing surface is a device context (memory DC or window DC) plus GDI
+// objects.  Every object created here is caller-owned: select it with
+// Win32/Gdi/select, then delete it with Win32/Gdi/delete (but never while it is
+// still selected).  Win32/Gdi/create/compatible/dc gives an off-screen surface
+// that works without a visible window, which is what the headless GUI test and
+// the Aura compositor both use.
+//
+// Rect/Point/Size here are byte-exact with the Win32 structures.  Gui has its
+// own identically laid out Win32/Gui/Rect; callers that mix modules cast the
+// pointer, exactly as C callers cast LPRECT.
+//
+// BITMAPINFOHEADER 40, BITMAPINFO 44, TEXTMETRICW 60, PAINTSTRUCT 72, XFORM 24.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Text
+
+use "../ABI/gdi32.aecb"
+use "../ABI/user32.aecb"
+use "../ABI/msimg32.aecb"
+
+let Win32/Gdi/ROP/SRCCOPY: UInt32 = 0x00CC0020
+let Win32/Gdi/ROP/SRCPAINT: UInt32 = 0x00EE0086
+let Win32/Gdi/ROP/SRCAND: UInt32 = 0x008800C6
+let Win32/Gdi/ROP/SRCINVERT: UInt32 = 0x00660046
+let Win32/Gdi/ROP/BLACKNESS: UInt32 = 0x00000042
+let Win32/Gdi/ROP/WHITENESS: UInt32 = 0x00FF0062
+let Win32/Gdi/ROP/PATCOPY: UInt32 = 0x00F00021
+let Win32/Gdi/ROP/PATINVERT: UInt32 = 0x005A0049
+let Win32/Gdi/ROP/NOTSRCCOPY: UInt32 = 0x00330008
+let Win32/Gdi/ROP/DSTINVERT: UInt32 = 0x00550009
+
+let Win32/Gdi/BK/TRANSPARENT: Int32 = 1
+let Win32/Gdi/BK/OPAQUE: Int32 = 2
+
+let Win32/Gdi/PS/SOLID: Int32 = 0
+let Win32/Gdi/PS/DASH: Int32 = 1
+let Win32/Gdi/PS/DOT: Int32 = 2
+let Win32/Gdi/PS/DASHDOT: Int32 = 3
+let Win32/Gdi/PS/NULL: Int32 = 5
+
+let Win32/Gdi/DEVICE/HORZSIZE: Int32 = 4
+let Win32/Gdi/DEVICE/VERTSIZE: Int32 = 6
+let Win32/Gdi/DEVICE/HORZRES: Int32 = 8
+let Win32/Gdi/DEVICE/VERTRES: Int32 = 10
+let Win32/Gdi/DEVICE/BITSPIXEL: Int32 = 12
+let Win32/Gdi/DEVICE/PLANES: Int32 = 14
+let Win32/Gdi/DEVICE/LOGPIXELSX: Int32 = 88
+let Win32/Gdi/DEVICE/LOGPIXELSY: Int32 = 90
+let Win32/Gdi/DEVICE/COLORRES: Int32 = 108
+let Win32/Gdi/DEVICE/TECHNOLOGY: Int32 = 2
+
+let Win32/Gdi/DIB/RGB/COLORS: UInt32 = 0
+let Win32/Gdi/DIB/BI/RGB: UInt32 = 0
+let Win32/Gdi/DIB/BI/BITFIELDS: UInt32 = 3
+
+let Win32/Gdi/DT/LEFT: UInt32 = 0x00000000
+let Win32/Gdi/DT/CENTER: UInt32 = 0x00000001
+let Win32/Gdi/DT/RIGHT: UInt32 = 0x00000002
+let Win32/Gdi/DT/VCENTER: UInt32 = 0x00000004
+let Win32/Gdi/DT/TOP: UInt32 = 0x00000000
+let Win32/Gdi/DT/BOTTOM: UInt32 = 0x00000008
+let Win32/Gdi/DT/WORDBREAK: UInt32 = 0x00000010
+let Win32/Gdi/DT/SINGLELINE: UInt32 = 0x00000020
+let Win32/Gdi/DT/EXPANDTABS: UInt32 = 0x00000040
+let Win32/Gdi/DT/NOPREFIX: UInt32 = 0x00000800
+let Win32/Gdi/DT/END/ELLIPSIS: UInt32 = 0x00008000
+let Win32/Gdi/DT/CALCRECT: UInt32 = 0x00000400
+
+let Win32/Gdi/FW/DONTCARE: Int32 = 0
+let Win32/Gdi/FW/THIN: Int32 = 100
+let Win32/Gdi/FW/NORMAL: Int32 = 400
+let Win32/Gdi/FW/MEDIUM: Int32 = 500
+let Win32/Gdi/FW/SEMIBOLD: Int32 = 600
+let Win32/Gdi/FW/BOLD: Int32 = 700
+let Win32/Gdi/FW/HEAVY: Int32 = 900
+
+let Win32/Gdi/CHARSET/ANSI: UInt32 = 0
+let Win32/Gdi/CHARSET/DEFAULT: UInt32 = 1
+let Win32/Gdi/QUALITY/DEFAULT: UInt32 = 0
+let Win32/Gdi/QUALITY/DRAFT: UInt32 = 1
+let Win32/Gdi/QUALITY/PROOF: UInt32 = 2
+let Win32/Gdi/QUALITY/CLEARTYPE: UInt32 = 5
+let Win32/Gdi/PRECIS/OUT/DEFAULT: UInt32 = 0
+let Win32/Gdi/PRECIS/CLIP/DEFAULT: UInt32 = 0
+let Win32/Gdi/PITCH/DEFAULT: UInt32 = 0
+let Win32/Gdi/FAMILY/DONTCARE: UInt32 = 0
+
+let Win32/Gdi/GM/COMPATIBLE: Int32 = 1
+let Win32/Gdi/GM/ADVANCED: Int32 = 2
+
+let Win32/Gdi/AC/SRC/OVER: UInt8 = 0
+let Win32/Gdi/AC/SRC/ALPHA: UInt8 = 1
+
+// ---------------------------------------------------------------------------
+// Structures.
+// ---------------------------------------------------------------------------
+
+@packed
+struct Win32/Gdi/Point {
+    x: Int32
+    y: Int32
+}
+
+@packed
+struct Win32/Gdi/Size {
+    cx: Int32
+    cy: Int32
+}
+
+@packed
+struct Win32/Gdi/Rect {
+    left: Int32
+    top: Int32
+    right: Int32
+    bottom: Int32
+}
+
+@packed
+struct Win32/Gdi/BitmapInfoHeader {
+    size: UInt32
+    width: Int32
+    height: Int32
+    planes: UInt16
+    bit/count: UInt16
+    compression: UInt32
+    size/image: UInt32
+    x/pels/meter: Int32
+    y/pels/meter: Int32
+    colors/used: UInt32
+    colors/important: UInt32
+}
+
+@packed
+struct Win32/Gdi/BitmapInfo {
+    header: Win32/Gdi/BitmapInfoHeader
+    colors: [1]UInt32
+}
+
+@packed
+struct Win32/Gdi/TextMetricW {
+    height: Int32
+    ascent: Int32
+    descent: Int32
+    internal/leading: Int32
+    external/leading: Int32
+    average/char/width: Int32
+    maximum/char/width: Int32
+    weight: Int32
+    overhang: Int32
+    aspect/x: Int32
+    aspect/y: Int32
+    first/char: UInt16
+    last/char: UInt16
+    default/char: UInt16
+    break/char: UInt16
+    italic: UInt8
+    underlined: UInt8
+    struck/out: UInt8
+    pitch/and/family: UInt8
+    charset: UInt8
+    pad: [3]UInt8
+}
+
+@packed
+struct Win32/Gdi/PaintStruct {
+    dc: UInt64
+    erase: Int32
+    paint: Win32/Gdi/Rect
+    restore: Int32
+    inc/update: Int32
+    reserved: [32]UInt8
+    pad: [4]UInt8
+}
+
+@packed
+struct Win32/Gdi/Xform {
+    m11: Float
+    m12: Float
+    m21: Float
+    m22: Float
+    dx: Float
+    dy: Float
+}
+
+// ---------------------------------------------------------------------------
+// Imports.
+// ---------------------------------------------------------------------------
+
+@link(dll: "gdi32", symbol: "CreateCompatibleDC")
+extern func Win32/Gdi/CreateCompatibleDC(dc: UInt64) : UInt64
+
+@link(dll: "gdi32", symbol: "CreateCompatibleBitmap")
+extern func Win32/Gdi/CreateCompatibleBitmap(dc: UInt64, width: Int32, height: Int32) : UInt64
+
+@link(dll: "gdi32", symbol: "CreateBitmap")
+extern func Win32/Gdi/CreateBitmap(width: Int32, height: Int32, planes: UInt32,
+                                   bits: UInt32, data: ptr<UInt8>) : UInt64
+
+@link(dll: "gdi32", symbol: "SelectObject")
+extern func Win32/Gdi/SelectObject(dc: UInt64, object: UInt64) : UInt64
+
+@link(dll: "gdi32", symbol: "DeleteObject")
+extern func Win32/Gdi/DeleteObject(object: UInt64) : Int32
+
+@link(dll: "gdi32", symbol: "DeleteDC")
+extern func Win32/Gdi/DeleteDC(dc: UInt64) : Int32
+
+@link(dll: "gdi32", symbol: "BitBlt")
+extern func Win32/Gdi/BitBlt(dst: UInt64, x: Int32, y: Int32, width: Int32, height: Int32,
+                             src: UInt64, src/x: Int32, src/y: Int32, rop: UInt32) : Int32
+
+@link(dll: "gdi32", symbol: "StretchBlt")
+extern func Win32/Gdi/StretchBlt(dst: UInt64, x: Int32, y: Int32, width: Int32, height: Int32,
+                                 src: UInt64, src/x: Int32, src/y: Int32,
+                                 src/width: Int32, src/height: Int32, rop: UInt32) : Int32
+
+@link(dll: "msimg32", symbol: "AlphaBlend")
+extern func Win32/Gdi/AlphaBlend(dst: UInt64, x: Int32, y: Int32, width: Int32, height: Int32,
+                                 src: UInt64, src/x: Int32, src/y: Int32,
+                                 src/width: Int32, src/height: Int32,
+                                 blend: UInt32) : Int32
+
+@link(dll: "msimg32", symbol: "TransparentBlt")
+extern func Win32/Gdi/TransparentBlt(dst: UInt64, x: Int32, y: Int32, width: Int32, height: Int32,
+                                     src: UInt64, src/x: Int32, src/y: Int32,
+                                     src/width: Int32, src/height: Int32,
+                                     transparent: UInt32) : Int32
+
+@link(dll: "gdi32", symbol: "CreateSolidBrush")
+extern func Win32/Gdi/CreateSolidBrush(color: UInt32) : UInt64
+
+@link(dll: "gdi32", symbol: "CreatePen")
+extern func Win32/Gdi/CreatePen(style: Int32, width: Int32, color: UInt32) : UInt64
+
+@link(dll: "gdi32", symbol: "CreateFontW")
+extern func Win32/Gdi/CreateFontW(height: Int32, width: Int32, escapement: Int32,
+                                  orientation: Int32, weight: Int32, italic: UInt32,
+                                  underline: UInt32, strikeout: UInt32, charset: UInt32,
+                                  out/precision: UInt32, clip/precision: UInt32,
+                                  quality: UInt32, pitch/family: UInt32,
+                                  face: ptr<UInt16>) : UInt64
+
+@link(dll: "user32", symbol: "FillRect")
+extern func Win32/Gdi/FillRect(dc: UInt64, rect: ptr<Win32/Gdi/Rect>, brush: UInt64) : Int32
+
+@link(dll: "user32", symbol: "FrameRect")
+extern func Win32/Gdi/FrameRect(dc: UInt64, rect: ptr<Win32/Gdi/Rect>, brush: UInt64) : Int32
+
+@link(dll: "user32", symbol: "SetRect")
+extern func Win32/Gdi/SetRect(rect: ptr<Win32/Gdi/Rect>, left: Int32, top: Int32,
+                              right: Int32, bottom: Int32) : Int32
+
+@link(dll: "user32", symbol: "SetRectEmpty")
+extern func Win32/Gdi/SetRectEmpty(rect: ptr<Win32/Gdi/Rect>) : Int32
+
+@link(dll: "user32", symbol: "InflateRect")
+extern func Win32/Gdi/InflateRect(rect: ptr<Win32/Gdi/Rect>, x: Int32, y: Int32) : Int32
+
+@link(dll: "user32", symbol: "OffsetRect")
+extern func Win32/Gdi/OffsetRect(rect: ptr<Win32/Gdi/Rect>, x: Int32, y: Int32) : Int32
+
+@link(dll: "user32", symbol: "CopyRect")
+extern func Win32/Gdi/CopyRect(dst: ptr<Win32/Gdi/Rect>, src: ptr<Win32/Gdi/Rect>) : Int32
+
+@link(dll: "gdi32", symbol: "RoundRect")
+extern func Win32/Gdi/RoundRect(dc: UInt64, left: Int32, top: Int32, right: Int32, bottom: Int32,
+                                width: Int32, height: Int32) : Int32
+
+@link(dll: "gdi32", symbol: "Rectangle")
+extern func Win32/Gdi/Rectangle(dc: UInt64, left: Int32, top: Int32,
+                                right: Int32, bottom: Int32) : Int32
+
+@link(dll: "gdi32", symbol: "Ellipse")
+extern func Win32/Gdi/Ellipse(dc: UInt64, left: Int32, top: Int32,
+                              right: Int32, bottom: Int32) : Int32
+
+@link(dll: "gdi32", symbol: "MoveToEx")
+extern func Win32/Gdi/MoveToEx(dc: UInt64, x: Int32, y: Int32,
+                               previous: ptr<Win32/Gdi/Point>) : Int32
+
+@link(dll: "gdi32", symbol: "LineTo")
+extern func Win32/Gdi/LineTo(dc: UInt64, x: Int32, y: Int32) : Int32
+
+@link(dll: "gdi32", symbol: "SetTextColor")
+extern func Win32/Gdi/SetTextColor(dc: UInt64, color: UInt32) : UInt32
+
+@link(dll: "gdi32", symbol: "SetBkColor")
+extern func Win32/Gdi/SetBkColor(dc: UInt64, color: UInt32) : UInt32
+
+@link(dll: "gdi32", symbol: "SetBkMode")
+extern func Win32/Gdi/SetBkMode(dc: UInt64, mode: Int32) : Int32
+
+@link(dll: "gdi32", symbol: "SetDCPenColor")
+extern func Win32/Gdi/SetDCPenColor(dc: UInt64, color: UInt32) : UInt32
+
+@link(dll: "gdi32", symbol: "SetDCBrushColor")
+extern func Win32/Gdi/SetDCBrushColor(dc: UInt64, color: UInt32) : UInt32
+
+@link(dll: "gdi32", symbol: "TextOutW")
+extern func Win32/Gdi/TextOutW(dc: UInt64, x: Int32, y: Int32,
+                               text: ptr<UInt16>, length: Int32) : Int32
+
+// DrawTextW lives in user32.dll (not gdi32), like the other rect/text helpers.
+@link(dll: "user32", symbol: "DrawTextW")
+extern func Win32/Gdi/DrawTextW(dc: UInt64, text: ptr<UInt16>, length: Int32,
+                                rect: ptr<Win32/Gdi/Rect>, format: UInt32) : Int32
+
+@link(dll: "gdi32", symbol: "GetTextExtentPoint32W")
+extern func Win32/Gdi/GetTextExtentPoint32W(dc: UInt64, text: ptr<UInt16>,
+                                            length: Int32, size: ptr<Win32/Gdi/Size>) : Int32
+
+@link(dll: "gdi32", symbol: "GetTextMetricsW")
+extern func Win32/Gdi/GetTextMetricsW(dc: UInt64, metric: ptr<Win32/Gdi/TextMetricW>) : Int32
+
+@link(dll: "gdi32", symbol: "GetDeviceCaps")
+extern func Win32/Gdi/GetDeviceCaps(dc: UInt64, index: Int32) : Int32
+
+@link(dll: "gdi32", symbol: "CreateDIBSection")
+extern func Win32/Gdi/CreateDIBSection(dc: UInt64, info: ptr<Win32/Gdi/BitmapInfo>,
+                                       usage: UInt32, bits: ptr<ptr<UInt8>>,
+                                       section: UInt64, offset: UInt32) : UInt64
+
+@link(dll: "gdi32", symbol: "GetDIBits")
+extern func Win32/Gdi/GetDIBits(dc: UInt64, bitmap: UInt64, start: UInt32, lines: UInt32,
+                                bits: ptr<UInt8>, info: ptr<Win32/Gdi/BitmapInfo>,
+                                usage: UInt32) : Int32
+
+@link(dll: "gdi32", symbol: "GetPixel")
+extern func Win32/Gdi/GetPixel(dc: UInt64, x: Int32, y: Int32) : UInt32
+
+@link(dll: "gdi32", symbol: "SetPixel")
+extern func Win32/Gdi/SetPixel(dc: UInt64, x: Int32, y: Int32, color: UInt32) : UInt32
+
+@link(dll: "gdi32", symbol: "PatBlt")
+extern func Win32/Gdi/PatBlt(dc: UInt64, x: Int32, y: Int32, width: Int32, height: Int32,
+                             rop: UInt32) : Int32
+
+@link(dll: "gdi32", symbol: "SaveDC")
+extern func Win32/Gdi/SaveDC(dc: UInt64) : Int32
+
+@link(dll: "gdi32", symbol: "RestoreDC")
+extern func Win32/Gdi/RestoreDC(dc: UInt64, level: Int32) : Int32
+
+@link(dll: "gdi32", symbol: "SetGraphicsMode")
+extern func Win32/Gdi/SetGraphicsMode(dc: UInt64, mode: Int32) : Int32
+
+@link(dll: "gdi32", symbol: "SetWorldTransform")
+extern func Win32/Gdi/SetWorldTransform(dc: UInt64, transform: ptr<Win32/Gdi/Xform>) : Int32
+
+// ---------------------------------------------------------------------------
+// Surface and object helpers.
+// ---------------------------------------------------------------------------
+
+func Win32/Gdi/create/compatible/dc(source: UInt64) : UInt64 {
+    return Win32/Gdi/CreateCompatibleDC(source)
+}
+
+// A 32-bpp DIB memory surface.  A DIB section is used instead of
+// CreateCompatibleBitmap(memory-dc) because a memory DC starts with a 1x1
+// *monochrome* bitmap selected, and CreateCompatibleBitmap then inherits that
+// format: colours silently collapse to black/white.  A DIB section is always
+// 32-bpp BGRX, works without an interactive window station, and gives the
+// caller the raw pixel pointer for direct compositing.
+func Win32/Gdi/create/dib/surface(source: UInt64, width: Int32, height: Int32,
+                                  dc: ptr<UInt64>, bitmap: ptr<UInt64>,
+                                  bits: ptr<ptr<UInt8>>) : Bool {
+    dc[0] = 0
+    bitmap[0] = 0
+    if bits != nil {
+        bits[0] = nil
+    }
+    if width <= 0 || height <= 0 {
+        return false
+    }
+    let created/dc: UInt64 = Win32/Gdi/CreateCompatibleDC(source)
+    if created/dc == 0 {
+        return false
+    }
+    var info: Win32/Gdi/BitmapInfo
+    Win32/Gdi/bitmap/info/init(&info, width, height, 32)
+    var pixels: ptr<UInt8> = nil
+    let created/bitmap: UInt64 = Win32/Gdi/CreateDIBSection(created/dc, &info,
+                                                            Win32/Gdi/DIB/RGB/COLORS,
+                                                            &pixels, 0, 0)
+    if created/bitmap == 0 {
+        Win32/Gdi/DeleteDC(created/dc)
+        return false
+    }
+    if Win32/Gdi/SelectObject(created/dc, created/bitmap) == 0 {
+        Win32/Gdi/DeleteObject(created/bitmap)
+        Win32/Gdi/DeleteDC(created/dc)
+        return false
+    }
+    dc[0] = created/dc
+    bitmap[0] = created/bitmap
+    if bits != nil {
+        bits[0] = pixels
+    }
+    return true
+}
+
+// A memory surface: a compatible DC with a 32-bpp DIB section selected.  The
+// caller owns both and releases them with Win32/Gdi/release/surface.
+func Win32/Gdi/create/surface(source: UInt64, width: Int32, height: Int32,
+                              dc: ptr<UInt64>, bitmap: ptr<UInt64>) : Bool {
+    var pixels: ptr<UInt8> = nil
+    return Win32/Gdi/create/dib/surface(source, width, height, dc, bitmap, &pixels)
+}
+
+// Classic screen-compatible surface (create the bitmap from a screen DC, never
+// from the memory DC).  Retained for code that wants a device-format bitmap.
+func Win32/Gdi/create/compatible/surface(screen: UInt64, width: Int32, height: Int32,
+                                         dc: ptr<UInt64>, bitmap: ptr<UInt64>) : Bool {
+    dc[0] = 0
+    bitmap[0] = 0
+    if width <= 0 || height <= 0 {
+        return false
+    }
+    let created/dc: UInt64 = Win32/Gdi/CreateCompatibleDC(screen)
+    if created/dc == 0 {
+        return false
+    }
+    let created/bitmap: UInt64 = Win32/Gdi/CreateCompatibleBitmap(screen, width, height)
+    if created/bitmap == 0 {
+        Win32/Gdi/DeleteDC(created/dc)
+        return false
+    }
+    if Win32/Gdi/SelectObject(created/dc, created/bitmap) == 0 {
+        Win32/Gdi/DeleteObject(created/bitmap)
+        Win32/Gdi/DeleteDC(created/dc)
+        return false
+    }
+    dc[0] = created/dc
+    bitmap[0] = created/bitmap
+    return true
+}
+
+func Win32/Gdi/release/surface(dc: UInt64, bitmap: UInt64) : Void {
+    if dc != 0 {
+        Win32/Gdi/DeleteDC(dc)
+    }
+    if bitmap != 0 {
+        Win32/Gdi/DeleteObject(bitmap)
+    }
+}
+
+func Win32/Gdi/select(dc: UInt64, object: UInt64) : UInt64 {
+    return Win32/Gdi/SelectObject(dc, object)
+}
+
+func Win32/Gdi/delete(object: UInt64) : Bool {
+    if object == 0 {
+        return true
+    }
+    return Win32/Gdi/DeleteObject(object) != 0
+}
+
+func Win32/Gdi/delete/dc(dc: UInt64) : Bool {
+    if dc == 0 {
+        return true
+    }
+    return Win32/Gdi/DeleteDC(dc) != 0
+}
+
+func Win32/Gdi/brush/create(color: UInt32) : UInt64 {
+    return Win32/Gdi/CreateSolidBrush(color)
+}
+
+func Win32/Gdi/pen/create(style: Int32, width: Int32, color: UInt32) : UInt64 {
+    return Win32/Gdi/CreatePen(style, width, color)
+}
+
+// Font face is UTF-8 at the API boundary; the helper widens it locally.
+func Win32/Gdi/font/create(height: Int32, weight: Int32, italic: Bool, underline: Bool,
+                           quality: UInt32, face: ptr<UInt8>) : UInt64 {
+    var wide: [256]UInt16
+    if !Win32/Gdi/text/wide(face, &wide[0], 256) {
+        return 0
+    }
+    var italic/flag: UInt32 = 0
+    if italic {
+        italic/flag = 1
+    }
+    var underline/flag: UInt32 = 0
+    if underline {
+        underline/flag = 1
+    }
+    return Win32/Gdi/CreateFontW(height, 0, 0, 0, weight, italic/flag, underline/flag, 0,
+                                 Win32/Gdi/CHARSET/DEFAULT, Win32/Gdi/PRECIS/OUT/DEFAULT,
+                                 Win32/Gdi/PRECIS/CLIP/DEFAULT, quality,
+                                 Win32/Gdi/PITCH/DEFAULT, &wide[0])
+}
+
+func Win32/Gdi/font/create/full(height: Int32, width: Int32, escapement: Int32,
+                                orientation: Int32, weight: Int32, italic: Bool,
+                                underline: Bool, strike/out: Bool, charset: UInt32,
+                                quality: UInt32, pitch/family: UInt32,
+                                face: ptr<UInt8>) : UInt64 {
+    var wide: [256]UInt16
+    if !Win32/Gdi/text/wide(face, &wide[0], 256) {
+        return 0
+    }
+    var italic/flag: UInt32 = 0
+    if italic {
+        italic/flag = 1
+    }
+    var underline/flag: UInt32 = 0
+    if underline {
+        underline/flag = 1
+    }
+    var strike/flag: UInt32 = 0
+    if strike/out {
+        strike/flag = 1
+    }
+    return Win32/Gdi/CreateFontW(height, width, escapement, orientation, weight,
+                                 italic/flag, underline/flag, strike/flag, charset,
+                                 Win32/Gdi/PRECIS/OUT/DEFAULT,
+                                 Win32/Gdi/PRECIS/CLIP/DEFAULT, quality,
+                                 pitch/family, &wide[0])
+}
+
+// ---------------------------------------------------------------------------
+// Text.
+// ---------------------------------------------------------------------------
+
+func Win32/Gdi/text/wide(source: ptr<UInt8>, target: ptr<UInt16>, capacity: UInt64) : Bool {
+    if source == nil || target == nil || capacity == 0 {
+        return false
+    }
+    return Nt/Text/utf8/to/utf16(source, target, capacity) != Nt/Text/Failed
+}
+
+// POINT is eight bytes, so the hit test is a plain rectangle comparison and
+// does not need a struct-by-value import.
+func Win32/Gdi/point/in/rect(rect: ptr<Win32/Gdi/Rect>, point: ptr<Win32/Gdi/Point>) : Bool {
+    return point\x >= rect\left && point\x < rect\right &&
+           point\y >= rect\top && point\y < rect\bottom
+}
+
+func Win32/Gdi/text/length(source: ptr<UInt16>) : Int32 {
+    var i: UInt64 = 0
+    while source[i] != 0 {
+        i = i + 1
+    }
+    return i as Int32
+}
+
+func Win32/Gdi/text/out(dc: UInt64, x: Int32, y: Int32, text: ptr<UInt8>) : Bool {
+    var wide: [1024]UInt16
+    if !Win32/Gdi/text/wide(text, &wide[0], 1024) {
+        return false
+    }
+    let length: Int32 = Win32/Gdi/text/length(&wide[0])
+    return Win32/Gdi/TextOutW(dc, x, y, &wide[0], length) != 0
+}
+
+func Win32/Gdi/text/extent(dc: UInt64, text: ptr<UInt8>, size: ptr<Win32/Gdi/Size>) : Bool {
+    var wide: [1024]UInt16
+    if !Win32/Gdi/text/wide(text, &wide[0], 1024) {
+        return false
+    }
+    let length: Int32 = Win32/Gdi/text/length(&wide[0])
+    size\cx = 0
+    size\cy = 0
+    return Win32/Gdi/GetTextExtentPoint32W(dc, &wide[0], length, size) != 0
+}
+
+func Win32/Gdi/draw/text(dc: UInt64, text: ptr<UInt8>, rect: ptr<Win32/Gdi/Rect>,
+                         format: UInt32) : Int32 {
+    var wide: [1024]UInt16
+    if !Win32/Gdi/text/wide(text, &wide[0], 1024) {
+        return 0
+    }
+    let length: Int32 = Win32/Gdi/text/length(&wide[0])
+    return Win32/Gdi/DrawTextW(dc, &wide[0], length, rect, format)
+}
+
+func Win32/Gdi/text/metrics(dc: UInt64, metric: ptr<Win32/Gdi/TextMetricW>) : Bool {
+    metric\height = 0
+    metric\ascent = 0
+    metric\descent = 0
+    metric\average/char/width = 0
+    metric\charset = 0
+    return Win32/Gdi/GetTextMetricsW(dc, metric) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Copying, filling and geometry.
+// ---------------------------------------------------------------------------
+
+func Win32/Gdi/blend/alpha(operation: UInt8, alpha: UInt8, format: UInt8) : UInt32 {
+    let value: UInt32 = (operation as UInt32) |
+                        ((alpha as UInt32) << 16) |
+                        ((format as UInt32) << 24)
+    return value
+}
+
+func Win32/Gdi/copy(dst: UInt64, x: Int32, y: Int32, width: Int32, height: Int32,
+                    src: UInt64, src/x: Int32, src/y: Int32, rop: UInt32) : Bool {
+    return Win32/Gdi/BitBlt(dst, x, y, width, height, src, src/x, src/y, rop) != 0
+}
+
+func Win32/Gdi/stretch(dst: UInt64, x: Int32, y: Int32, width: Int32, height: Int32,
+                       src: UInt64, src/x: Int32, src/y: Int32,
+                       src/width: Int32, src/height: Int32, rop: UInt32) : Bool {
+    return Win32/Gdi/StretchBlt(dst, x, y, width, height, src, src/x, src/y,
+                                src/width, src/height, rop) != 0
+}
+
+// Constant-alpha blend: the source's own alpha byte is ignored and every pixel
+// is weighted by `alpha`.  This is the form that works with GDI-drawn DIBs,
+// whose fourth byte is not maintained as an alpha channel.
+func Win32/Gdi/alpha/blend/constant(dst: UInt64, x: Int32, y: Int32, width: Int32, height: Int32,
+                                    src: UInt64, src/x: Int32, src/y: Int32,
+                                    src/width: Int32, src/height: Int32, alpha: UInt8) : Bool {
+    let blend: UInt32 = Win32/Gdi/blend/alpha(Win32/Gdi/AC/SRC/OVER, alpha, 0)
+    return Win32/Gdi/AlphaBlend(dst, x, y, width, height, src, src/x, src/y,
+                                src/width, src/height, blend) != 0
+}
+
+// Per-pixel blend: AC_SRC_ALPHA reads the source's alpha byte.  Use this only
+// when the caller owns the pixel buffer and has filled alpha itself.
+func Win32/Gdi/alpha/blend(dst: UInt64, x: Int32, y: Int32, width: Int32, height: Int32,
+                           src: UInt64, src/x: Int32, src/y: Int32,
+                           src/width: Int32, src/height: Int32, alpha: UInt8) : Bool {
+    let blend: UInt32 = Win32/Gdi/blend/alpha(Win32/Gdi/AC/SRC/OVER, alpha,
+                                             Win32/Gdi/AC/SRC/ALPHA)
+    return Win32/Gdi/AlphaBlend(dst, x, y, width, height, src, src/x, src/y,
+                                src/width, src/height, blend) != 0
+}
+
+func Win32/Gdi/fill(dc: UInt64, rect: ptr<Win32/Gdi/Rect>, brush: UInt64) : Bool {
+    return Win32/Gdi/FillRect(dc, rect, brush) != 0
+}
+
+func Win32/Gdi/frame(dc: UInt64, rect: ptr<Win32/Gdi/Rect>, brush: UInt64) : Bool {
+    return Win32/Gdi/FrameRect(dc, rect, brush) != 0
+}
+
+func Win32/Gdi/fill/color(dc: UInt64, rect: ptr<Win32/Gdi/Rect>, color: UInt32) : Bool {
+    let brush: UInt64 = Win32/Gdi/CreateSolidBrush(color)
+    if brush == 0 {
+        return false
+    }
+    let ok: Bool = Win32/Gdi/FillRect(dc, rect, brush) != 0
+    Win32/Gdi/DeleteObject(brush)
+    return ok
+}
+
+func Win32/Gdi/pat/blt(dc: UInt64, x: Int32, y: Int32, width: Int32, height: Int32,
+                       rop: UInt32) : Bool {
+    return Win32/Gdi/PatBlt(dc, x, y, width, height, rop) != 0
+}
+
+func Win32/Gdi/rect/set(rect: ptr<Win32/Gdi/Rect>, left: Int32, top: Int32,
+                        right: Int32, bottom: Int32) : Bool {
+    return Win32/Gdi/SetRect(rect, left, top, right, bottom) != 0
+}
+
+func Win32/Gdi/rect/inflate(rect: ptr<Win32/Gdi/Rect>, x: Int32, y: Int32) : Bool {
+    return Win32/Gdi/InflateRect(rect, x, y) != 0
+}
+
+func Win32/Gdi/rect/offset(rect: ptr<Win32/Gdi/Rect>, x: Int32, y: Int32) : Bool {
+    return Win32/Gdi/OffsetRect(rect, x, y) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Pixel format and DIB sections.
+// ---------------------------------------------------------------------------
+
+func Win32/Gdi/caps(dc: UInt64, index: Int32) : Int32 {
+    return Win32/Gdi/GetDeviceCaps(dc, index)
+}
+
+func Win32/Gdi/bitmap/info/init(info: ptr<Win32/Gdi/BitmapInfo>, width: Int32,
+                                height: Int32, bits: UInt16) : Void {
+    info\header\size = 40
+    info\header\width = width
+    info\header\height = height
+    info\header\planes = 1
+    info\header\bit/count = bits
+    info\header\compression = Win32/Gdi/DIB/BI/RGB
+    info\header\size/image = 0
+    info\header\x/pels/meter = 0
+    info\header\y/pels/meter = 0
+    info\header\colors/used = 0
+    info\header\colors/important = 0
+    info\colors[0] = 0
+}
+
+func Win32/Gdi/dib/section(dc: UInt64, info: ptr<Win32/Gdi/BitmapInfo>,
+                           bits: ptr<ptr<UInt8>>) : UInt64 {
+    bits[0] = nil
+    return Win32/Gdi/CreateDIBSection(dc, info, Win32/Gdi/DIB/RGB/COLORS,
+                                      bits, 0, 0)
+}
+
+func Win32/Gdi/get/dibits(dc: UInt64, bitmap: UInt64, start: UInt32, lines: UInt32,
+                          bits: ptr<UInt8>, info: ptr<Win32/Gdi/BitmapInfo>) : Int32 {
+    return Win32/Gdi/GetDIBits(dc, bitmap, start, lines, bits, info,
+                               Win32/Gdi/DIB/RGB/COLORS)
+}
+
+func Win32/Gdi/pixel/get(dc: UInt64, x: Int32, y: Int32) : UInt32 {
+    return Win32/Gdi/GetPixel(dc, x, y)
+}
+
+func Win32/Gdi/pixel/set(dc: UInt64, x: Int32, y: Int32, color: UInt32) : UInt32 {
+    return Win32/Gdi/SetPixel(dc, x, y, color)
+}
+
+// ---------------------------------------------------------------------------
+// DC state.
+// ---------------------------------------------------------------------------
+
+func Win32/Gdi/save(dc: UInt64) : Int32 {
+    return Win32/Gdi/SaveDC(dc)
+}
+
+func Win32/Gdi/restore(dc: UInt64, level: Int32) : Bool {
+    return Win32/Gdi/RestoreDC(dc, level) != 0
+}
+
+func Win32/Gdi/graphics/mode(dc: UInt64, mode: Int32) : Int32 {
+    return Win32/Gdi/SetGraphicsMode(dc, mode)
+}
+
+func Win32/Gdi/world/transform(dc: UInt64, transform: ptr<Win32/Gdi/Xform>) : Bool {
+    return Win32/Gdi/SetWorldTransform(dc, transform) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Stock GDI objects (HOLLOW_BRUSH, NULL_PEN, ...).  The index constants are the
+// documented STOCKOBJECT values.
+// ---------------------------------------------------------------------------
+
+@link(dll: "gdi32", symbol: "GetStockObject")
+extern func Win32/Gdi/GetStockObject(index: Int32) : UInt64
+
+let Win32/Gdi/STOCK/WHITE/BRUSH: Int32 = 0
+let Win32/Gdi/STOCK/LTGRAY/BRUSH: Int32 = 1
+let Win32/Gdi/STOCK/GRAY/BRUSH: Int32 = 2
+let Win32/Gdi/STOCK/DKGRAY/BRUSH: Int32 = 3
+let Win32/Gdi/STOCK/BLACK/BRUSH: Int32 = 4
+let Win32/Gdi/STOCK/HOLLOW/BRUSH: Int32 = 5
+let Win32/Gdi/STOCK/NULL/PEN: Int32 = 8
+let Win32/Gdi/STOCK/DC/PEN: Int32 = 15
+let Win32/Gdi/STOCK/DC/BRUSH: Int32 = 18
+let Win32/Gdi/STOCK/DEFAULT/FONT: Int32 = 13
+let Win32/Gdi/STOCK/SYSTEM/FONT: Int32 = 13
+let Win32/Gdi/STOCK/OEM/FIXED/FONT: Int32 = 10
+let Win32/Gdi/STOCK/DEFAULT/PALETTE: Int32 = 15
+
+func Win32/Gdi/stock/object(index: Int32) : UInt64 {
+    return Win32/Gdi/GetStockObject(index)
+}

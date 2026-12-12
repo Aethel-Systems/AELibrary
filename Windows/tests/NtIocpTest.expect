@@ -1,0 +1,33 @@
+ok port created
+ok port handle returned
+ok first packet posted
+ok second packet posted
+ok queue depth readable
+ok queue depth is two
+ok packet removed
+ok packet carries the key
+ok packet carries the value
+ok packet carries the status
+ok packet carries the information
+ok second packet removed
+ok second packet order preserved
+ok empty queue times out
+ok batch removal succeeds
+ok batch removed three packets
+ok batch preserves the first key
+ok batch preserves the last value
+ok asynchronous file opened
+ok file bound to the port
+ok binding key is zero
+ok asynchronous write accepted
+ok write completion arrives
+ok completion echoes the binding key
+ok completion echoes the apc context
+ok completion reports success
+ok completion reports seven bytes
+ok removal from a null port is rejected
+ok attach with null handles is rejected
+ok post to a null port is rejected
+ok port closed
+ok second close is refused
+RESULT: PASS

@@ -1,0 +1,35 @@
+ok alloc succeeds
+ok alloc returns 64 KiB
+ok alloc returns a page-aligned address
+ok read succeeds
+ok read transfers 8 bytes
+ok read sees the written bytes
+ok write succeeds
+ok write lands at the address
+ok copy duplicates a range
+ok query succeeds
+ok query reports 48 bytes
+ok query reports the base
+ok region is committed
+ok region is private
+ok region is 64 KiB
+ok region is read/write
+ok protect succeeds
+ok protect reports the old access
+ok protect accepts a nil old pointer
+ok instruction flush succeeds
+ok reserve succeeds
+ok reserve is page aligned
+ok reserved region is reserved
+ok commit succeeds
+ok region became committed
+ok decommit succeeds
+ok release of a reservation succeeds
+ok read at address 1 fails
+ok protect of a free address fails
+ok query of address 0 reports free space
+ok alloc of zero bytes is rejected
+ok release of a null address is rejected
+ok release succeeds
+ok second release fails
+RESULT: PASS

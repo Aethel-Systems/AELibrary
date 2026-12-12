@@ -1,18 +1,56 @@
+// ---------------------------------------------------------------------------
+// Core/IO/winProcessIo - Windows process compatibility layer.
+//
+// Public names and signatures are unchanged.  Every wrapper forwards to
+// NT/Process; UInt64 "pointer" parameters stay raw addresses, exactly as the
+// original ABI expected, and are reinterpreted as pointers here.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Process
+
+// NtOpenProcess.  `object/attributes` and `client/id` are raw addresses; either
+// may be 0 when the caller has no name / client id to supply.
 func Win/IO/Proc/open(handle/out: UInt64,
                       desired/access: UInt64,
                       object/attributes: UInt64,
                       client/id: UInt64) : UInt64 {
-    return win/proc/open(handle/out, desired/access, object/attributes, client/id)
+    if handle/out == 0 {
+        return Nt/Status/Invalid/Parameter as UInt64
+    }
+    // NtOpenProcess rejects a nil OBJECT_ATTRIBUTES with STATUS_ACCESS_VIOLATION,
+    // so a zero argument is replaced by an empty attributes block.
+    var attrs: Nt/ObjectAttributes
+    var reference: ptr<Nt/ObjectAttributes> = nil
+    if object/attributes != 0 {
+        reference = cast<ptr<Nt/ObjectAttributes>>(object/attributes)
+    } else {
+        Nt/ObjectAttributes/init(&attrs, nil, Nt/Object/Case/Insensitive, 0)
+        reference = &attrs
+    }
+    return Nt/Proc/ex/Open(cast<ptr<UInt64>>(handle/out),
+                           desired/access as UInt32,
+                           reference,
+                           cast<ptr<UInt64>>(client/id)) as UInt64
 }
 
+// NtQueryInformationProcess with raw buffer / return-length addresses.
 func Win/IO/Proc/query/info(handle: UInt64,
                             info/class: UInt64,
                             buffer: UInt64,
                             buffer/size: UInt64,
                             return/size: UInt64) : UInt64 {
-    return win/proc/query/info(handle, info/class, buffer, buffer/size, return/size)
+    if buffer == 0 {
+        return Nt/Status/Invalid/Parameter as UInt64
+    }
+    return Nt/Proc/ex/Query(handle,
+                            info/class as UInt32,
+                            cast<ptr<Void>>(buffer),
+                            buffer/size as UInt32,
+                            cast<ptr<UInt32>>(return/size)) as UInt64
 }
 
+// NtCreateUserProcess with the caller's raw parameter/attribute blocks.
 func Win/IO/Proc/create/user(process/out: UInt64,
                              thread/out: UInt64,
                              process/access: UInt64,
@@ -24,19 +62,23 @@ func Win/IO/Proc/create/user(process/out: UInt64,
                              params: UInt64,
                              create/info: UInt64,
                              attribute/list: UInt64) : UInt64 {
-    return win/proc/create/user(process/out,
-                                thread/out,
-                                process/access,
-                                thread/access,
-                                process/object,
-                                thread/object,
-                                process/flags,
-                                thread/flags,
-                                params,
-                                create/info,
-                                attribute/list)
+    if process/out == 0 || thread/out == 0 {
+        return Nt/Status/Invalid/Parameter as UInt64
+    }
+    return Nt/Proc/ex/CreateUser(cast<ptr<UInt64>>(process/out),
+                                 cast<ptr<UInt64>>(thread/out),
+                                 process/access as UInt32,
+                                 thread/access as UInt32,
+                                 cast<ptr<Nt/ObjectAttributes>>(process/object),
+                                 cast<ptr<Nt/ObjectAttributes>>(thread/object),
+                                 process/flags as UInt32,
+                                 thread/flags as UInt32,
+                                 cast<ptr<Void>>(params),
+                                 cast<ptr<Void>>(create/info),
+                                 cast<ptr<Void>>(attribute/list)) as UInt64
 }
 
+// Terminate the calling process with `code`.
 func Win/IO/Proc/exit(code: UInt64) : UInt64 {
-    return win/proc/exit(code)
+    return Nt/Proc/terminate(Nt/Proc/current/handle(), code as UInt32) as UInt64
 }

@@ -1,0 +1,355 @@
+// ---------------------------------------------------------------------------
+// DarwinNetTest - same-process loopback TCP echo plus resolver checks.
+//
+// Aethelium cannot yet take a function address, so the echo runs over a
+// listener and a client inside one process: bind(127.0.0.1:0), getsockname,
+// listen, connect, accept, send/recv.  This exercises the same kernel path a
+// two-thread echo would.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\File
+import CORE\Darwin\Socket
+
+var g/buffer: [128]UInt8
+
+func Test/Append(buffer: ptr<UInt8>, position: Int32,
+                 text: ptr<UInt8>) : Int32 {
+    var index: Int32 = 0
+    loop {
+        let byte: UInt8 = text[index]
+        if byte == 0 {
+            break
+        }
+        buffer[position] = byte
+        position = position + 1
+        index = index + 1
+    }
+    return position
+}
+
+func Test/Append/Unsigned(buffer: ptr<UInt8>, position: Int32,
+                          value: UInt64) : Int32 {
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = value
+    if current == 0 {
+        buffer[position] = 48
+        return position + 1
+    }
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    while count > 0 {
+        count = count - 1
+        buffer[position] = digits[count]
+        position = position + 1
+    }
+    return position
+}
+
+func Test/Equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var index: Int32 = 0
+    loop {
+        let left: UInt8 = a[index]
+        let right: UInt8 = b[index]
+        if left != right {
+            return false
+        }
+        if left == 0 {
+            return true
+        }
+        index = index + 1
+    }
+    return false
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var text: [16]UInt8
+    let count: Int32 = Test/Append/Unsigned(&text[0], 0, cast<UInt64>(code))
+    text[count] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(count + 1))
+    return code
+}
+
+@entry
+func app/start() : Int32 {
+    if Darwin/Net/Host/To/Network/Short(0x1234) != 0x3412 {
+        return Test/Fail(1)
+    }
+    if Darwin/Net/Network/To/Host/Short(0x3412) != 0x1234 {
+        return Test/Fail(2)
+    }
+    if Darwin/Net/Host/To/Network/Long(0x12345678) != 0x78563412 {
+        return Test/Fail(3)
+    }
+
+    let listener: Int32 = Darwin/Net/socket(Darwin/Net/Family/Inet,
+                                            Darwin/Net/Type/Stream, 0)
+    if listener < 0 {
+        return Test/Fail(4)
+    }
+    var address: Darwin/SockAddr/In
+    if !Darwin/Net/In/Set(&address, cast<ptr<UInt8>>("127.0.0.1"), 0) {
+        return Test/Fail(5)
+    }
+    let generic: ptr<Darwin/SockAddr> = cast<ptr<Darwin/SockAddr>>(&address)
+    if Darwin/Net/bind(listener, generic, 16) != 0 {
+        return Test/Fail(6)
+    }
+    if Darwin/Net/listen(listener, 4) != 0 {
+        return Test/Fail(7)
+    }
+    let port: UInt16 = Darwin/Net/Local/Port(listener)
+    if port == 0 {
+        return Test/Fail(8)
+    }
+
+    var peer: Darwin/SockAddr/In
+    if !Darwin/Net/In/Set(&peer, cast<ptr<UInt8>>("127.0.0.1"), port) {
+        return Test/Fail(9)
+    }
+    if Darwin/Net/In/Port(&peer) != port {
+        return Test/Fail(10)
+    }
+    let peer/address: ptr<Darwin/SockAddr> = cast<ptr<Darwin/SockAddr>>(&peer)
+    let client: Int32 = Darwin/Net/socket(Darwin/Net/Family/Inet,
+                                          Darwin/Net/Type/Stream, 0)
+    if client < 0 {
+        return Test/Fail(11)
+    }
+    if Darwin/Net/connect(client, peer/address, 16) != 0 {
+        return Test/Fail(12)
+    }
+    let server: Int32 = Darwin/Net/accept(listener, nil, nil)
+    if server < 0 {
+        return Test/Fail(13)
+    }
+
+    // Client -> server.
+    var outgoing: [8]UInt8
+    outgoing[0] = 80
+    outgoing[1] = 73
+    outgoing[2] = 78
+    outgoing[3] = 71
+    if Darwin/Net/send(client, &outgoing[0], 4, 0) != 4 {
+        return Test/Fail(14)
+    }
+    var incoming: [8]UInt8
+    if Darwin/Net/recv(server, &incoming[0], 8, 0) != 4 {
+        return Test/Fail(15)
+    }
+    if incoming[0] != 80 || incoming[3] != 71 {
+        return Test/Fail(16)
+    }
+
+    // Server -> client.
+    if Darwin/Net/send(server, &incoming[0], 4, 0) != 4 {
+        return Test/Fail(17)
+    }
+    if Darwin/Net/recv(client, &outgoing[0], 8, 0) != 4 {
+        return Test/Fail(18)
+    }
+
+    // Socket options round-trip.
+    var buffer/value: Int32 = 16384
+    if Darwin/Net/Set/Option(server, Darwin/Net/Level/Socket,
+                             Darwin/Net/Option/Receive/Buffer,
+                             cast<ptr<UInt8>>(&buffer/value), 4) != 0 {
+        return Test/Fail(19)
+    }
+    var read/back: Int32 = 0
+    var read/length: UInt32 = 4
+    if Darwin/Net/Get/Option(server, Darwin/Net/Level/Socket,
+                             Darwin/Net/Option/Receive/Buffer,
+                             cast<ptr<UInt8>>(&read/back), &read/length) != 0 {
+        return Test/Fail(20)
+    }
+    if read/back < 1024 {
+        return Test/Fail(21)
+    }
+    var errors: Int32 = 0
+    var error/length: UInt32 = 4
+    if Darwin/Net/Get/Option(client, Darwin/Net/Level/Socket,
+                             Darwin/Net/Option/Error,
+                             cast<ptr<UInt8>>(&errors), &error/length) != 0 {
+        return Test/Fail(22)
+    }
+    if errors != 0 {
+        return Test/Fail(23)
+    }
+
+    // Peer/local names.
+    var named: Darwin/SockAddr/In
+    var named/length: UInt32 = 16
+    if Darwin/Net/Peer/Name(client,
+                            cast<ptr<Darwin/SockAddr>>(&named),
+                            &named/length) != 0 {
+        return Test/Fail(24)
+    }
+    if Darwin/Net/In/Port(&named) != port {
+        return Test/Fail(25)
+    }
+    var text: [64]UInt8
+    if Darwin/Net/In/Address/Text(&named, &text[0], 64) == nil {
+        return Test/Fail(26)
+    }
+    if !Test/Equal(&text[0], cast<ptr<UInt8>>("127.0.0.1")) {
+        return Test/Fail(27)
+    }
+    if Darwin/Net/Inet/Pton(Darwin/Net/Family/Inet,
+                            cast<ptr<UInt8>>("not-an-address"),
+                            &text[0]) != 0 {
+        return Test/Fail(28)
+    }
+
+    // Nonblocking recv must fail with EAGAIN, then blocking is restored.
+    if Darwin/Net/nonblocking(client, true) != 0 {
+        return Test/Fail(29)
+    }
+    var probe: [4]UInt8
+    if Darwin/Net/recv(client, &probe[0], 4, 0) >= 0 {
+        return Test/Fail(30)
+    }
+    if Darwin/Errno/value() != Darwin/Status/Would/Block {
+        return Test/Fail(31)
+    }
+    if Darwin/Net/nonblocking(client, false) != 0 {
+        return Test/Fail(32)
+    }
+    let flags: Int32 = Darwin/File/Control(client,
+                                           Darwin/File/Control/Get/Flags, 0)
+    if (flags & Darwin/File/No/Block/Flag) != 0 {
+        return Test/Fail(33)
+    }
+
+    // Resolver: numeric host, then an intentionally invalid one.
+    var resolved: ptr<Darwin/AddrInfo> = nil
+    if Darwin/Net/resolve(cast<ptr<UInt8>>("127.0.0.1"),
+                          cast<ptr<UInt8>>("80"), &resolved) != 0 {
+        return Test/Fail(34)
+    }
+    if resolved == nil {
+        return Test/Fail(35)
+    }
+    if resolved\family != Darwin/Net/Family/Inet {
+        return Test/Fail(36)
+    }
+    if resolved\address == nil {
+        return Test/Fail(37)
+    }
+    Darwin/Net/Addr/Info/Free(resolved)
+
+    var hints: Darwin/AddrInfo
+    var zeroing: ptr<UInt8> = cast<ptr<UInt8>>(&hints)
+    var index: UInt64 = 0
+    while index < 48 {
+        zeroing[index] = 0
+        index = index + 1
+    }
+    hints\flags = Darwin/Net/Resolve/Numeric/Host
+    var missing: ptr<Darwin/AddrInfo> = nil
+    let code: Int32 = Darwin/Net/Addr/Info(cast<ptr<UInt8>>("definitely-not-an-ip"),
+                                           nil, &hints, &missing)
+    if code == 0 {
+        return Test/Fail(38)
+    }
+    if Darwin/Net/Addr/Info/Error(code) == nil {
+        return Test/Fail(39)
+    }
+
+    // socketpair(2) over AF_UNIX.
+    var pair: [2]Int32
+    if Darwin/Net/Socket/Pair(Darwin/Net/Family/Unix,
+                              Darwin/Net/Type/Stream, 0, &pair[0]) != 0 {
+        return Test/Fail(40)
+    }
+    if Darwin/Net/send(pair[0], &outgoing[0], 4, 0) != 4 {
+        return Test/Fail(41)
+    }
+    if Darwin/Net/recv(pair[1], &incoming[0], 8, 0) != 4 {
+        return Test/Fail(42)
+    }
+    // sendmsg/recvmsg with one iovec, plus ioctl(FIONREAD).
+    var message: Darwin/Net/MsgHdr
+    message\name = nil
+    message\name/length = 0
+    message\pad/name = 0
+    var one/vector: Darwin/Iovec
+    one/vector\base = &outgoing[0]
+    one/vector\length = 4
+    message\vectors = &one/vector
+    message\vector/count = 1
+    message\pad/vectors = 0
+    message\control = nil
+    message\control/length = 0
+    message\flags = 0
+    if Darwin/Net/Send/Message(pair[0], &message, 0) != 4 {
+        return Test/Fail(43)
+    }
+    var available: Int32 = 0
+    if Darwin/File/Io/Control(pair[1], Darwin/File/Io/Available,
+                              cast<ptr<UInt8>>(&available)) != 0 {
+        return Test/Fail(44)
+    }
+    if available != 4 {
+        return Test/Fail(45)
+    }
+    var receive/vector: Darwin/Iovec
+    receive/vector\base = &incoming[0]
+    receive/vector\length = 8
+    var received: Darwin/Net/MsgHdr
+    received\name = nil
+    received\name/length = 0
+    received\pad/name = 0
+    received\vectors = &receive/vector
+    received\vector/count = 1
+    received\pad/vectors = 0
+    received\control = nil
+    received\control/length = 0
+    received\flags = 0
+    if Darwin/Net/Receive/Message(pair[1], &received, 0) != 4 {
+        return Test/Fail(46)
+    }
+    if incoming[0] != 80 || received\vector/count != 1 {
+        return Test/Fail(47)
+    }
+    Darwin/Net/close(pair[0])
+    Darwin/Net/close(pair[1])
+
+    // IPv6 loopback bind.
+    let six: Int32 = Darwin/Net/socket(Darwin/Net/Family/Inet6,
+                                       Darwin/Net/Type/Stream, 0)
+    if six < 0 {
+        return Test/Fail(48)
+    }
+    var six/address: Darwin/SockAddr/In6
+    if !Darwin/Net/In6/Set(&six/address, cast<ptr<UInt8>>("::1"), 0) {
+        return Test/Fail(49)
+    }
+    if Darwin/Net/bind(six, cast<ptr<Darwin/SockAddr>>(&six/address), 28) != 0 {
+        return Test/Fail(50)
+    }
+    var six/length: UInt32 = 28
+    var six/bound: Darwin/SockAddr/In6
+    if Darwin/Net/Local/Name(six, cast<ptr<Darwin/SockAddr>>(&six/bound),
+                             &six/length) != 0 {
+        return Test/Fail(46)
+    }
+    let bound/pointer: ptr<Darwin/SockAddr/In6> = &six/bound
+    if Darwin/Net/Network/To/Host/Short(bound/pointer\port) == 0 {
+        return Test/Fail(52)
+    }
+    Darwin/Net/close(six)
+
+    Darwin/Net/shutdown(client, Darwin/Net/Shutdown/Write)
+    Darwin/Net/close(client)
+    Darwin/Net/close(server)
+    Darwin/Net/close(listener)
+
+    print("DarwinNetTest: ok")
+    return 0
+}

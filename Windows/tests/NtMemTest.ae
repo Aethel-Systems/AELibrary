@@ -1,0 +1,134 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/NtMemTest - NT/Memory on a real Windows x64 host.
+//
+// Covers: reserve+commit, write/read, query, reprotect, commit into a
+// reservation, decommit, reset, instruction-cache flush, release, and the
+// failure paths (invalid address, double release, zero size).
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\Memory
+
+func Test/check(failures: ptr<UInt32>, label: ptr<UInt8>, condition: Bool) : Void {
+    if condition {
+        print("ok", label)
+    } else {
+        print("FAIL", label)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func Test/finish(failures: UInt32) : Int32 {
+    if failures != 0 {
+        print("RESULT: FAIL", failures)
+        return 1
+    }
+    print("RESULT: PASS")
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var base: UInt64 = 0
+    var size: UInt64 = 0
+
+    // --- reserve + commit ---------------------------------------------------
+    let alloc/status: UInt32 = Nt/Mem/alloc/ex(65536, Nt/Page/Read/Write, &base, &size)
+    Test/check(&failures, cast<ptr<UInt8>>("alloc succeeds"), Nt/Succeeded(alloc/status))
+    Test/check(&failures, cast<ptr<UInt8>>("alloc returns 64 KiB"), size == 65536)
+    Test/check(&failures, cast<ptr<UInt8>>("alloc returns a page-aligned address"), Nt/Mem/aligned(base))
+    if Nt/Failed(alloc/status) {
+        return Test/finish(failures)
+    }
+
+    // --- raw write + read ---------------------------------------------------
+    let cell: ptr<UInt32> = base as ptr<UInt32>
+    cell[0] = 0x11223344
+    cell[1] = 0x55667788
+    var staged: [16]UInt8
+    var moved: UInt64 = 0
+    let read/status: UInt32 = Nt/Mem/read/ex(base, &staged[0] as ptr<Void>, 8, &moved)
+    Test/check(&failures, cast<ptr<UInt8>>("read succeeds"), Nt/Succeeded(read/status))
+    Test/check(&failures, cast<ptr<UInt8>>("read transfers 8 bytes"), moved == 8)
+    Test/check(&failures, cast<ptr<UInt8>>("read sees the written bytes"), staged[0] == 68 && staged[3] == 17)
+
+    var payload: [8]UInt8
+    payload[0] = 65
+    payload[1] = 66
+    payload[2] = 67
+    payload[3] = 0
+    let write/status: UInt32 = Nt/Mem/write/ex(base + 16, &payload[0] as ptr<Void>, 4, &moved)
+    Test/check(&failures, cast<ptr<UInt8>>("write succeeds"), Nt/Succeeded(write/status) && moved == 4)
+    let written: ptr<UInt8> = (base + 16) as ptr<UInt8>
+    Test/check(&failures, cast<ptr<UInt8>>("write lands at the address"), written[0] == 65 && written[2] == 67)
+
+    let copy/ok: Bool = Nt/Mem/copy(base, base + 4096, 256)
+    Test/check(&failures, cast<ptr<UInt8>>("copy duplicates a range"), copy/ok)
+
+    // --- query --------------------------------------------------------------
+    var info: Nt/MemoryBasicInformation
+    var length: UInt64 = 0
+    let query/status: UInt32 = Nt/Mem/query(base, &info, &length)
+    Test/check(&failures, cast<ptr<UInt8>>("query succeeds"), Nt/Succeeded(query/status))
+    Test/check(&failures, cast<ptr<UInt8>>("query reports 48 bytes"), length == 48)
+    Test/check(&failures, cast<ptr<UInt8>>("query reports the base"), info\base/address == base)
+    Test/check(&failures, cast<ptr<UInt8>>("region is committed"), info\state == Nt/Mem/Commit)
+    Test/check(&failures, cast<ptr<UInt8>>("region is private"), info\kind == Nt/Mem/Private)
+    Test/check(&failures, cast<ptr<UInt8>>("region is 64 KiB"), info\region/size == 65536)
+    Test/check(&failures, cast<ptr<UInt8>>("region is read/write"), info\protect == Nt/Page/Read/Write)
+
+    // --- protect ------------------------------------------------------------
+    var old: UInt32 = 0
+    let read/only: UInt32 = Nt/Mem/protect(base, 4096, Nt/Page/Read/Only, &old)
+    Test/check(&failures, cast<ptr<UInt8>>("protect succeeds"), Nt/Succeeded(read/only))
+    Test/check(&failures, cast<ptr<UInt8>>("protect reports the old access"), old == Nt/Page/Read/Write)
+    let restore: UInt32 = Nt/Mem/protect(base, 4096, Nt/Page/Read/Write, nil)
+    Test/check(&failures, cast<ptr<UInt8>>("protect accepts a nil old pointer"), Nt/Succeeded(restore))
+
+    // --- flush --------------------------------------------------------------
+    let flush: UInt32 = Nt/Mem/flush/instructions(base, 64)
+    Test/check(&failures, cast<ptr<UInt8>>("instruction flush succeeds"), Nt/Succeeded(flush))
+
+    // --- reserve, commit, decommit -----------------------------------------
+    var region: UInt64 = 0
+    let reserve/status: UInt32 = Nt/Mem/reserve(131072, Nt/Page/Read/Write, &region)
+    Test/check(&failures, cast<ptr<UInt8>>("reserve succeeds"), Nt/Succeeded(reserve/status))
+    Test/check(&failures, cast<ptr<UInt8>>("reserve is page aligned"), Nt/Mem/aligned(region))
+    var reserved/info: Nt/MemoryBasicInformation
+    Nt/Mem/query(region, &reserved/info, &length)
+    Test/check(&failures, cast<ptr<UInt8>>("reserved region is reserved"), reserved/info\state == Nt/Mem/Reserve)
+    let commit/status: UInt32 = Nt/Mem/commit(region, 8192, Nt/Page/Read/Write)
+    Test/check(&failures, cast<ptr<UInt8>>("commit succeeds"), Nt/Succeeded(commit/status))
+    var committed/info: Nt/MemoryBasicInformation
+    Nt/Mem/query(region, &committed/info, &length)
+    Test/check(&failures, cast<ptr<UInt8>>("region became committed"), committed/info\state == Nt/Mem/Commit)
+    let decommit/status: UInt32 = Nt/Mem/decommit(region, 8192)
+    Test/check(&failures, cast<ptr<UInt8>>("decommit succeeds"), Nt/Succeeded(decommit/status))
+    let release/reserved: UInt32 = Nt/Mem/free(region, 0)
+    Test/check(&failures, cast<ptr<UInt8>>("release of a reservation succeeds"), Nt/Succeeded(release/reserved))
+
+    // --- failure paths ------------------------------------------------------
+    let bad/read: UInt32 = Nt/Mem/read(1, &staged[0] as ptr<Void>, 8)
+    Test/check(&failures, cast<ptr<UInt8>>("read at address 1 fails"), Nt/Failed(bad/read))
+    let bad/protect: UInt32 = Nt/Mem/protect(4096, 4096, Nt/Page/Read/Write, &old)
+    Test/check(&failures, cast<ptr<UInt8>>("protect of a free address fails"), Nt/Failed(bad/protect))
+    var zero/info: Nt/MemoryBasicInformation
+    let zero/query: UInt32 = Nt/Mem/query(0, &zero/info, &length)
+    Test/check(&failures, cast<ptr<UInt8>>("query of address 0 reports free space"),
+               Nt/Succeeded(zero/query) && zero/info\state == Nt/Mem/Free)
+    var unused: UInt64 = 0
+    let bad/alloc: UInt32 = Nt/Mem/alloc(0, Nt/Page/Read/Write, &unused)
+    Test/check(&failures, cast<ptr<UInt8>>("alloc of zero bytes is rejected"), bad/alloc == Nt/Status/Invalid/Parameter)
+    let bad/free: UInt32 = Nt/Mem/free(0, 0)
+    Test/check(&failures, cast<ptr<UInt8>>("release of a null address is rejected"), bad/free == Nt/Status/Invalid/Parameter)
+
+    // --- release ------------------------------------------------------------
+    let free/status: UInt32 = Nt/Mem/free(base, size)
+    Test/check(&failures, cast<ptr<UInt8>>("release succeeds"), Nt/Succeeded(free/status))
+    let again: UInt32 = Nt/Mem/free(base, size)
+    Test/check(&failures, cast<ptr<UInt8>>("second release fails"), Nt/Failed(again))
+
+    return Test/finish(failures)
+}

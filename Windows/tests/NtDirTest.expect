@@ -1,0 +1,8 @@
+nt-dir: scratch directory
+nt-dir: create files and subdirectory
+nt-dir: raw query
+nt-dir: enumerate three files and one directory
+nt-dir: end of enumeration
+nt-dir: small name buffer
+nt-dir: cleanup
+nt-dir: PASS

@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: secur32.dll
+// `use "../ABI/secur32.aecb"` + @link(dll: \secur32, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\secur32
+[Dll/secur32]: [secur32.dll]

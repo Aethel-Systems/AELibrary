@@ -1,0 +1,119 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32PsapiTest - psapi enumeration gate.
+//
+// Enumerates the system process list (and checks that this process is in it),
+// enumerates this process's modules, reads the first module's base name and full
+// path, reads the NT image path of this process and reads its memory counters.
+// The module base name is compared against the executable name the runner
+// uploads, so the assertion is exact without printing a host path.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Base
+import CORE\Win32\Psapi
+
+func Psapi/Test/equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while true {
+        if a[i] != b[i] {
+            return false
+        }
+        if a[i] == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func Psapi/Test/contains(text: ptr<UInt8>, needle: UInt8) : Bool {
+    var i: UInt64 = 0
+    while text[i] != 0 {
+        if text[i] == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var text: [2048]UInt8
+    let process: UInt64 = Win32/Base/current/process()
+    let process/id: UInt32 = Win32/Base/current/process/id()
+
+    // --- process list ------------------------------------------------------
+    let processes: UInt32 = Win32/Psapi/process/count()
+    if processes > 4 {
+        print("ok process list")
+    } else {
+        print("FAIL process list")
+        failures = failures + 1
+    }
+    let listed: Bool = Win32/Psapi/process/listed(process/id)
+    if listed {
+        print("ok own process listed")
+    } else {
+        print("FAIL own process listed")
+        failures = failures + 1
+    }
+
+    // --- module list -------------------------------------------------------
+    let modules: UInt32 = Win32/Psapi/module/count(process)
+    if modules >= 1 {
+        print("ok module count")
+    } else {
+        print("FAIL module count")
+        failures = failures + 1
+    }
+    let module: UInt64 = Win32/Psapi/module/handle(process, 0)
+    if module != 0 {
+        print("ok module handle")
+    } else {
+        print("FAIL module handle")
+        failures = failures + 1
+    }
+
+    // --- module names ------------------------------------------------------
+    let name/units: UInt64 = Win32/Psapi/module/base/name/utf8(process, module, &text[0], 2048)
+    let name/same: Bool = Psapi/Test/equal(&text[0], cast<ptr<UInt8>>("Win32PsapiTest.exe"))
+    if name/units > 0 && name/same {
+        print("ok module name")
+    } else {
+        print("FAIL module name")
+        failures = failures + 1
+    }
+    let path/units: UInt64 = Win32/Psapi/module/path/utf8(process, module, &text[0], 2048)
+    let path/colon: Bool = Psapi/Test/contains(&text[0], 58)
+    if path/units > 0 && path/colon {
+        print("ok module path")
+    } else {
+        print("FAIL module path")
+        failures = failures + 1
+    }
+    let image/units: UInt64 = Win32/Psapi/image/path/utf8(process, &text[0], 2048)
+    if image/units > 0 {
+        print("ok image path")
+    } else {
+        print("FAIL image path")
+        failures = failures + 1
+    }
+
+    // --- memory counters ---------------------------------------------------
+    var counters: Win32/Psapi/ProcessMemoryCounters
+    let memory/ok: Bool = Win32/Psapi/memory(process, &counters)
+    if memory/ok && counters\working/set > 0 && counters\peak/working/set >= counters\working/set && counters\cb == 72 {
+        print("ok memory counters")
+    } else {
+        print("FAIL memory counters")
+        failures = failures + 1
+    }
+
+    if failures == 0 {
+        print("RESULT: PASS")
+        return 0
+    }
+    print("RESULT: FAIL", failures as UInt64)
+    return 1
+}

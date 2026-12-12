@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: ws2_32.dll
+// `use "../ABI/ws2_32.aecb"` + @link(dll: \ws2_32, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\ws2_32
+[Dll/ws2_32]: [ws2_32.dll]

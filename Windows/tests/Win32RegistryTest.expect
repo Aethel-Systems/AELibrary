@@ -1,0 +1,15 @@
+ok create
+ok dword
+ok qword
+ok string
+ok expand string
+ok info
+ok enum values
+ok enum subkeys
+ok flush
+ok delete value
+ok close
+ok reggetvalue
+ok missing key
+ok delete key
+RESULT: PASS

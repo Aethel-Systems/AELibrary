@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: ntdll.dll
+// `use "../ABI/ntdll.aecb"` + @link(dll: \ntdll, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\ntdll
+[Dll/ntdll]: [ntdll.dll]

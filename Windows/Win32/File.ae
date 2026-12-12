@@ -1,0 +1,838 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/File - Win32 file, directory, volume and find layer.
+//
+// Only the wide (`...W`) entry points are declared; every UTF-8 helper converts
+// through Nt/Text into a bounded wide scratch buffer (Win32/Base/Wide/Capacity
+// units) and refuses a name that does not fit instead of truncating it.
+//
+// Return conventions:
+//   * a handle is INVALID_HANDLE_VALUE (0xFFFFFFFFFFFFFFFF) on failure;
+//   * a size is 0xFFFFFFFFFFFFFFFF on failure (a real file is never that big);
+//   * an attribute word is 0xFFFFFFFF (INVALID_FILE_ATTRIBUTES) on failure;
+//   * a BOOL-shaped helper returns Bool.
+//
+// Structures are byte-exact for the Windows x64 ABI and carry the `Win32/File/`
+// prefix required by the library ownership rule:
+//   Win32/File/AttributeData     <-> WIN32_FILE_ATTRIBUTE_DATA   (36 bytes)
+//   Win32/File/FindData          <-> WIN32_FIND_DATAW            (592 bytes)
+//   Win32/File/HandleInformation <-> BY_HANDLE_FILE_INFORMATION  (52 bytes)
+//   Win32/File/SecurityAttributes<-> SECURITY_ATTRIBUTES         (24 bytes)
+//   Win32/File/Overlapped        <-> OVERLAPPED                  (32 bytes)
+//
+// Handle release is owned by Win32/Process (CloseHandle); this module imports it
+// so callers have one place to close a handle.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\Win32\Base
+import CORE\Win32\Process
+
+use "../ABI/kernel32.aecb"
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+let Win32/File/Invalid/Handle: UInt64 = 0xFFFFFFFFFFFFFFFF
+let Win32/File/Invalid/Attributes: UInt32 = 0xFFFFFFFF
+let Win32/File/Invalid/Size: UInt64 = 0xFFFFFFFFFFFFFFFF
+let Win32/File/Error/No/More/Files: UInt32 = 18
+let Win32/File/Error/File/Not/Found: UInt32 = 2
+let Win32/File/Error/Path/Not/Found: UInt32 = 3
+let Win32/File/Error/Access/Denied: UInt32 = 5
+let Win32/File/Error/File/Exists: UInt32 = 80
+let Win32/File/Error/Already/Exists: UInt32 = 183
+
+// Desired access.
+let Win32/File/Access/Read: UInt32 = 0x80000000
+let Win32/File/Access/Write: UInt32 = 0x40000000
+let Win32/File/Access/Execute: UInt32 = 0x20000000
+let Win32/File/Access/All: UInt32 = 0x10000000
+
+// Share modes.
+let Win32/File/Share/Read: UInt32 = 0x00000001
+let Win32/File/Share/Write: UInt32 = 0x00000002
+let Win32/File/Share/Delete: UInt32 = 0x00000004
+let Win32/File/Share/All: UInt32 = 0x00000007
+
+// Creation dispositions.
+let Win32/File/Disposition/Create/New: UInt32 = 1
+let Win32/File/Disposition/Create/Always: UInt32 = 2
+let Win32/File/Disposition/Open/Existing: UInt32 = 3
+let Win32/File/Disposition/Open/Always: UInt32 = 4
+let Win32/File/Disposition/Truncate/Existing: UInt32 = 5
+
+// Flags and attributes.
+let Win32/File/Flag/Write/Through: UInt32 = 0x80000000
+let Win32/File/Flag/Overlapped: UInt32 = 0x40000000
+let Win32/File/Flag/No/Buffering: UInt32 = 0x20000000
+let Win32/File/Flag/Sequential: UInt32 = 0x08000000
+let Win32/File/Flag/Backup/Semantics: UInt32 = 0x02000000
+let Win32/File/Flag/Open/Reparse/Point: UInt32 = 0x00200000
+let Win32/File/Flag/Delete/On/Close: UInt32 = 0x04000000
+
+// File attributes.
+let Win32/File/Attribute/Readonly: UInt32 = 0x00000001
+let Win32/File/Attribute/Hidden: UInt32 = 0x00000002
+let Win32/File/Attribute/System: UInt32 = 0x00000004
+let Win32/File/Attribute/Directory: UInt32 = 0x00000010
+let Win32/File/Attribute/Archive: UInt32 = 0x00000020
+let Win32/File/Attribute/Device: UInt32 = 0x00000040
+let Win32/File/Attribute/Normal: UInt32 = 0x00000080
+let Win32/File/Attribute/Temporary: UInt32 = 0x00000100
+let Win32/File/Attribute/Sparse: UInt32 = 0x00000200
+let Win32/File/Attribute/Reparse/Point: UInt32 = 0x00000400
+let Win32/File/Attribute/Compressed: UInt32 = 0x00000800
+let Win32/File/Attribute/Offline: UInt32 = 0x00001000
+let Win32/File/Attribute/Not/Indexed: UInt32 = 0x00002000
+let Win32/File/Attribute/Encrypted: UInt32 = 0x00004000
+
+// SetFilePointerEx move methods.
+let Win32/File/Move/From/Start: UInt32 = 0
+let Win32/File/Move/From/Current: UInt32 = 1
+let Win32/File/Move/From/End: UInt32 = 2
+
+// MoveFileExW flags.
+let Win32/File/Move/Replace/Existing: UInt32 = 0x00000001
+let Win32/File/Move/Copy/Allowed: UInt32 = 0x00000002
+let Win32/File/Move/Write/Through: UInt32 = 0x00000008
+
+// GetFileAttributesExW information level.
+let Win32/File/Info/Standard: UInt32 = 0
+
+// Drive types.
+let Win32/File/Drive/Unknown: UInt32 = 0
+let Win32/File/Drive/No/Root/Directory: UInt32 = 1
+let Win32/File/Drive/Removable: UInt32 = 2
+let Win32/File/Drive/Fixed: UInt32 = 3
+let Win32/File/Drive/Remote: UInt32 = 4
+let Win32/File/Drive/Cdrom: UInt32 = 5
+let Win32/File/Drive/Ramdisk: UInt32 = 6
+
+// ---------------------------------------------------------------------------
+// Structures
+// ---------------------------------------------------------------------------
+
+@packed
+struct Win32/File/AttributeData {
+    attributes: UInt32
+    creation/time: Int64
+    last/access/time: Int64
+    last/write/time: Int64
+    size/high: UInt32
+    size/low: UInt32
+}
+
+@packed
+struct Win32/File/FindData {
+    attributes: UInt32
+    creation/time: Int64
+    last/access/time: Int64
+    last/write/time: Int64
+    size/high: UInt32
+    size/low: UInt32
+    reserved0: UInt32
+    reserved1: UInt32
+    name: [520]UInt16
+    alternate/name: [28]UInt16
+}
+
+@packed
+struct Win32/File/HandleInformation {
+    attributes: UInt32
+    creation/time: Int64
+    last/access/time: Int64
+    last/write/time: Int64
+    volume/serial: UInt32
+    size/high: UInt32
+    size/low: UInt32
+    number/of/links: UInt32
+    index/high: UInt32
+    index/low: UInt32
+}
+
+@packed
+struct Win32/File/SecurityAttributes {
+    length: UInt32
+    pad: UInt32
+    descriptor: ptr<Void>
+    inherit: UInt32
+    pad2: UInt32
+}
+
+@packed
+struct Win32/File/Overlapped {
+    internal: UInt64
+    internal/high: UInt64
+    offset: UInt32
+    offset/high: UInt32
+    event: UInt64
+}
+
+func Win32/File/FindData/size() : UInt64 {
+    return 592
+}
+
+func Win32/File/AttributeData/size() : UInt64 {
+    return 36
+}
+
+func Win32/File/HandleInformation/size() : UInt64 {
+    return 52
+}
+
+func Win32/File/SecurityAttributes/size() : UInt64 {
+    return 24
+}
+
+// 64-bit file size from a WIN32_FILE_ATTRIBUTE_DATA / WIN32_FIND_DATAW pair.
+func Win32/File/size/from/data(high: UInt32, low: UInt32) : UInt64 {
+    return ((high as UInt64) << 32) | (low as UInt64)
+}
+
+func Win32/File/security/attributes/init(target: ptr<Win32/File/SecurityAttributes>, inherit: UInt32) : Void {
+    if target == nil {
+        return
+    }
+    target\length = 24
+    target\pad = 0
+    target\descriptor = nil
+    target\inherit = inherit
+    target\pad2 = 0
+}
+
+// ---------------------------------------------------------------------------
+// kernel32 externs (real PE IAT imports).
+// ---------------------------------------------------------------------------
+
+@link(dll: \kernel32, symbol: "CreateFileW")
+extern func Win32/File/Create(path: ptr<UInt16>, desired/access: UInt32, share: UInt32, security: ptr<Void>, disposition: UInt32, flags: UInt32, template: UInt64) : UInt64
+
+@link(dll: \kernel32, symbol: "ReadFile")
+extern func Win32/File/Read(handle: UInt64, buffer: ptr<UInt8>, amount: UInt32, read/out: ptr<UInt32>, overlapped: ptr<Void>) : UInt32
+
+@link(dll: \kernel32, symbol: "WriteFile")
+extern func Win32/File/Write(handle: UInt64, buffer: ptr<UInt8>, amount: UInt32, written/out: ptr<UInt32>, overlapped: ptr<Void>) : UInt32
+
+@link(dll: \kernel32, symbol: "SetFilePointerEx")
+extern func Win32/File/SetFilePointerEx(handle: UInt64, distance: Int64, new/position: ptr<Int64>, method: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "GetFileSizeEx")
+extern func Win32/File/GetFileSizeEx(handle: UInt64, size/out: ptr<Int64>) : UInt32
+
+@link(dll: \kernel32, symbol: "FlushFileBuffers")
+extern func Win32/File/FlushFileBuffers(handle: UInt64) : UInt32
+
+@link(dll: \kernel32, symbol: "DeleteFileW")
+extern func Win32/File/DeleteFileW(path: ptr<UInt16>) : UInt32
+
+@link(dll: \kernel32, symbol: "MoveFileExW")
+extern func Win32/File/MoveFileExW(existing: ptr<UInt16>, target: ptr<UInt16>, flags: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "CopyFileW")
+extern func Win32/File/CopyFileW(existing: ptr<UInt16>, target: ptr<UInt16>, fail/if/exists: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "ReplaceFileW")
+extern func Win32/File/ReplaceFileW(replaced: ptr<UInt16>, replacement: ptr<UInt16>, backup: ptr<UInt16>, flags: UInt32, exclude: ptr<Void>, reserved: ptr<Void>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetFileAttributesW")
+extern func Win32/File/GetFileAttributesW(path: ptr<UInt16>) : UInt32
+
+@link(dll: \kernel32, symbol: "SetFileAttributesW")
+extern func Win32/File/SetFileAttributesW(path: ptr<UInt16>, attributes: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "GetFileAttributesExW")
+extern func Win32/File/GetFileAttributesExW(path: ptr<UInt16>, level: UInt32, data: ptr<Win32/File/AttributeData>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetFileInformationByHandle")
+extern func Win32/File/GetFileInformationByHandle(handle: UInt64, information: ptr<Win32/File/HandleInformation>) : UInt32
+
+@link(dll: \kernel32, symbol: "FindFirstFileW")
+extern func Win32/File/FindFirstFileW(mask: ptr<UInt16>, data: ptr<Win32/File/FindData>) : UInt64
+
+@link(dll: \kernel32, symbol: "FindNextFileW")
+extern func Win32/File/FindNextFileW(handle: UInt64, data: ptr<Win32/File/FindData>) : UInt32
+
+@link(dll: \kernel32, symbol: "FindClose")
+extern func Win32/File/FindClose(handle: UInt64) : UInt32
+
+@link(dll: \kernel32, symbol: "CreateDirectoryW")
+extern func Win32/File/CreateDirectoryW(path: ptr<UInt16>, security: ptr<Void>) : UInt32
+
+@link(dll: \kernel32, symbol: "RemoveDirectoryW")
+extern func Win32/File/RemoveDirectoryW(path: ptr<UInt16>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetFullPathNameW")
+extern func Win32/File/GetFullPathNameW(path: ptr<UInt16>, capacity: UInt32, buffer: ptr<UInt16>, part: ptr<Void>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetLongPathNameW")
+extern func Win32/File/GetLongPathNameW(path: ptr<UInt16>, buffer: ptr<UInt16>, capacity: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "GetShortPathNameW")
+extern func Win32/File/GetShortPathNameW(path: ptr<UInt16>, buffer: ptr<UInt16>, capacity: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "GetDiskFreeSpaceExW")
+extern func Win32/File/GetDiskFreeSpaceExW(path: ptr<UInt16>, free/to/caller: ptr<UInt64>, total: ptr<UInt64>, total/free: ptr<UInt64>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetDriveTypeW")
+extern func Win32/File/GetDriveTypeW(path: ptr<UInt16>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetLogicalDriveStringsW")
+extern func Win32/File/GetLogicalDriveStringsW(capacity: UInt32, buffer: ptr<UInt16>) : UInt32
+
+@link(dll: \kernel32, symbol: "DeviceIoControl")
+extern func Win32/File/DeviceIoControl(device: UInt64, code: UInt32, input: ptr<Void>, input/amount: UInt32, output: ptr<Void>, output/amount: UInt32, returned: ptr<UInt32>, overlapped: ptr<Void>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetVolumeInformationW")
+extern func Win32/File/GetVolumeInformationW(root/path: ptr<UInt16>, name: ptr<UInt16>, name/units: UInt32, serial: ptr<UInt32>, max/component: ptr<UInt32>, fs/flags: ptr<UInt32>, fs/name: ptr<UInt16>, fs/units: UInt32) : UInt32
+
+// ---------------------------------------------------------------------------
+// Handle operations.
+// ---------------------------------------------------------------------------
+
+func Win32/File/open(path: ptr<UInt16>, desired/access: UInt32, share: UInt32, disposition: UInt32, flags: UInt32) : UInt64 {
+    if path == nil {
+        return Win32/File/Invalid/Handle
+    }
+    return Win32/File/Create(path, desired/access, share, nil, disposition, flags, 0)
+}
+
+func Win32/File/read(handle: UInt64, buffer: ptr<UInt8>, amount: UInt32, read/out: ptr<UInt32>) : Bool {
+    if handle == Win32/File/Invalid/Handle || buffer == nil || read/out == nil {
+        return false
+    }
+    read/out[0] = 0
+    return Win32/File/Read(handle, buffer, amount, read/out, nil) != 0
+}
+
+func Win32/File/write(handle: UInt64, buffer: ptr<UInt8>, amount: UInt32, written/out: ptr<UInt32>) : Bool {
+    if handle == Win32/File/Invalid/Handle || buffer == nil || written/out == nil {
+        return false
+    }
+    written/out[0] = 0
+    return Win32/File/Write(handle, buffer, amount, written/out, nil) != 0
+}
+
+func Win32/File/seek(handle: UInt64, offset: Int64) : Bool {
+    if handle == Win32/File/Invalid/Handle {
+        return false
+    }
+    var position: Int64 = 0
+    return Win32/File/SetFilePointerEx(handle, offset, &position, Win32/File/Move/From/Start) != 0
+}
+
+func Win32/File/read/at(handle: UInt64, offset: UInt64, buffer: ptr<UInt8>, amount: UInt32, read/out: ptr<UInt32>) : Bool {
+    if !Win32/File/seek(handle, offset as Int64) {
+        return false
+    }
+    return Win32/File/read(handle, buffer, amount, read/out)
+}
+
+func Win32/File/write/at(handle: UInt64, offset: UInt64, buffer: ptr<UInt8>, amount: UInt32, written/out: ptr<UInt32>) : Bool {
+    if !Win32/File/seek(handle, offset as Int64) {
+        return false
+    }
+    return Win32/File/write(handle, buffer, amount, written/out)
+}
+
+// Current end-of-file offset, or Win32/File/Invalid/Size on failure.
+func Win32/File/size(handle: UInt64) : UInt64 {
+    if handle == Win32/File/Invalid/Handle {
+        return Win32/File/Invalid/Size
+    }
+    var length: Int64 = 0
+    if Win32/File/GetFileSizeEx(handle, &length) == 0 {
+        return Win32/File/Invalid/Size
+    }
+    return length as UInt64
+}
+
+func Win32/File/flush(handle: UInt64) : Bool {
+    if handle == Win32/File/Invalid/Handle {
+        return false
+    }
+    return Win32/File/FlushFileBuffers(handle) != 0
+}
+
+func Win32/File/information(handle: UInt64, information: ptr<Win32/File/HandleInformation>) : Bool {
+    if handle == Win32/File/Invalid/Handle || information == nil {
+        return false
+    }
+    return Win32/File/GetFileInformationByHandle(handle, information) != 0
+}
+
+func Win32/File/close(handle: UInt64) : Bool {
+    return Win32/Process/handle/close(handle)
+}
+
+// ---------------------------------------------------------------------------
+// Wide-path operations.
+// ---------------------------------------------------------------------------
+
+func Win32/File/attributes/wide(path: ptr<UInt16>) : UInt32 {
+    if path == nil {
+        return Win32/File/Invalid/Attributes
+    }
+    return Win32/File/GetFileAttributesW(path)
+}
+
+func Win32/File/set/attributes/wide(path: ptr<UInt16>, attributes: UInt32) : Bool {
+    if path == nil {
+        return false
+    }
+    return Win32/File/SetFileAttributesW(path, attributes) != 0
+}
+
+func Win32/File/attribute/data/wide(path: ptr<UInt16>, data: ptr<Win32/File/AttributeData>) : Bool {
+    if path == nil || data == nil {
+        return false
+    }
+    return Win32/File/GetFileAttributesExW(path, Win32/File/Info/Standard, data) != 0
+}
+
+func Win32/File/delete/wide(path: ptr<UInt16>) : Bool {
+    if path == nil {
+        return false
+    }
+    return Win32/File/DeleteFileW(path) != 0
+}
+
+func Win32/File/move/wide(existing: ptr<UInt16>, target: ptr<UInt16>, flags: UInt32) : Bool {
+    if existing == nil || target == nil {
+        return false
+    }
+    return Win32/File/MoveFileExW(existing, target, flags) != 0
+}
+
+func Win32/File/copy/wide(existing: ptr<UInt16>, target: ptr<UInt16>, fail/if/exists: UInt32) : Bool {
+    if existing == nil || target == nil {
+        return false
+    }
+    return Win32/File/CopyFileW(existing, target, fail/if/exists) != 0
+}
+
+func Win32/File/replace/wide(replaced: ptr<UInt16>, replacement: ptr<UInt16>, backup: ptr<UInt16>, flags: UInt32) : Bool {
+    if replaced == nil || replacement == nil {
+        return false
+    }
+    return Win32/File/ReplaceFileW(replaced, replacement, backup, flags, nil, nil) != 0
+}
+
+// Replace `replaced` with `replacement` (the replacement is consumed).  A
+// non-nil backup path keeps the previous content there.
+func Win32/File/replace/utf8(replaced: ptr<UInt8>, replacement: ptr<UInt8>, backup: ptr<UInt8>, flags: UInt32) : Bool {
+    if replaced == nil || replaced[0] == 0 || replacement == nil || replacement[0] == 0 {
+        return false
+    }
+    var wide/replaced: [1024]UInt16
+    var wide/replacement: [1024]UInt16
+    var wide/backup: [1024]UInt16
+    if Win32/Base/wide/from/utf8(replaced, &wide/replaced[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    if Win32/Base/wide/from/utf8(replacement, &wide/replacement[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    var backup/w: ptr<UInt16> = nil
+    if backup != nil {
+        if backup[0] == 0 {
+            return false
+        }
+        if Win32/Base/wide/from/utf8(backup, &wide/backup[0], 1024) == Win32/Base/Text/Failed {
+            return false
+        }
+        backup/w = &wide/backup[0]
+    }
+    return Win32/File/replace/wide(&wide/replaced[0], &wide/replacement[0], backup/w, flags)
+}
+
+func Win32/File/mkdir/wide(path: ptr<UInt16>) : Bool {
+    if path == nil {
+        return false
+    }
+    return Win32/File/CreateDirectoryW(path, nil) != 0
+}
+
+func Win32/File/rmdir/wide(path: ptr<UInt16>) : Bool {
+    if path == nil {
+        return false
+    }
+    return Win32/File/RemoveDirectoryW(path) != 0
+}
+
+// Canonical absolute path (GetFullPathNameW), NUL terminated in `buffer`.
+func Win32/File/full/path/wide(path: ptr<UInt16>, buffer: ptr<UInt16>, capacity: UInt32) : UInt32 {
+    if path == nil || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    return Win32/File/GetFullPathNameW(path, capacity, buffer, nil)
+}
+
+func Win32/File/long/path/wide(path: ptr<UInt16>, buffer: ptr<UInt16>, capacity: UInt32) : UInt32 {
+    if path == nil || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    return Win32/File/GetLongPathNameW(path, buffer, capacity)
+}
+
+func Win32/File/short/path/wide(path: ptr<UInt16>, buffer: ptr<UInt16>, capacity: UInt32) : UInt32 {
+    if path == nil || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    return Win32/File/GetShortPathNameW(path, buffer, capacity)
+}
+
+// Free/total space in bytes.  Any out pointer may be nil.
+func Win32/File/space/wide(path: ptr<UInt16>, free/to/caller: ptr<UInt64>, total: ptr<UInt64>, total/free: ptr<UInt64>) : Bool {
+    if path == nil {
+        return false
+    }
+    return Win32/File/GetDiskFreeSpaceExW(path, free/to/caller, total, total/free) != 0
+}
+
+func Win32/File/drive/type/wide(path: ptr<UInt16>) : UInt32 {
+    if path == nil {
+        return Win32/File/Drive/Unknown
+    }
+    return Win32/File/GetDriveTypeW(path)
+}
+
+func Win32/File/logical/drives/wide(buffer: ptr<UInt16>, capacity: UInt32) : UInt32 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    return Win32/File/GetLogicalDriveStringsW(capacity, buffer)
+}
+
+func Win32/File/volume/wide(root/path: ptr<UInt16>, name: ptr<UInt16>, name/units: UInt32, serial: ptr<UInt32>, max/component: ptr<UInt32>, flags: ptr<UInt32>, fs/name: ptr<UInt16>, fs/units: UInt32) : Bool {
+    if root/path == nil {
+        return false
+    }
+    return Win32/File/GetVolumeInformationW(root/path, name, name/units, serial, max/component, flags, fs/name, fs/units) != 0
+}
+
+func Win32/File/io/control(device: UInt64, code: UInt32, input: ptr<Void>, input/amount: UInt32, output: ptr<Void>, output/amount: UInt32, returned: ptr<UInt32>) : Bool {
+    if device == Win32/File/Invalid/Handle || returned == nil {
+        return false
+    }
+    returned[0] = 0
+    return Win32/File/DeviceIoControl(device, code, input, input/amount, output, output/amount, returned, nil) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Find enumeration (wide).
+// ---------------------------------------------------------------------------
+
+func Win32/File/find/first/wide(mask: ptr<UInt16>, data: ptr<Win32/File/FindData>) : UInt64 {
+    if mask == nil || data == nil {
+        return Win32/File/Invalid/Handle
+    }
+    return Win32/File/FindFirstFileW(mask, data)
+}
+
+func Win32/File/find/next(handle: UInt64, data: ptr<Win32/File/FindData>) : Bool {
+    if handle == Win32/File/Invalid/Handle || data == nil {
+        return false
+    }
+    return Win32/File/FindNextFileW(handle, data) != 0
+}
+
+func Win32/File/find/close(handle: UInt64) : Bool {
+    if handle == Win32/File/Invalid/Handle || handle == 0 {
+        return false
+    }
+    return Win32/File/FindClose(handle) != 0
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 helpers.  A path longer than Win32/Base/Wide/Capacity units is refused.
+// ---------------------------------------------------------------------------
+
+func Win32/File/open/utf8(path: ptr<UInt8>, desired/access: UInt32, share: UInt32, disposition: UInt32, flags: UInt32) : UInt64 {
+    if path == nil || path[0] == 0 {
+        return Win32/File/Invalid/Handle
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return Win32/File/Invalid/Handle
+    }
+    return Win32/File/open(&wide[0], desired/access, share, disposition, flags)
+}
+
+func Win32/File/attributes(path: ptr<UInt8>) : UInt32 {
+    if path == nil || path[0] == 0 {
+        return Win32/File/Invalid/Attributes
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return Win32/File/Invalid/Attributes
+    }
+    return Win32/File/attributes/wide(&wide[0])
+}
+
+func Win32/File/set/attributes(path: ptr<UInt8>, attributes: UInt32) : Bool {
+    if path == nil || path[0] == 0 {
+        return false
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/File/set/attributes/wide(&wide[0], attributes)
+}
+
+func Win32/File/attribute/data(path: ptr<UInt8>, data: ptr<Win32/File/AttributeData>) : Bool {
+    if path == nil || path[0] == 0 || data == nil {
+        return false
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/File/attribute/data/wide(&wide[0], data)
+}
+
+func Win32/File/delete(path: ptr<UInt8>) : Bool {
+    if path == nil || path[0] == 0 {
+        return false
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/File/delete/wide(&wide[0])
+}
+
+func Win32/File/move(existing: ptr<UInt8>, target: ptr<UInt8>, replace: UInt32) : Bool {
+    if existing == nil || existing[0] == 0 || target == nil || target[0] == 0 {
+        return false
+    }
+    var wide/existing: [1024]UInt16
+    var wide/target: [1024]UInt16
+    if Win32/Base/wide/from/utf8(existing, &wide/existing[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    if Win32/Base/wide/from/utf8(target, &wide/target[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    var flags: UInt32 = 0
+    if replace != 0 {
+        flags = Win32/File/Move/Replace/Existing
+    }
+    return Win32/File/move/wide(&wide/existing[0], &wide/target[0], flags)
+}
+
+func Win32/File/copy(existing: ptr<UInt8>, target: ptr<UInt8>, replace: UInt32) : Bool {
+    if existing == nil || existing[0] == 0 || target == nil || target[0] == 0 {
+        return false
+    }
+    var wide/existing: [1024]UInt16
+    var wide/target: [1024]UInt16
+    if Win32/Base/wide/from/utf8(existing, &wide/existing[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    if Win32/Base/wide/from/utf8(target, &wide/target[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    var fail/if/exists: UInt32 = 1
+    if replace != 0 {
+        fail/if/exists = 0
+    }
+    return Win32/File/copy/wide(&wide/existing[0], &wide/target[0], fail/if/exists)
+}
+
+func Win32/File/mkdir(path: ptr<UInt8>) : Bool {
+    if path == nil || path[0] == 0 {
+        return false
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/File/mkdir/wide(&wide[0])
+}
+
+func Win32/File/rmdir(path: ptr<UInt8>) : Bool {
+    if path == nil || path[0] == 0 {
+        return false
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/File/rmdir/wide(&wide[0])
+}
+
+// Canonical absolute UTF-8 path.  Returns the byte count (0 on failure).
+func Win32/File/full/path/path(path: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if path == nil || path[0] == 0 || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide/path: [1024]UInt16
+    var wide/out: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide/path[0], 1024) == Win32/Base/Text/Failed {
+        return 0
+    }
+    let units: UInt32 = Win32/File/full/path/wide(&wide/path[0], &wide/out[0], 1024)
+    if units == 0 || (units as UInt64) >= 1024 {
+        return 0
+    }
+    wide/out[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide/out[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+func Win32/File/long/path/path(path: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if path == nil || path[0] == 0 || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide/path: [1024]UInt16
+    var wide/out: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide/path[0], 1024) == Win32/Base/Text/Failed {
+        return 0
+    }
+    let units: UInt32 = Win32/File/long/path/wide(&wide/path[0], &wide/out[0], 1024)
+    if units == 0 || (units as UInt64) >= 1024 {
+        return 0
+    }
+    wide/out[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide/out[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+func Win32/File/short/path/path(path: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if path == nil || path[0] == 0 || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide/path: [1024]UInt16
+    var wide/out: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide/path[0], 1024) == Win32/Base/Text/Failed {
+        return 0
+    }
+    let units: UInt32 = Win32/File/short/path/wide(&wide/path[0], &wide/out[0], 1024)
+    if units == 0 || (units as UInt64) >= 1024 {
+        return 0
+    }
+    wide/out[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide/out[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+func Win32/File/space(path: ptr<UInt8>, free/to/caller: ptr<UInt64>, total: ptr<UInt64>, total/free: ptr<UInt64>) : Bool {
+    if path == nil || path[0] == 0 {
+        return false
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/File/space/wide(&wide[0], free/to/caller, total, total/free)
+}
+
+func Win32/File/drive/type(path: ptr<UInt8>) : UInt32 {
+    if path == nil || path[0] == 0 {
+        return Win32/File/Drive/Unknown
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return Win32/File/Drive/Unknown
+    }
+    return Win32/File/drive/type/wide(&wide[0])
+}
+
+// Enumerate the logical drive roots into a UTF-8 buffer as `C:\0D:\0` with a
+// final extra NUL.  Returns the number of bytes written.
+func Win32/File/logical/drives(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    let units: UInt32 = Win32/File/logical/drives/wide(&wide[0], 1024)
+    if units == 0 || (units as UInt64) + 2 > 1024 {
+        return 0
+    }
+    wide[units] = 0
+    wide[units + 1] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// Find an entry by UTF-8 wildcard; returns the search handle, or
+// Win32/File/Invalid/Handle when nothing matches.
+func Win32/File/find/first(mask: ptr<UInt8>, data: ptr<Win32/File/FindData>) : UInt64 {
+    if mask == nil || mask[0] == 0 || data == nil {
+        return Win32/File/Invalid/Handle
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(mask, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return Win32/File/Invalid/Handle
+    }
+    return Win32/File/find/first/wide(&wide[0], data)
+}
+
+// UTF-8 name of a find record (cFileName).  Returns the byte count.
+func Win32/File/find/name(data: ptr<Win32/File/FindData>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if data == nil || buffer == nil || capacity == 0 {
+        return 0
+    }
+    let written: UInt64 = Win32/Base/utf8/from/wide(&data\name[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// UTF-8 short (8.3) name of a find record.
+func Win32/File/find/alternate(data: ptr<Win32/File/FindData>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if data == nil || buffer == nil || capacity == 0 {
+        return 0
+    }
+    let written: UInt64 = Win32/Base/utf8/from/wide(&data\alternate/name[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// 64-bit size of a find record.
+func Win32/File/find/size/data(data: ptr<Win32/File/FindData>) : UInt64 {
+    if data == nil {
+        return Win32/File/Invalid/Size
+    }
+    return Win32/File/size/from/data(data\size/high, data\size/low)
+}
+
+// 64-bit size of an attribute record.
+func Win32/File/attribute/size/data(data: ptr<Win32/File/AttributeData>) : UInt64 {
+    if data == nil {
+        return Win32/File/Invalid/Size
+    }
+    return Win32/File/size/from/data(data\size/high, data\size/low)
+}

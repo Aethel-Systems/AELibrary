@@ -1,0 +1,184 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32ConsoleTest - win32 console layer gate.
+//
+// The runner captures stdout through a pipe, so the standard output handle is
+// not a console.  The test therefore allocates (or reuses) a console and opens
+// "CONOUT$" / "CONIN$" explicitly, then exercises buffer info, mode get/set,
+// WriteConsoleW, WriteConsoleOutputCharacterW, text attributes, cursor
+// positioning, the title pair, the input queue (WriteConsoleInputW followed by
+// ReadConsoleInputW) and AttachConsole.  Nothing is written to stdout except
+// the test result lines.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Base
+import CORE\Win32\Console
+import CORE\Win32\File
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var text: [512]UInt8
+
+    // --- a console of our own (AllocConsole fails if one already exists) ---
+    Win32/Console/allocate()
+    let console: UInt64 = Win32/File/open/utf8(cast<ptr<UInt8>>("CONOUT$"), Win32/File/Access/Read | Win32/File/Access/Write, Win32/File/Share/All, Win32/File/Disposition/Open/Existing, Win32/File/Attribute/Normal)
+    if console == Win32/File/Invalid/Handle {
+        print("FAIL console out")
+        failures = failures + 1
+        print("RESULT: FAIL", failures as UInt64)
+        return 1
+    }
+    print("ok console out")
+
+    // --- standard handle round trip ---------------------------------------
+    let previous: UInt64 = Win32/Console/std/error()
+    let std/set: Bool = Win32/Console/std/set(Win32/Console/Std/Error, console)
+    let standard: UInt64 = Win32/Console/std/handle(Win32/Console/Std/Error)
+    if std/set && standard == console {
+        print("ok std handle")
+    } else {
+        print("FAIL std handle")
+        failures = failures + 1
+    }
+    if previous != 0 && previous != Win32/Console/Invalid/Handle {
+        Win32/Console/std/set(Win32/Console/Std/Error, previous)
+    }
+
+    // --- screen buffer info ------------------------------------------------
+    var info: Win32/Console/ScreenBufferInfo
+    let info/ok: Bool = Win32/Console/info(console, &info)
+    if info/ok && info\attributes != 0 && info\size\x > 0 && info\size\y > 0 && info\window\right >= 0 {
+        print("ok console info")
+    } else {
+        print("FAIL console info")
+        failures = failures + 1
+    }
+
+    // --- mode --------------------------------------------------------------
+    var mode: UInt32 = 0
+    let mode/ok: Bool = Win32/Console/mode/get(console, &mode)
+    let mode/set: Bool = Win32/Console/mode/set(console, mode)
+    if mode/ok && mode/set && mode != 0 {
+        print("ok console mode")
+    } else {
+        print("FAIL console mode")
+        failures = failures + 1
+    }
+
+    // --- WriteConsoleW through the UTF-8 helper ----------------------------
+    var written: UInt32 = 0
+    let wrote: Bool = Win32/Console/write/utf8(console, cast<ptr<UInt8>>("aet-win32-console"), &written)
+    if wrote && written == 17 {
+        print("ok write console")
+    } else {
+        print("FAIL write console")
+        failures = failures + 1
+    }
+
+    // --- WriteConsoleOutputCharacterW --------------------------------------
+    var characters: [4]UInt16
+    characters[0] = 65
+    characters[1] = 69
+    characters[2] = 84
+    characters[3] = 0
+    var placed: UInt32 = 0
+    let output/ok: Bool = Win32/Console/write/output/character(console, &characters[0], 3, 0, 0, &placed)
+    if output/ok && placed == 3 {
+        print("ok write output character")
+    } else {
+        print("FAIL write output character")
+        failures = failures + 1
+    }
+
+    // --- colour and cursor -------------------------------------------------
+    let attribute/ok: Bool = Win32/Console/text/attribute(console, Win32/Console/Color/Default)
+    let cursor/ok: Bool = Win32/Console/cursor/position(console, 0, 1)
+    if attribute/ok && cursor/ok {
+        print("ok attribute and cursor")
+    } else {
+        print("FAIL attribute and cursor")
+        failures = failures + 1
+    }
+
+    // --- title -------------------------------------------------------------
+    let title/set: Bool = Win32/Console/title/set/utf8(cast<ptr<UInt8>>("AET Win32 console test"))
+    let title/units: UInt64 = Win32/Console/title/get/utf8(&text[0], 512)
+    if title/set && title/units > 0 {
+        print("ok title")
+    } else {
+        print("FAIL title")
+        failures = failures + 1
+    }
+
+    // --- input queue -------------------------------------------------------
+    let input: UInt64 = Win32/File/open/utf8(cast<ptr<UInt8>>("CONIN$"), Win32/File/Access/Read | Win32/File/Access/Write, Win32/File/Share/All, Win32/File/Disposition/Open/Existing, Win32/File/Attribute/Normal)
+    if input != Win32/File/Invalid/Handle {
+        print("ok console in")
+        var events: UInt32 = 0
+        let count/ok: Bool = Win32/Console/input/count(input, &events)
+        if count/ok {
+            print("ok input count")
+        } else {
+            print("FAIL input count")
+            failures = failures + 1
+        }
+        // Push one harmless key-up record so ReadConsoleInputW cannot block.
+        var record: Win32/Console/InputRecord
+        record\event/type = Win32/Console/Event/Key
+        record\pad = 0
+        var i: UInt64 = 0
+        while i < 16 {
+            record\event[i] = 0
+            i = i + 1
+        }
+        record\event[4] = 1
+        record\event[6] = 0x87
+        var pushed: UInt32 = 0
+        let push/ok: Bool = Win32/Console/input/write(input, &record, 1, &pushed)
+        var read/record: Win32/Console/InputRecord
+        var read/out: UInt32 = 0
+        var saw/key: Bool = false
+        var drained: UInt32 = 0
+        let after: Bool = Win32/Console/input/count(input, &drained)
+        var round: UInt64 = 0
+        while round < 8 && drained > 0 {
+            let read/ok: Bool = Win32/Console/input/read(input, &read/record, 1, &read/out)
+            if read/ok && read/out == 1 && read/record\event/type == Win32/Console/Event/Key {
+                saw/key = true
+            }
+            round = round + 1
+            Win32/Console/input/count(input, &drained)
+        }
+        if push/ok && pushed == 1 && after && saw/key {
+            print("ok input read")
+        } else {
+            print("FAIL input read")
+            failures = failures + 1
+        }
+        Win32/File/close(input)
+    } else {
+        print("FAIL console in")
+        failures = failures + 1
+    }
+
+    // --- release the console and attach to the parent's console ------------
+    Win32/File/close(console)
+    let released: Bool = Win32/Console/release()
+    if released {
+        let attached: Bool = Win32/Console/attach(Win32/Console/Attach/Parent)
+        if attached {
+            print("ok attach")
+        } else {
+            print("ok attach skipped")
+        }
+    } else {
+        print("ok attach skipped")
+    }
+
+    if failures == 0 {
+        print("RESULT: PASS")
+        return 0
+    }
+    print("RESULT: FAIL", failures as UInt64)
+    return 1
+}

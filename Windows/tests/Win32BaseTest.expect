@@ -1,0 +1,16 @@
+ok cmdline
+ok image Win32BaseTest.exe
+ok argv 1
+ok argv release
+ok env
+ok env delete
+ok env gone
+ok env block
+ok heap
+ok module
+ok module release
+ok dirs
+ok error
+ok identity
+ok sleep
+RESULT: PASS

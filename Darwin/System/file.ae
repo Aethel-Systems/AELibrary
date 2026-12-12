@@ -1,0 +1,523 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/System/File - libSystem file and directory calls.
+//
+// The lower-case `Darwin/File/...` helpers are the ergonomic surface: they
+// return Bool for predicates and Int64 for sizes.  The upper-case entries are
+// thin mirrors of the C entry points and return the raw libSystem value.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+
+// ---------------------------------------------------------------------------
+// open(2) flags and modes (Darwin <fcntl.h>)
+// ---------------------------------------------------------------------------
+
+const Darwin/File/Read/Only:        Int32 = 0
+const Darwin/File/Write/Only:       Int32 = 1
+const Darwin/File/Read/Write:       Int32 = 2
+const Darwin/File/Create/Flag:      Int32 = 0x0200
+const Darwin/File/Truncate/Flag:    Int32 = 0x0400
+const Darwin/File/Append/Flag:      Int32 = 0x0008
+const Darwin/File/Exclusive/Flag:   Int32 = 0x0800
+const Darwin/File/No/Block/Flag:    Int32 = 0x0004
+const Darwin/File/Close/On/Exec:    Int32 = 0x1000000
+
+const Darwin/File/Seek/Start:       Int32 = 0
+const Darwin/File/Seek/Current:     Int32 = 1
+const Darwin/File/Seek/End:         Int32 = 2
+
+const Darwin/File/Control/Get/Flags:             Int32 = 3
+const Darwin/File/Control/Set/Flags:             Int32 = 4
+const Darwin/File/Control/Get/Descriptor/Flags:  Int32 = 1
+const Darwin/File/Control/Set/Descriptor/Flags:  Int32 = 2
+
+const Darwin/File/Mode/Read:        Int32 = 4
+const Darwin/File/Mode/Write:       Int32 = 2
+const Darwin/File/Mode/Execute:     Int32 = 1
+
+const Darwin/File/Type/Mask:        UInt16 = 0xF000
+const Darwin/File/Type/Regular:     UInt16 = 0x8000
+const Darwin/File/Type/Directory:   UInt16 = 0x4000
+const Darwin/File/Type/Symbolic:    UInt16 = 0xA000
+const Darwin/File/Type/Socket:      UInt16 = 0xC000
+
+const Darwin/File/Io/Available:     UInt64 = 0x4004667F
+
+const Darwin/Poll/Read:             Int16 = 0x0001
+const Darwin/Poll/Write:            Int16 = 0x0004
+const Darwin/Poll/Error:            Int16 = 0x0008
+const Darwin/Poll/Hangup:           Int16 = 0x0010
+
+// ---------------------------------------------------------------------------
+// Descriptor entry points
+// ---------------------------------------------------------------------------
+
+// Apple's arm64 ABI passes the *variadic* tail of a C call on the stack, not
+// in x2/x3.  The libSystem entries `open`, `openat`, `fcntl` and `ioctl` are
+// variadic, so the Aethelium declarations put the single variadic value in the
+// ninth parameter slot (the first stack argument) and pad x2..x7 with zero.
+// The user-facing wrappers below pass those pads; no caller has to know.
+@link(dylib: \System, symbol: \open)
+extern func Darwin/File/Open/Variadic(path: ptr<UInt8>, flags: Int32,
+                                      pad1: Int64, pad2: Int64, pad3: Int64,
+                                      pad4: Int64, pad5: Int64, pad6: Int64,
+                                      mode: Int64) : Int32
+
+@link(dylib: \System, symbol: \openat)
+extern func Darwin/File/Open/At/Variadic(parent: Int32, path: ptr<UInt8>,
+                                         flags: Int32, pad1: Int64, pad2: Int64,
+                                         pad3: Int64, pad4: Int64, pad5: Int64,
+                                         mode: Int64) : Int32
+
+@link(dylib: \System, symbol: \creat)
+extern func Darwin/File/Create(path: ptr<UInt8>, mode: Int32) : Int32
+
+@link(dylib: \System, symbol: \read)
+extern func Darwin/File/Read(descriptor: Int32, buffer: ptr<UInt8>,
+                             count: UInt64) : Int64
+
+@link(dylib: \System, symbol: \pread)
+extern func Darwin/File/Pre/Read(descriptor: Int32, buffer: ptr<UInt8>,
+                                 count: UInt64, offset: Int64) : Int64
+
+@link(dylib: \System, symbol: \write)
+extern func Darwin/File/Write(descriptor: Int32, buffer: ptr<UInt8>,
+                              count: UInt64) : Int64
+
+@link(dylib: \System, symbol: \pwrite)
+extern func Darwin/File/Pre/Write(descriptor: Int32, buffer: ptr<UInt8>,
+                                  count: UInt64, offset: Int64) : Int64
+
+@link(dylib: \System, symbol: \lseek)
+extern func Darwin/File/Seek(descriptor: Int32, offset: Int64,
+                             whence: Int32) : Int64
+
+@link(dylib: \System, symbol: \close)
+extern func Darwin/File/Close(descriptor: Int32) : Int32
+
+@link(dylib: \System, symbol: \fsync)
+extern func Darwin/File/Sync(descriptor: Int32) : Int32
+
+@link(dylib: \System, symbol: \fdatasync)
+extern func Darwin/File/Data/Sync(descriptor: Int32) : Int32
+
+@link(dylib: \System, symbol: \truncate)
+extern func Darwin/File/Truncate(path: ptr<UInt8>, length: Int64) : Int32
+
+@link(dylib: \System, symbol: \ftruncate)
+extern func Darwin/File/Set/Length(descriptor: Int32, length: Int64) : Int32
+
+@link(dylib: \System, symbol: \stat)
+extern func Darwin/File/Stat(path: ptr<UInt8>, info: ptr<Darwin/Stat>) : Int32
+
+@link(dylib: \System, symbol: \fstat)
+extern func Darwin/File/Descriptor/Stat(descriptor: Int32,
+                                        info: ptr<Darwin/Stat>) : Int32
+
+@link(dylib: \System, symbol: \lstat)
+extern func Darwin/File/Link/Stat(path: ptr<UInt8>,
+                                  info: ptr<Darwin/Stat>) : Int32
+
+@link(dylib: \System, symbol: \unlink)
+extern func Darwin/File/Unlink(path: ptr<UInt8>) : Int32
+
+@link(dylib: \System, symbol: \unlinkat)
+extern func Darwin/File/Unlink/At(parent: Int32, path: ptr<UInt8>,
+                                  flags: Int32) : Int32
+
+@link(dylib: \System, symbol: \rename)
+extern func Darwin/File/Rename(from: ptr<UInt8>, to: ptr<UInt8>) : Int32
+
+@link(dylib: \System, symbol: \renameat)
+extern func Darwin/File/Rename/At(from/parent: Int32, from: ptr<UInt8>,
+                                  to/parent: Int32, to: ptr<UInt8>) : Int32
+
+@link(dylib: \System, symbol: \link)
+extern func Darwin/File/Hard/Link(from: ptr<UInt8>, to: ptr<UInt8>) : Int32
+
+@link(dylib: \System, symbol: \symlink)
+extern func Darwin/File/Sym/Link(from: ptr<UInt8>, to: ptr<UInt8>) : Int32
+
+@link(dylib: \System, symbol: \readlink)
+extern func Darwin/File/Read/Link(path: ptr<UInt8>, buffer: ptr<UInt8>,
+                                  capacity: UInt64) : Int64
+
+@link(dylib: \System, symbol: \mkdir)
+extern func Darwin/File/Make/Dir(path: ptr<UInt8>, mode: Int32) : Int32
+
+@link(dylib: \System, symbol: \rmdir)
+extern func Darwin/File/Remove/Dir(path: ptr<UInt8>) : Int32
+
+@link(dylib: \System, symbol: \chdir)
+extern func Darwin/File/Change/Dir(path: ptr<UInt8>) : Int32
+
+@link(dylib: \System, symbol: \getcwd)
+extern func Darwin/File/Current/Dir(buffer: ptr<UInt8>,
+                                    capacity: UInt64) : ptr<UInt8>
+
+@link(dylib: \System, symbol: \realpath)
+extern func Darwin/File/Real/Path(path: ptr<UInt8>,
+                                  resolved: ptr<UInt8>) : ptr<UInt8>
+
+@link(dylib: \System, symbol: \access)
+extern func Darwin/File/Access(path: ptr<UInt8>, mode: Int32) : Int32
+
+@link(dylib: \System, symbol: \chmod)
+extern func Darwin/File/Change/Mode(path: ptr<UInt8>, mode: Int32) : Int32
+
+@link(dylib: \System, symbol: \fchmod)
+extern func Darwin/File/Descriptor/Change/Mode(descriptor: Int32,
+                                               mode: Int32) : Int32
+
+@link(dylib: \System, symbol: \chown)
+extern func Darwin/File/Change/Owner(path: ptr<UInt8>, owner: Int32,
+                                     group/id: Int32) : Int32
+
+@link(dylib: \System, symbol: \fchown)
+extern func Darwin/File/Descriptor/Change/Owner(descriptor: Int32,
+                                                owner: Int32,
+                                                group/id: Int32) : Int32
+
+@link(dylib: \System, symbol: \utimes)
+extern func Darwin/File/Set/Times(path: ptr<UInt8>,
+                                  values: ptr<Darwin/Timeval>) : Int32
+
+@link(dylib: \System, symbol: \futimes)
+extern func Darwin/File/Descriptor/Set/Times(descriptor: Int32,
+                                             values: ptr<Darwin/Timeval>) : Int32
+
+@link(dylib: \System, symbol: \dup)
+extern func Darwin/File/Duplicate(descriptor: Int32) : Int32
+
+@link(dylib: \System, symbol: \dup2)
+extern func Darwin/File/Duplicate/To(descriptor: Int32,
+                                     target: Int32) : Int32
+
+@link(dylib: \System, symbol: \fcntl)
+extern func Darwin/File/Control/Variadic(descriptor: Int32, command: Int32,
+                                         pad1: Int64, pad2: Int64, pad3: Int64,
+                                         pad4: Int64, pad5: Int64, pad6: Int64,
+                                         value: Int64) : Int32
+
+@link(dylib: \System, symbol: \ioctl)
+extern func Darwin/File/Io/Control/Variadic(descriptor: Int32, request: UInt64,
+                                            pad1: Int64, pad2: Int64,
+                                            pad3: Int64, pad4: Int64,
+                                            pad5: Int64, pad6: Int64,
+                                            value: UInt64) : Int32
+
+@link(dylib: \System, symbol: \poll)
+extern func Darwin/File/Poll(descriptors: ptr<Darwin/PollFd>,
+                             count: UInt32, timeout: Int32) : Int32
+
+@link(dylib: \System, symbol: \statfs)
+extern func Darwin/File/Stat/Fs(path: ptr<UInt8>,
+                                info: ptr<Darwin/StatFs>) : Int32
+
+@link(dylib: \System, symbol: \fstatfs)
+extern func Darwin/File/Descriptor/Stat/Fs(descriptor: Int32,
+                                           info: ptr<Darwin/StatFs>) : Int32
+
+// ---------------------------------------------------------------------------
+// Variadic shims: the public three-argument spellings of open/openat/fcntl/ioctl
+// ---------------------------------------------------------------------------
+
+func Darwin/File/Open(path: ptr<UInt8>, flags: Int32, mode: Int32) : Int32 {
+    return Darwin/File/Open/Variadic(path, flags, 0, 0, 0, 0, 0, 0,
+                                     cast<Int64>(mode))
+}
+
+func Darwin/File/Open/At(parent: Int32, path: ptr<UInt8>, flags: Int32,
+                         mode: Int32) : Int32 {
+    return Darwin/File/Open/At/Variadic(parent, path, flags, 0, 0, 0, 0, 0,
+                                        cast<Int64>(mode))
+}
+
+func Darwin/File/Control(descriptor: Int32, command: Int32,
+                         value: Int64) : Int32 {
+    return Darwin/File/Control/Variadic(descriptor, command, 0, 0, 0, 0, 0, 0,
+                                        value)
+}
+
+func Darwin/File/Io/Control(descriptor: Int32, request: UInt64,
+                            value: ptr<UInt8>) : Int32 {
+    return Darwin/File/Io/Control/Variadic(descriptor, request, 0, 0, 0, 0, 0, 0,
+                                           cast<UInt64>(value))
+}
+
+// ---------------------------------------------------------------------------
+// Directory entry points (DIR is opaque; entries are struct dirent views)
+// ---------------------------------------------------------------------------
+
+@packed
+struct Darwin/Dirent {
+    inode: UInt64           // 0
+    seek/offset: UInt64     // 8
+    record/length: UInt16   // 16
+    name/length: UInt16     // 18
+    type: UInt8             // 20
+    name: [1024]UInt8       // 21
+}
+
+@link(dylib: \System, symbol: \opendir)
+extern func Darwin/File/Dir/Open(path: ptr<UInt8>) : ptr<UInt8>
+
+@link(dylib: \System, symbol: \readdir)
+extern func Darwin/File/Dir/Read(handle: ptr<UInt8>) : ptr<Darwin/Dirent>
+
+@link(dylib: \System, symbol: \closedir)
+extern func Darwin/File/Dir/Close(handle: ptr<UInt8>) : Int32
+
+// Legacy getdirentries(2): kept for ABI completeness.  On a 64-bit-inode
+// Darwin build the modern replacement is readdir over an opendir handle;
+// this entry is declared but the library steers callers to the iterator.
+@link(dylib: \System, symbol: \getdirentries)
+extern func Darwin/File/Dir/Entries(descriptor: Int32, buffer: ptr<UInt8>,
+                                    count: Int32,
+                                    base: ptr<Int64>) : Int32
+
+// ---------------------------------------------------------------------------
+// Descriptor-set helpers (fd_set bridge)
+// ---------------------------------------------------------------------------
+
+func Darwin/FdSet/Clear(set: ptr<Darwin/FdSet>) : Void {
+    var index: Int32 = 0
+    while index < 32 {
+        set\words[index] = 0
+        index = index + 1
+    }
+}
+
+func Darwin/FdSet/Set(set: ptr<Darwin/FdSet>, descriptor: Int32) : Void {
+    let word: Int32 = descriptor ÷ 32
+    let bit: Int32 = descriptor & 31
+    set\words[word] = set\words[word] | (1 << bit)
+}
+
+func Darwin/FdSet/Test(set: ptr<Darwin/FdSet>, descriptor: Int32) : Bool {
+    let word: Int32 = descriptor ÷ 32
+    let bit: Int32 = descriptor & 31
+    return (set\words[word] & (1 << bit)) != 0
+}
+
+func Darwin/FdSet/Is/Set(set: ptr<Darwin/FdSet>, descriptor: Int32) : Bool {
+    return Darwin/FdSet/Test(set, descriptor)
+}
+
+// select(2) is implemented on top of poll(2): macOS syscall numbers are not a
+// stable ABI, and poll(2) is the libSystem entry the rest of this layer uses.
+// The bridge covers descriptors 0..255; descriptor values >= 256 are not
+// translated (the result sets are cleared and polled only for the first 256
+// descriptors).
+func Darwin/File/Select(width: Int32, read/set: ptr<Darwin/FdSet>,
+                        write/set: ptr<Darwin/FdSet>,
+                        error/set: ptr<Darwin/FdSet>,
+                        timeout: ptr<Darwin/Timeval>) : Int32 {
+    var entries: [256]Darwin/PollFd
+    var count: Int32 = 0
+    var index: Int32 = 0
+    var limit: Int32 = width
+    if limit > 256 {
+        limit = 256
+    }
+    while index < limit {
+        var events: Int16 = 0
+        if read/set != nil {
+            if Darwin/FdSet/Test(read/set, index) {
+                events = events | Darwin/Poll/Read
+            }
+        }
+        if write/set != nil {
+            if Darwin/FdSet/Test(write/set, index) {
+                events = events | Darwin/Poll/Write
+            }
+        }
+        if error/set != nil {
+            if Darwin/FdSet/Test(error/set, index) {
+                events = events | Darwin/Poll/Error
+            }
+        }
+        if events != 0 {
+            let slot: ptr<Darwin/PollFd> = &entries[count]
+            slot\descriptor = index
+            slot\events = events
+            slot\returned = 0
+            count = count + 1
+        }
+        index = index + 1
+    }
+    var milliseconds: Int32 = -1
+    if timeout != nil {
+        let seconds: Int64 = timeout\seconds
+        let micros: Int64 = timeout\micros
+        milliseconds = cast<Int32>(seconds * 1000 + micros ÷ 1000)
+    }
+    let ready: Int32 = Darwin/File/Poll(&entries[0], cast<UInt32>(count),
+                                        milliseconds)
+    if read/set != nil {
+        Darwin/FdSet/Clear(read/set)
+    }
+    if write/set != nil {
+        Darwin/FdSet/Clear(write/set)
+    }
+    if error/set != nil {
+        Darwin/FdSet/Clear(error/set)
+    }
+    if ready <= 0 {
+        return ready
+    }
+    var result: Int32 = 0
+    var scan: Int32 = 0
+    while scan < count {
+        let slot: ptr<Darwin/PollFd> = &entries[scan]
+        if slot\returned != 0 {
+            let descriptor: Int32 = slot\descriptor
+            if read/set != nil {
+                if (slot\returned & Darwin/Poll/Read) != 0 {
+                    Darwin/FdSet/Set(read/set, descriptor)
+                    result = result + 1
+                }
+            }
+            if write/set != nil {
+                if (slot\returned & Darwin/Poll/Write) != 0 {
+                    Darwin/FdSet/Set(write/set, descriptor)
+                }
+            }
+            if error/set != nil {
+                if (slot\returned & (Darwin/Poll/Error | Darwin/Poll/Hangup)) != 0 {
+                    Darwin/FdSet/Set(error/set, descriptor)
+                }
+            }
+        }
+        scan = scan + 1
+    }
+    if result == 0 {
+        result = ready
+    }
+    return result
+}
+
+// ---------------------------------------------------------------------------
+// High-level UTF-8 helpers
+// ---------------------------------------------------------------------------
+
+func Darwin/File/open(path: ptr<UInt8>, flags: Int32, mode: Int32) : Int32 {
+    return Darwin/File/Open(path, flags, mode)
+}
+
+func Darwin/File/read(descriptor: Int32, buffer: ptr<UInt8>,
+                      count: UInt64) : Int64 {
+    return Darwin/File/Read(descriptor, buffer, count)
+}
+
+func Darwin/File/write(descriptor: Int32, buffer: ptr<UInt8>,
+                       count: UInt64) : Int64 {
+    return Darwin/File/Write(descriptor, buffer, count)
+}
+
+func Darwin/File/seek(descriptor: Int32, offset: Int64,
+                      whence: Int32) : Int64 {
+    return Darwin/File/Seek(descriptor, offset, whence)
+}
+
+func Darwin/File/close(descriptor: Int32) : Int32 {
+    return Darwin/File/Close(descriptor)
+}
+
+func Darwin/File/size(path: ptr<UInt8>) : Int64 {
+    var info: Darwin/Stat
+    if Darwin/File/Stat(path, &info) != 0 {
+        return -1
+    }
+    return info\size
+}
+
+func Darwin/File/exists(path: ptr<UInt8>) : Bool {
+    return Darwin/File/Access(path, 0) == 0
+}
+
+func Darwin/File/is/dir(path: ptr<UInt8>) : Bool {
+    var info: Darwin/Stat
+    if Darwin/File/Stat(path, &info) != 0 {
+        return false
+    }
+    return (info\mode & Darwin/File/Type/Mask) == Darwin/File/Type/Directory
+}
+
+func Darwin/File/is/file(path: ptr<UInt8>) : Bool {
+    var info: Darwin/Stat
+    if Darwin/File/Stat(path, &info) != 0 {
+        return false
+    }
+    return (info\mode & Darwin/File/Type/Mask) == Darwin/File/Type/Regular
+}
+
+func Darwin/File/is/link(path: ptr<UInt8>) : Bool {
+    var info: Darwin/Stat
+    if Darwin/File/Link/Stat(path, &info) != 0 {
+        return false
+    }
+    return (info\mode & Darwin/File/Type/Mask) == Darwin/File/Type/Symbolic
+}
+
+func Darwin/File/delete(path: ptr<UInt8>) : Bool {
+    return Darwin/File/Unlink(path) == 0
+}
+
+func Darwin/File/move(from: ptr<UInt8>, to: ptr<UInt8>) : Bool {
+    return Darwin/File/Rename(from, to) == 0
+}
+
+func Darwin/File/mkdir(path: ptr<UInt8>, mode: Int32) : Bool {
+    return Darwin/File/Make/Dir(path, mode) == 0
+}
+
+func Darwin/File/rmdir(path: ptr<UInt8>) : Bool {
+    return Darwin/File/Remove/Dir(path) == 0
+}
+
+// `list` opens a directory iterator; Darwin/Dir/Next yields each entry.
+func Darwin/File/list(path: ptr<UInt8>, out/handle: ptr<ptr<UInt8>>) : Int32 {
+    return Darwin/Dir/Open(path, out/handle)
+}
+
+// ---------------------------------------------------------------------------
+// Directory iterator: Darwin/Dir/Open -> Darwin/Dir/Next -> Darwin/Dir/Close
+// ---------------------------------------------------------------------------
+
+func Darwin/Dir/Open(path: ptr<UInt8>, out/handle: ptr<ptr<UInt8>>) : Int32 {
+    let handle: ptr<UInt8> = Darwin/File/Dir/Open(path)
+    out/handle[0] = handle
+    if handle == nil {
+        return -1
+    }
+    return 0
+}
+
+func Darwin/Dir/Next(handle: ptr<UInt8>) : ptr<Darwin/Dirent> {
+    return Darwin/File/Dir/Read(handle)
+}
+
+func Darwin/Dir/Close(handle: ptr<UInt8>) : Int32 {
+    return Darwin/File/Dir/Close(handle)
+}
+
+func Darwin/File/count(path: ptr<UInt8>) : Int64 {
+    var handle: ptr<UInt8> = nil
+    if Darwin/Dir/Open(path, &handle) != 0 {
+        return -1
+    }
+    var total: Int64 = 0
+    loop {
+        let entry: ptr<Darwin/Dirent> = Darwin/Dir/Next(handle)
+        if entry == nil {
+            break
+        }
+        let name: ptr<UInt8> = &entry\name[0]
+        if name[0] != 46 {
+            total = total + 1
+        }
+    }
+    Darwin/Dir/Close(handle)
+    return total
+}

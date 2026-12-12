@@ -1,0 +1,149 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/System/System - sysctl, uname, limits and usage.
+//
+// The MIB numbers are the Darwin <sys/sysctl.h> values.  String values are
+// copied into caller buffers so no static state and no hidden allocation is
+// involved.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+
+const Darwin/System/Ctl/Kern:       Int32 = 1
+const Darwin/System/Ctl/Hw:         Int32 = 6
+
+const Darwin/System/Kern/Os/Release:  Int32 = 2
+const Darwin/System/Kern/Version:     Int32 = 6
+const Darwin/System/Kern/Hostname:    Int32 = 10
+const Darwin/System/Kern/Os/Version:  Int32 = 65
+
+const Darwin/System/Hw/Machine:       Int32 = 6
+const Darwin/System/Hw/Cpu/Count:     Int32 = 3
+const Darwin/System/Hw/Page/Size:     Int32 = 7
+const Darwin/System/Hw/Memory/Size:   Int32 = 24
+
+const Darwin/System/Config/Page/Size:        Int32 = 29
+const Darwin/System/Config/Cpu/Online:       Int32 = 58
+
+const Darwin/System/Limit/Cpu:               Int32 = 0
+const Darwin/System/Limit/Stack:             Int32 = 3
+const Darwin/System/Limit/Descriptors:       Int32 = 8
+
+const Darwin/System/Usage/Self:               Int32 = 0
+const Darwin/System/Usage/Children:           Int32 = -1
+
+@link(dylib: \System, symbol: \sysctl)
+extern func Darwin/System/Sysctl(name: ptr<Int32>, name/count: UInt32,
+                                 out/value: ptr<UInt8>,
+                                 out/length: ptr<UInt64>,
+                                 new/value: ptr<UInt8>,
+                                 new/length: UInt64) : Int32
+
+@link(dylib: \System, symbol: "sysctlbyname")
+extern func Darwin/System/Sysctl/Name(name: ptr<UInt8>, out/value: ptr<UInt8>,
+                                      out/length: ptr<UInt64>,
+                                      new/value: ptr<UInt8>,
+                                      new/length: UInt64) : Int32
+
+@link(dylib: \System, symbol: \uname)
+extern func Darwin/System/uname(info: ptr<Darwin/Utsname>) : Int32
+
+@link(dylib: \System, symbol: \getloadavg)
+extern func Darwin/System/Load/Average(values: ptr<UInt8>,
+                                       count: Int32) : Int32
+
+@link(dylib: \System, symbol: \sysconf)
+extern func Darwin/System/Conf(name: Int32) : Int64
+
+@link(dylib: \System, symbol: \getrlimit)
+extern func Darwin/System/Limit/Get(resource: Int32,
+                                    limit: ptr<Darwin/Rlimit>) : Int32
+
+@link(dylib: \System, symbol: \setrlimit)
+extern func Darwin/System/Limit/Set(resource: Int32,
+                                    limit: ptr<Darwin/Rlimit>) : Int32
+
+@link(dylib: \System, symbol: \getrusage)
+extern func Darwin/System/Usage/Get(who: Int32,
+                                    usage: ptr<Darwin/Rusage>) : Int32
+
+// ---------------------------------------------------------------------------
+// High-level helpers
+// ---------------------------------------------------------------------------
+
+func Darwin/System/read/name(name: ptr<UInt8>, buffer: ptr<UInt8>,
+                             capacity: UInt64) : UInt64 {
+    var length: UInt64 = capacity
+    if Darwin/System/Sysctl/Name(name, buffer, &length, nil, 0) != 0 {
+        return 0
+    }
+    if length > capacity {
+        return 0
+    }
+    return length
+}
+
+func Darwin/System/read/value(name: ptr<UInt8>, buffer: ptr<UInt8>,
+                              capacity: UInt64) : Bool {
+    var length: UInt64 = capacity
+    return Darwin/System/Sysctl/Name(name, buffer, &length, nil, 0) == 0
+}
+
+func Darwin/System/name(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if capacity < 6 {
+        return 0
+    }
+    buffer[0] = 109
+    buffer[1] = 97
+    buffer[2] = 99
+    buffer[3] = 79
+    buffer[4] = 83
+    buffer[5] = 0
+    return 5
+}
+
+func Darwin/System/version(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    return Darwin/System/read/name(cast<ptr<UInt8>>("kern.osrelease"),
+                                   buffer, capacity)
+}
+
+func Darwin/System/product/version(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    return Darwin/System/read/name(cast<ptr<UInt8>>("kern.osproductversion"),
+                                   buffer, capacity)
+}
+
+func Darwin/System/machine(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    return Darwin/System/read/name(cast<ptr<UInt8>>("hw.machine"),
+                                   buffer, capacity)
+}
+
+func Darwin/System/hostname(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    return Darwin/System/read/name(cast<ptr<UInt8>>("kern.hostname"),
+                                   buffer, capacity)
+}
+
+func Darwin/System/memory/size() : UInt64 {
+    var value: UInt64 = 0
+    if Darwin/System/read/value(cast<ptr<UInt8>>("hw.memsize"),
+                                cast<ptr<UInt8>>(&value), 8) == false {
+        return 0
+    }
+    return value
+}
+
+func Darwin/System/cpu/count() : Int32 {
+    var value: Int32 = 0
+    if Darwin/System/read/value(cast<ptr<UInt8>>("hw.ncpu"),
+                                cast<ptr<UInt8>>(&value), 4) == false {
+        let fallback: Int64 = Darwin/System/Conf(Darwin/System/Config/Cpu/Online)
+        return cast<Int32>(fallback)
+    }
+    return value
+}
+
+func Darwin/System/limit(resource: Int32, limit: ptr<Darwin/Rlimit>) : Int32 {
+    return Darwin/System/Limit/Get(resource, limit)
+}
+
+func Darwin/System/usage(usage: ptr<Darwin/Rusage>) : Int32 {
+    return Darwin/System/Usage/Get(Darwin/System/Usage/Self, usage)
+}

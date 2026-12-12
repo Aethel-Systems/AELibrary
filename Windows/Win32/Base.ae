@@ -1,0 +1,625 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Base - Win32 user-mode foundation (kernel32/shell32).
+//
+// This is the bottom of the Win32 layer: error state, process heap, module and
+// procedure lookup, the command line, environment strings, directory paths and
+// the generic FormatMessage text helper.  Every wrapper returns a plain scalar
+// (BOOL as UInt32, handles and pointers as UInt64) so that "failed" is always
+// testable: BOOL results are true when non-zero, handles are INVALID_HANDLE_VALUE
+// (0xFFFFFFFFFFFFFFFF) or 0 when the API has no handle.
+//
+// Wide-character (`...W`) entry points are the only ones declared here.  UTF-8
+// helpers convert with Nt/Text (the shared, strict UTF-8/UTF-16 codec) and are
+// bounded by a caller-supplied buffer: a path that does not fit is refused
+// instead of silently truncated.
+//
+// Owner split inside the Win32 layer:
+//   * Base owns the error state, the heap, modules, the command line,
+//     environment strings, the system/windows/temp directories and ticks.
+//   * System owns machine information only and imports Base for the rest.
+//   * Time owns the clock; it imports Base for GetTickCount64/GetSystemTimeAsFileTime.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+
+use "../ABI/kernel32.aecb"
+use "../ABI/shell32.aecb"
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+let Win32/Base/Invalid/Handle: UInt64 = 0xFFFFFFFFFFFFFFFF
+let Win32/Base/Max/Path: UInt64 = 260
+let Win32/Base/Heap/No/Serialize: UInt32 = 0x00000001
+let Win32/Base/Heap/Zero/Memory: UInt32 = 0x00000008
+let Win32/Base/Heap/Generate/Exceptions: UInt32 = 0x00000004
+
+let Win32/Base/Format/Message/Allocate/Buffer: UInt32 = 0x00000100
+let Win32/Base/Format/Message/Ignore/Inserts: UInt32 = 0x00000200
+let Win32/Base/Format/Message/From/System: UInt32 = 0x00001000
+let Win32/Base/Format/Message/From/Module: UInt32 = 0x00000800
+
+// Text conversion failure marker shared with Nt/Text.
+let Win32/Base/Text/Failed: UInt64 = 0xFFFFFFFFFFFFFFFF
+
+// A wide buffer used by the UTF-8 convenience wrappers.  1024 units is four
+// times MAX_PATH and keeps every wrapper's frame small.
+let Win32/Base/Wide/Capacity: UInt64 = 1024
+
+// ---------------------------------------------------------------------------
+// kernel32 externs (real PE IAT imports; see Windows/ABI/kernel32.aecb)
+// ---------------------------------------------------------------------------
+
+@link(dll: \kernel32, symbol: "GetLastError")
+extern func Win32/Base/GetLastError() : UInt32
+
+@link(dll: \kernel32, symbol: "SetLastError")
+extern func Win32/Base/SetLastError(code: UInt32) : Void
+
+@link(dll: \kernel32, symbol: "GetProcessHeap")
+extern func Win32/Base/GetProcessHeap() : UInt64
+
+@link(dll: \kernel32, symbol: "HeapAlloc")
+extern func Win32/Base/HeapAlloc(heap: UInt64, flags: UInt32, amount: UInt64) : UInt64
+
+@link(dll: \kernel32, symbol: "HeapFree")
+extern func Win32/Base/HeapFree(heap: UInt64, flags: UInt32, block: UInt64) : UInt32
+
+@link(dll: \kernel32, symbol: "HeapReAlloc")
+extern func Win32/Base/HeapReAlloc(heap: UInt64, flags: UInt32, block: UInt64, amount: UInt64) : UInt64
+
+@link(dll: \kernel32, symbol: "HeapSize")
+extern func Win32/Base/HeapSize(heap: UInt64, flags: UInt32, block: UInt64) : UInt64
+
+@link(dll: \kernel32, symbol: "GetModuleHandleW")
+extern func Win32/Base/GetModuleHandleW(name: ptr<UInt16>) : UInt64
+
+@link(dll: \kernel32, symbol: "LoadLibraryW")
+extern func Win32/Base/LoadLibraryW(name: ptr<UInt16>) : UInt64
+
+@link(dll: \kernel32, symbol: "GetProcAddress")
+extern func Win32/Base/GetProcAddress(module: UInt64, name: ptr<UInt8>) : UInt64
+
+@link(dll: \kernel32, symbol: "FreeLibrary")
+extern func Win32/Base/FreeLibrary(module: UInt64) : UInt32
+
+@link(dll: \kernel32, symbol: "GetModuleFileNameW")
+extern func Win32/Base/GetModuleFileNameW(module: UInt64, buffer: ptr<UInt16>, capacity: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "GetCommandLineW")
+extern func Win32/Base/GetCommandLineW() : UInt64
+
+@link(dll: \kernel32, symbol: "GetCommandLineA")
+extern func Win32/Base/GetCommandLineA() : UInt64
+
+@link(dll: \shell32, symbol: "CommandLineToArgvW")
+extern func Win32/Base/CommandLineToArgvW(line: UInt64, count: ptr<Int32>) : UInt64
+
+@link(dll: \kernel32, symbol: "LocalFree")
+extern func Win32/Base/LocalFree(block: UInt64) : UInt64
+
+@link(dll: \kernel32, symbol: "GetEnvironmentVariableW")
+extern func Win32/Base/GetEnvironmentVariableW(name: ptr<UInt16>, buffer: ptr<UInt16>, capacity: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "SetEnvironmentVariableW")
+extern func Win32/Base/SetEnvironmentVariableW(name: ptr<UInt16>, value: ptr<UInt16>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetEnvironmentStringsW")
+extern func Win32/Base/GetEnvironmentStringsW() : UInt64
+
+@link(dll: \kernel32, symbol: "FreeEnvironmentStringsW")
+extern func Win32/Base/FreeEnvironmentStringsW(block: UInt64) : UInt32
+
+@link(dll: \kernel32, symbol: "GetCurrentProcess")
+extern func Win32/Base/GetCurrentProcess() : UInt64
+
+@link(dll: \kernel32, symbol: "GetCurrentProcessId")
+extern func Win32/Base/GetCurrentProcessId() : UInt32
+
+@link(dll: \kernel32, symbol: "GetCurrentThreadId")
+extern func Win32/Base/GetCurrentThreadId() : UInt32
+
+@link(dll: \kernel32, symbol: "GetTickCount64")
+extern func Win32/Base/GetTickCount64() : UInt64
+
+@link(dll: \kernel32, symbol: "GetSystemTimeAsFileTime")
+extern func Win32/Base/GetSystemTimeAsFileTime(target: ptr<Int64>) : Void
+
+@link(dll: \kernel32, symbol: "Sleep")
+extern func Win32/Base/Sleep(milliseconds: UInt32) : Void
+
+@link(dll: \kernel32, symbol: "SwitchToThread")
+extern func Win32/Base/SwitchToThread() : UInt32
+
+@link(dll: \kernel32, symbol: "ExitProcess")
+extern func Win32/Base/ExitProcess(code: UInt32) : Void
+
+@link(dll: \kernel32, symbol: "GetSystemDirectoryW")
+extern func Win32/Base/GetSystemDirectoryW(buffer: ptr<UInt16>, capacity: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "GetWindowsDirectoryW")
+extern func Win32/Base/GetWindowsDirectoryW(buffer: ptr<UInt16>, capacity: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "GetTempPathW")
+extern func Win32/Base/GetTempPathW(capacity: UInt32, buffer: ptr<UInt16>) : UInt32
+
+@link(dll: \kernel32, symbol: "Beep")
+extern func Win32/Base/Beep(frequency: UInt32, duration: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "FormatMessageW")
+extern func Win32/Base/FormatMessageW(flags: UInt32, source: ptr<Void>, message/id: UInt32, language: UInt32, buffer: ptr<UInt16>, capacity: UInt32, arguments: ptr<Void>) : UInt32
+
+// ---------------------------------------------------------------------------
+// Text conversion helpers (UTF-8 <-> UTF-16 through Nt/Text).
+// ---------------------------------------------------------------------------
+
+// Convert a NUL-terminated UTF-8 string into UTF-16.  Returns the unit count
+// excluding the terminator, or Win32/Base/Text/Failed when it does not fit.
+func Win32/Base/wide/from/utf8(src: ptr<UInt8>, dst: ptr<UInt16>, capacity: UInt64) : UInt64 {
+    if src == nil || dst == nil || capacity == 0 {
+        return Win32/Base/Text/Failed
+    }
+    return Nt/Text/utf8/to/utf16(src, dst, capacity)
+}
+
+// Convert a NUL-terminated UTF-16 string into UTF-8.  Returns the byte count
+// excluding the terminator, or Win32/Base/Text/Failed when it does not fit.
+func Win32/Base/utf8/from/wide(src: ptr<UInt16>, dst: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if src == nil || dst == nil || capacity == 0 {
+        return Win32/Base/Text/Failed
+    }
+    return Nt/Text/utf16/to/utf8(src, dst, capacity)
+}
+
+// Length of a NUL-terminated UTF-8 string.
+func Win32/Base/utf8/length(src: ptr<UInt8>) : UInt64 {
+    if src == nil {
+        return 0
+    }
+    return Nt/Text/ascii/length(src)
+}
+
+// Length of a NUL-terminated UTF-16 string.
+func Win32/Base/wide/length(src: ptr<UInt16>) : UInt64 {
+    if src == nil {
+        return 0
+    }
+    return Nt/Text/utf16/length(src)
+}
+
+// ---------------------------------------------------------------------------
+// Error state.
+// ---------------------------------------------------------------------------
+
+// Win32 boolean convention: a non-zero value is success.
+func Win32/Base/ok(value: UInt64) : Bool {
+    return value != 0
+}
+
+// Win32 handle convention: 0 and INVALID_HANDLE_VALUE both mean "no handle".
+func Win32/Base/valid/handle(value: UInt64) : Bool {
+    return value != 0 && value != Win32/Base/Invalid/Handle
+}
+
+func Win32/Base/last/error() : UInt32 {
+    return Win32/Base/GetLastError()
+}
+
+func Win32/Base/set/last/error(code: UInt32) : Void {
+    Win32/Base/SetLastError(code)
+}
+
+// Format a Win32 error code into `buffer` as UTF-8.  The trailing CR/LF and the
+// final period that FormatMessage appends are removed so the text is stable.
+// Returns the number of bytes written (0 when the message is unknown or the
+// buffer is too small).
+func Win32/Base/error/text(code: UInt32, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    let copied: UInt32 = Win32/Base/FormatMessageW(0x1200, nil, code, 0, &wide[0], 1024, nil)
+    if copied == 0 {
+        return 0
+    }
+    var end: UInt64 = copied as UInt64
+    while end > 0 && (wide[end - 1] == 13 || wide[end - 1] == 10 || wide[end - 1] == 32 || wide[end - 1] == 46) {
+        end = end - 1
+    }
+    wide[end] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// Format the current last-error code into `buffer` as UTF-8.
+func Win32/Base/error/last/text(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    return Win32/Base/error/text(Win32/Base/GetLastError(), buffer, capacity)
+}
+
+// ---------------------------------------------------------------------------
+// Process heap.
+// ---------------------------------------------------------------------------
+
+func Win32/Base/heap/alloc(amount: UInt64) : UInt64 {
+    if amount == 0 {
+        amount = 1
+    }
+    return Win32/Base/HeapAlloc(Win32/Base/GetProcessHeap(), Win32/Base/Heap/Zero/Memory, amount)
+}
+
+func Win32/Base/heap/release(block: UInt64) : Bool {
+    if block == 0 {
+        return true
+    }
+    return Win32/Base/HeapFree(Win32/Base/GetProcessHeap(), 0, block) != 0
+}
+
+func Win32/Base/heap/resize(block: UInt64, amount: UInt64) : UInt64 {
+    if block == 0 {
+        return Win32/Base/heap/alloc(amount)
+    }
+    if amount == 0 {
+        Win32/Base/heap/release(block)
+        return 0
+    }
+    return Win32/Base/HeapReAlloc(Win32/Base/GetProcessHeap(), Win32/Base/Heap/Zero/Memory, block, amount)
+}
+
+func Win32/Base/heap/capacity(block: UInt64) : UInt64 {
+    if block == 0 {
+        return 0
+    }
+    return Win32/Base/HeapSize(Win32/Base/GetProcessHeap(), 0, block)
+}
+
+// ---------------------------------------------------------------------------
+// Modules and procedures.
+// ---------------------------------------------------------------------------
+
+// Handle of the running image.
+func Win32/Base/instance() : UInt64 {
+    return Win32/Base/GetModuleHandleW(nil)
+}
+
+// Load a UTF-8 named DLL.  Returns 0 when the loader rejects the name or the
+// module is missing (the loader has already set the last error).
+func Win32/Base/module/load/utf8(name: ptr<UInt8>) : UInt64 {
+    if name == nil || name[0] == 0 {
+        return 0
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(name, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return 0
+    }
+    return Win32/Base/LoadLibraryW(&wide[0])
+}
+
+func Win32/Base/module/release(module: UInt64) : Bool {
+    if module == 0 {
+        return false
+    }
+    return Win32/Base/FreeLibrary(module) != 0
+}
+
+// Look up an ANSI-named export (GetProcAddress takes a narrow name).
+func Win32/Base/procedure(module: UInt64, name: ptr<UInt8>) : UInt64 {
+    if module == 0 || name == nil || name[0] == 0 {
+        return 0
+    }
+    return Win32/Base/GetProcAddress(module, name)
+}
+
+// Full path of a loaded module (`module` = 0 means the running image) as UTF-8.
+// Returns the byte count, or 0 when the buffer is too small.
+func Win32/Base/module/path/utf8(module: UInt64, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    let units: UInt32 = Win32/Base/GetModuleFileNameW(module, &wide[0], 1024)
+    if units == 0 || (units as UInt64) >= 1024 {
+        return 0
+    }
+    wide[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// Full path of the running image as UTF-8.
+func Win32/Base/image/path/utf8(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    return Win32/Base/module/path/utf8(0, buffer, capacity)
+}
+
+// File name (last component) of a UTF-8 path, written in place into `buffer`.
+// Returns the byte length of the name, or 0 when the path has no component.
+func Win32/Base/path/base/utf8(path: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if path == nil || buffer == nil || capacity == 0 {
+        return 0
+    }
+    var length: UInt64 = 0
+    var start: UInt64 = 0
+    var i: UInt64 = 0
+    while path[i] != 0 {
+        if path[i] == 92 || path[i] == 47 {
+            start = i + 1
+        }
+        i = i + 1
+    }
+    length = i - start
+    if length + 1 > capacity {
+        buffer[0] = 0
+        return 0
+    }
+    var j: UInt64 = 0
+    while j < length {
+        buffer[j] = path[start + j]
+        j = j + 1
+    }
+    buffer[length] = 0
+    return length
+}
+
+// ---------------------------------------------------------------------------
+// Command line.
+// ---------------------------------------------------------------------------
+
+func Win32/Base/command/line/wide() : ptr<UInt16> {
+    return cast<ptr<UInt16>>(Win32/Base/GetCommandLineW())
+}
+
+func Win32/Base/command/line/ansi() : ptr<UInt8> {
+    return cast<ptr<UInt8>>(Win32/Base/GetCommandLineA())
+}
+
+func Win32/Base/command/line/utf8(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    let line: ptr<UInt16> = Win32/Base/command/line/wide()
+    if line == nil {
+        buffer[0] = 0
+        return 0
+    }
+    let written: UInt64 = Win32/Base/utf8/from/wide(line, buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// Split the command line with CommandLineToArgvW (shell32).  The returned block
+// is an array of `count` wide pointers and must be released with
+// Win32/Base/arguments/release.
+func Win32/Base/arguments(count: ptr<Int32>) : UInt64 {
+    if count == nil {
+        return 0
+    }
+    count[0] = 0
+    return Win32/Base/CommandLineToArgvW(Win32/Base/GetCommandLineW(), count)
+}
+
+func Win32/Base/arguments/release(block: UInt64) : Bool {
+    if block == 0 {
+        return true
+    }
+    return Win32/Base/LocalFree(block) == 0
+}
+
+// Wide pointer of argument `index` of a CommandLineToArgvW block.
+func Win32/Base/argument(block: UInt64, index: UInt32) : ptr<UInt16> {
+    if block == 0 {
+        return nil
+    }
+    let table: ptr<UInt64> = cast<ptr<UInt64>>(block)
+    return cast<ptr<UInt16>>(table[index as UInt64])
+}
+
+// ---------------------------------------------------------------------------
+// Environment.
+// ---------------------------------------------------------------------------
+
+func Win32/Base/environment/get/wide(name: ptr<UInt16>, buffer: ptr<UInt16>, capacity: UInt32) : UInt32 {
+    if name == nil || buffer == nil || capacity == 0 {
+        return 0
+    }
+    return Win32/Base/GetEnvironmentVariableW(name, buffer, capacity)
+}
+
+// Read an environment variable into `buffer` as UTF-8.  Returns the byte count,
+// or 0 when the variable is absent (or the value does not fit).
+func Win32/Base/environment/get/utf8(name: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if name == nil || name[0] == 0 || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide/name: [1024]UInt16
+    var wide/value: [1024]UInt16
+    if Win32/Base/wide/from/utf8(name, &wide/name[0], 1024) == Win32/Base/Text/Failed {
+        return 0
+    }
+    let units: UInt32 = Win32/Base/GetEnvironmentVariableW(&wide/name[0], &wide/value[0], 1024)
+    if units == 0 || (units as UInt64) >= 1024 {
+        return 0
+    }
+    wide/value[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide/value[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// Create, change (`value` non-nil) or delete (`value == nil`) an environment
+// variable of the current process.
+func Win32/Base/environment/set/wide(name: ptr<UInt16>, value: ptr<UInt16>) : Bool {
+    if name == nil || name[0] == 0 {
+        return false
+    }
+    return Win32/Base/SetEnvironmentVariableW(name, value) != 0
+}
+
+func Win32/Base/environment/set/utf8(name: ptr<UInt8>, value: ptr<UInt8>) : Bool {
+    if name == nil || name[0] == 0 {
+        return false
+    }
+    var wide/name: [1024]UInt16
+    var wide/value: [1024]UInt16
+    if Win32/Base/wide/from/utf8(name, &wide/name[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    if value == nil {
+        return Win32/Base/SetEnvironmentVariableW(&wide/name[0], nil) != 0
+    }
+    if Win32/Base/wide/from/utf8(value, &wide/value[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/Base/SetEnvironmentVariableW(&wide/name[0], &wide/value[0]) != 0
+}
+
+// The process environment block: a sequence of wide `name=value` strings ended
+// by an empty string.  Release it with Win32/Base/environment/strings/release.
+func Win32/Base/environment/strings() : UInt64 {
+    return Win32/Base/GetEnvironmentStringsW()
+}
+
+func Win32/Base/environment/strings/release(block: UInt64) : Bool {
+    if block == 0 {
+        return false
+    }
+    return Win32/Base/FreeEnvironmentStringsW(block) != 0
+}
+
+// Number of wide code units in the environment block up to its double NUL.
+func Win32/Base/environment/strings/length(block: UInt64) : UInt64 {
+    if block == 0 {
+        return 0
+    }
+    let strings: ptr<UInt16> = cast<ptr<UInt16>>(block)
+    var i: UInt64 = 0
+    while true {
+        if strings[i] == 0 {
+            if strings[i + 1] == 0 {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    return i
+}
+
+// ---------------------------------------------------------------------------
+// Process and thread identity.
+// ---------------------------------------------------------------------------
+
+func Win32/Base/current/process() : UInt64 {
+    return Win32/Base/GetCurrentProcess()
+}
+
+func Win32/Base/current/process/id() : UInt32 {
+    return Win32/Base/GetCurrentProcessId()
+}
+
+func Win32/Base/current/thread/id() : UInt32 {
+    return Win32/Base/GetCurrentThreadId()
+}
+
+// Milliseconds since the system started (64-bit, never wraps in practice).
+func Win32/Base/ticks() : UInt64 {
+    return Win32/Base/GetTickCount64()
+}
+
+func Win32/Base/sleep(milliseconds: UInt32) : Void {
+    Win32/Base/Sleep(milliseconds)
+}
+
+func Win32/Base/yield/cpu() : Bool {
+    return Win32/Base/SwitchToThread() != 0
+}
+
+func Win32/Base/exit/process(code: UInt32) : Void {
+    Win32/Base/ExitProcess(code)
+}
+
+// 100 ns ticks since 1601-01-01 (the Win32/NT epoch).
+func Win32/Base/system/time/as/file/time() : Int64 {
+    var now: Int64 = 0
+    Win32/Base/GetSystemTimeAsFileTime(&now)
+    return now
+}
+
+// ---------------------------------------------------------------------------
+// Well-known directories.
+// ---------------------------------------------------------------------------
+
+func Win32/Base/system/directory/utf8(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    let units: UInt32 = Win32/Base/GetSystemDirectoryW(&wide[0], 1024)
+    if units == 0 || (units as UInt64) >= 1024 {
+        return 0
+    }
+    wide[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        return 0
+    }
+    return written
+}
+
+func Win32/Base/windows/directory/utf8(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    let units: UInt32 = Win32/Base/GetWindowsDirectoryW(&wide[0], 1024)
+    if units == 0 || (units as UInt64) >= 1024 {
+        return 0
+    }
+    wide[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        return 0
+    }
+    return written
+}
+
+// Temporary directory with the trailing separator, as UTF-8.
+func Win32/Base/temp/path/utf8(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    let units: UInt32 = Win32/Base/GetTempPathW(1024, &wide[0])
+    if units == 0 || (units as UInt64) >= 1024 {
+        return 0
+    }
+    wide[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        return 0
+    }
+    return written
+}
+
+func Win32/Base/beep(frequency: UInt32, duration: UInt32) : Bool {
+    return Win32/Base/Beep(frequency, duration) != 0
+}

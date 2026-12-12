@@ -1,0 +1,137 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/NtSystemTest - NT/System on a real Windows x64 host.
+//
+// Reads the machine description (SystemBasicInformation), memory counters, the
+// wall clock, uptime, timer resolution, power information, the version and both
+// variable-length tables (processes and handles).  The tables are queried twice:
+// once into a buffer that is deliberately too small (the failure path reports
+// the required size) and once into a heap buffer that fits.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\Memory
+import CORE\NT\System
+
+func Test/check(failures: ptr<UInt32>, label: ptr<UInt8>, condition: Bool) : Void {
+    if condition {
+        print("ok", label)
+    } else {
+        print("FAIL", label)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func Test/finish(failures: UInt32) : Int32 {
+    if failures != 0 {
+        print("RESULT: FAIL", failures)
+        return 1
+    }
+    print("RESULT: PASS")
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+
+    // --- machine ------------------------------------------------------------
+    var basic: Nt/System/BasicInformation
+    let basic/status: UInt32 = Nt/System/basic(&basic)
+    Test/check(&failures, cast<ptr<UInt8>>("basic information readable"), Nt/Succeeded(basic/status))
+    Test/check(&failures, cast<ptr<UInt8>>("page size is 4 KiB"), basic\page/size == 4096)
+    Test/check(&failures, cast<ptr<UInt8>>("allocation granularity is 64 KiB"),
+               basic\allocation/granularity == 65536)
+    Test/check(&failures, cast<ptr<UInt8>>("physical pages are reported"), basic\physical/pages > 0)
+    Test/check(&failures, cast<ptr<UInt8>>("at least one processor is reported"), basic\processors >= 1)
+    Test/check(&failures, cast<ptr<UInt8>>("processor count agrees with the basic block"),
+               Nt/System/processor/count() == basic\processors as UInt32)
+
+    var memory: Nt/System/MemoryBasic
+    let memory/status: UInt32 = Nt/System/memory/basic(&memory)
+    Test/check(&failures, cast<ptr<UInt8>>("memory counters readable"), Nt/Succeeded(memory/status))
+    Test/check(&failures, cast<ptr<UInt8>>("total memory is positive"), memory\total > 0)
+    Test/check(&failures, cast<ptr<UInt8>>("available memory is positive"), memory\available > 0)
+    Test/check(&failures, cast<ptr<UInt8>>("available memory fits in total"),
+               memory\available <= memory\total)
+    Test/check(&failures, cast<ptr<UInt8>>("memory totals more than 256 MiB"),
+               memory\total > 268435456)
+
+    // --- time ---------------------------------------------------------------
+    Test/check(&failures, cast<ptr<UInt8>>("wall clock is set"), Nt/System/time() > 0)
+    let ticks: UInt64 = Nt/System/uptime/ticks()
+    Test/check(&failures, cast<ptr<UInt8>>("boot time is before now"), ticks > 0)
+    Test/check(&failures, cast<ptr<UInt8>>("uptime is positive"), Nt/System/uptime() > 0)
+    var day: Nt/System/TimeOfDay
+    let day/status: UInt32 = Nt/System/time/of/day(&day)
+    Test/check(&failures, cast<ptr<UInt8>>("time of day readable"), Nt/Succeeded(day/status))
+    Test/check(&failures, cast<ptr<UInt8>>("time of day reports boot and now"),
+               day\boot/time > 0 && day\current/time > day\boot/time)
+    Test/check(&failures, cast<ptr<UInt8>>("setting a zero clock time is rejected"),
+               Nt/System/time/set(0) == Nt/Status/Invalid/Parameter)
+
+    // --- timer and power ----------------------------------------------------
+    var minimum: UInt32 = 0
+    var maximum: UInt32 = 0
+    var current: UInt32 = 0
+    let timer/status: UInt32 = Nt/System/timer/resolution(&minimum, &maximum, &current)
+    Test/check(&failures, cast<ptr<UInt8>>("timer resolution readable"), Nt/Succeeded(timer/status))
+    Test/check(&failures, cast<ptr<UInt8>>("timer resolution bounds are ordered"),
+               minimum >= maximum && minimum > 0)
+    Test/check(&failures, cast<ptr<UInt8>>("current timer resolution is within bounds"),
+               current <= minimum && current >= maximum)
+    var actual: UInt32 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("timer resolution can be requested"),
+               Nt/Succeeded(Nt/System/timer/resolution/set(current, &actual)) && actual > 0)
+
+    var power: Nt/System/PowerInformation
+    let power/status: UInt32 = Nt/System/power/basic(&power)
+    Test/check(&failures, cast<ptr<UInt8>>("power information readable"), Nt/Succeeded(power/status))
+
+    var version: Nt/OsVersionInfo
+    let version/status: Bool = Nt/System/version(&version)
+    Test/check(&failures, cast<ptr<UInt8>>("version readable"), version/status)
+    Test/check(&failures, cast<ptr<UInt8>>("version is NT 6 or newer"), version\major >= 6)
+    Test/check(&failures, cast<ptr<UInt8>>("version build is reported"), version\build > 0)
+
+    // --- process table ------------------------------------------------------
+    var base: UInt64 = 0
+    if Nt/Succeeded(Nt/Mem/alloc(1048576, Nt/Page/Read/Write, &base)) {
+        var needed: UInt32 = 0
+        let list/status: UInt32 = Nt/System/process/list(base as ptr<UInt8>, 1048576, &needed)
+        Test/check(&failures, cast<ptr<UInt8>>("process table readable"), Nt/Succeeded(list/status))
+        Test/check(&failures, cast<ptr<UInt8>>("process table has a size"), needed > 0)
+        var count: UInt32 = 0
+        let count/status: UInt32 = Nt/System/process/count(base as ptr<UInt8>, needed, &count)
+        Test/check(&failures, cast<ptr<UInt8>>("process table can be walked"),
+                   Nt/Succeeded(count/status))
+        Test/check(&failures, cast<ptr<UInt8>>("process table lists the system process"),
+                   count >= 1)
+
+        var handle/needed: UInt32 = 0
+        let handle/status: UInt32 = Nt/System/handle/list(base as ptr<UInt8>, 1048576, &handle/needed)
+        Test/check(&failures, cast<ptr<UInt8>>("handle table can be sized"),
+                   Nt/Failed(handle/status) || handle/needed > 0)
+        Test/check(&failures, cast<ptr<UInt8>>("handle table reports a large need"),
+                   handle/needed > 0)
+        Nt/Mem/free(base, 1048576)
+    } else {
+        Test/check(&failures, cast<ptr<UInt8>>("process table buffer allocated"), false)
+    }
+
+    var tiny: [64]UInt8
+    var need: UInt32 = 0
+    let small/status: UInt32 = Nt/System/process/list(&tiny[0], 64, &need)
+    Test/check(&failures, cast<ptr<UInt8>>("a too-small process table is rejected"),
+               Nt/Failed(small/status))
+    Test/check(&failures, cast<ptr<UInt8>>("a too-small process table reports the need"),
+               need > 64)
+
+    var zero: [64]UInt8
+    Test/check(&failures, cast<ptr<UInt8>>("a null process buffer is rejected"),
+               Nt/System/process/list(nil, 64, &need) == Nt/Status/Invalid/Parameter)
+    Test/check(&failures, cast<ptr<UInt8>>("a null handle buffer is rejected"),
+               Nt/System/handle/list(&zero[0], 0, &need) == Nt/Status/Invalid/Parameter)
+
+    return Test/finish(failures)
+}

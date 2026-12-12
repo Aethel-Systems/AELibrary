@@ -1,0 +1,522 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Registry - Win32 registry (advapi32) layer.
+//
+// The wide (`...W`) entry points are declared; UTF-8 helpers convert key paths
+// and value names through Nt/Text into bounded wide scratch buffers.  Data is
+// handled as `register bytes + byte count` so a caller can move REG_BINARY,
+// REG_DWORD, REG_QWORD and REG_SZ through the same generic pair, while typed
+// helpers cover the common cases:
+//
+//   Win32/Registry/open            open an existing key (UTF-8 path)
+//   Win32/Registry/create          create or open a key
+//   Win32/Registry/close           release a key handle
+//   Win32/Registry/set/dword       REG_DWORD value
+//   Win32/Registry/get/dword       read a REG_DWORD value
+//   Win32/Registry/set/qword       REG_QWORD value
+//   Win32/Registry/get/qword       read a REG_QWORD value
+//   Win32/Registry/set/string      REG_SZ value from UTF-8
+//   Win32/Registry/get/string      REG_SZ value as UTF-8
+//   Win32/Registry/set/expand/string, get/expand/string
+//   Win32/Registry/set/value, get/value, delete/value, delete/key
+//   Win32/Registry/query/info, enum/key/name, enum/value/name, enum/value
+//
+// All helpers return Bool; the raw LSTATUS is available from the externs for
+// callers that need the exact error code.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\Win32\Base
+
+use "../ABI/advapi32.aecb"
+
+// ---------------------------------------------------------------------------
+// Predefined root keys.
+// ---------------------------------------------------------------------------
+
+let Win32/Registry/Key/Classes/Root: UInt64 = 0x80000000
+let Win32/Registry/Key/Current/User: UInt64 = 0x80000001
+let Win32/Registry/Key/Local/Machine: UInt64 = 0x80000002
+let Win32/Registry/Key/Users: UInt64 = 0x80000003
+let Win32/Registry/Key/Current/Config: UInt64 = 0x80000005
+let Win32/Registry/Key/Performance/Data: UInt64 = 0x80000004
+let Win32/Registry/Key/Dyn/Data: UInt64 = 0x80000006
+
+// ---------------------------------------------------------------------------
+// Access rights, options, value types and status codes.
+// ---------------------------------------------------------------------------
+
+let Win32/Registry/Access/Query/Value: UInt32 = 0x0001
+let Win32/Registry/Access/Set/Value: UInt32 = 0x0002
+let Win32/Registry/Access/Create/Sub/Key: UInt32 = 0x0004
+let Win32/Registry/Access/Enum/Sub/Keys: UInt32 = 0x0008
+let Win32/Registry/Access/Notify: UInt32 = 0x0010
+let Win32/Registry/Access/Create/Link: UInt32 = 0x0020
+let Win32/Registry/Access/Read: UInt32 = 0x00020019
+let Win32/Registry/Access/Write: UInt32 = 0x00020006
+let Win32/Registry/Access/Execute: UInt32 = 0x00020019
+let Win32/Registry/Access/All: UInt32 = 0x000F003F
+let Win32/Registry/Access/Wow64/64/Key: UInt32 = 0x0100
+let Win32/Registry/Access/Wow64/32/Key: UInt32 = 0x0200
+
+let Win32/Registry/Option/Non/Volatile: UInt32 = 0x00000000
+let Win32/Registry/Option/Volatile: UInt32 = 0x00000001
+let Win32/Registry/Option/Create/Link: UInt32 = 0x00000002
+let Win32/Registry/Option/Backup/Restore: UInt32 = 0x00000004
+let Win32/Registry/Option/Open/Link: UInt32 = 0x00000008
+
+let Win32/Registry/Type/None: UInt32 = 0
+let Win32/Registry/Type/String: UInt32 = 1
+let Win32/Registry/Type/Expand/String: UInt32 = 2
+let Win32/Registry/Type/Binary: UInt32 = 3
+let Win32/Registry/Type/Dword: UInt32 = 4
+let Win32/Registry/Type/Dword/Big/Endian: UInt32 = 5
+let Win32/Registry/Type/Link: UInt32 = 6
+let Win32/Registry/Type/Multi/String: UInt32 = 7
+let Win32/Registry/Type/Resource/List: UInt32 = 8
+let Win32/Registry/Type/Qword: UInt32 = 11
+
+let Win32/Registry/Get/No/Expand: UInt32 = 0x00000004
+let Win32/Registry/Get/Return/Default: UInt32 = 0x00000008
+let Win32/Registry/Get/Any/Type: UInt32 = 0x0000FFFF
+let Win32/Registry/Get/Type/None: UInt32 = 0x00000001
+let Win32/Registry/Get/Type/String: UInt32 = 0x00000002
+let Win32/Registry/Get/Type/Expand/String: UInt32 = 0x00000004
+let Win32/Registry/Get/Type/Binary: UInt32 = 0x00000008
+let Win32/Registry/Get/Type/Dword: UInt32 = 0x00000010
+let Win32/Registry/Get/Type/Qword: UInt32 = 0x00000040
+
+let Win32/Registry/Error/Success: UInt32 = 0
+let Win32/Registry/Error/File/Not/Found: UInt32 = 2
+let Win32/Registry/Error/Access/Denied: UInt32 = 5
+let Win32/Registry/Error/Invalid/Handle: UInt32 = 6
+let Win32/Registry/Error/No/More/Items: UInt32 = 259
+let Win32/Registry/Error/More/Data: UInt32 = 234
+let Win32/Registry/Error/No/More/Files: UInt32 = 18
+
+let Win32/Registry/Disposition/Created/New: UInt32 = 1
+let Win32/Registry/Disposition/Opened/Existing: UInt32 = 2
+
+// ---------------------------------------------------------------------------
+// advapi32 externs (real PE IAT imports).
+// ---------------------------------------------------------------------------
+
+@link(dll: \advapi32, symbol: "RegOpenKeyExW")
+extern func Win32/Registry/RegOpenKeyExW(base: UInt64, path: ptr<UInt16>, options: UInt32, desired/access: UInt32, result: ptr<UInt64>) : UInt32
+
+@link(dll: \advapi32, symbol: "RegCreateKeyExW")
+extern func Win32/Registry/RegCreateKeyExW(base: UInt64, path: ptr<UInt16>, reserved: UInt32, class/name: ptr<UInt16>, options: UInt32, desired/access: UInt32, security: ptr<Void>, result: ptr<UInt64>, disposition: ptr<UInt32>) : UInt32
+
+@link(dll: \advapi32, symbol: "RegCloseKey")
+extern func Win32/Registry/RegCloseKey(key: UInt64) : UInt32
+
+@link(dll: \advapi32, symbol: "RegSetValueExW")
+extern func Win32/Registry/RegSetValueExW(key: UInt64, name: ptr<UInt16>, reserved: UInt32, type: UInt32, data: ptr<UInt8>, amount: UInt32) : UInt32
+
+@link(dll: \advapi32, symbol: "RegQueryValueExW")
+extern func Win32/Registry/RegQueryValueExW(key: UInt64, name: ptr<UInt16>, reserved: ptr<UInt32>, type: ptr<UInt32>, data: ptr<UInt8>, amount: ptr<UInt32>) : UInt32
+
+@link(dll: \advapi32, symbol: "RegQueryInfoKeyW")
+extern func Win32/Registry/RegQueryInfoKeyW(key: UInt64, class/name: ptr<UInt16>, class/units: ptr<UInt32>, reserved: ptr<UInt32>, sub/keys: ptr<UInt32>, max/sub/key: ptr<UInt32>, max/class: ptr<UInt32>, values: ptr<UInt32>, max/value/name: ptr<UInt32>, max/value: ptr<UInt32>, security: ptr<UInt32>, last/write: ptr<Int64>) : UInt32
+
+@link(dll: \advapi32, symbol: "RegEnumKeyExW")
+extern func Win32/Registry/RegEnumKeyExW(key: UInt64, index: UInt32, name: ptr<UInt16>, name/units: ptr<UInt32>, reserved: ptr<UInt32>, class/name: ptr<UInt16>, class/units: ptr<UInt32>, last/write: ptr<Int64>) : UInt32
+
+@link(dll: \advapi32, symbol: "RegEnumValueW")
+extern func Win32/Registry/RegEnumValueW(key: UInt64, index: UInt32, name: ptr<UInt16>, name/units: ptr<UInt32>, reserved: ptr<UInt32>, type: ptr<UInt32>, data: ptr<UInt8>, amount: ptr<UInt32>) : UInt32
+
+@link(dll: \advapi32, symbol: "RegDeleteKeyW")
+extern func Win32/Registry/RegDeleteKeyW(base: UInt64, path: ptr<UInt16>) : UInt32
+
+@link(dll: \advapi32, symbol: "RegDeleteValueW")
+extern func Win32/Registry/RegDeleteValueW(key: UInt64, name: ptr<UInt16>) : UInt32
+
+@link(dll: \advapi32, symbol: "RegFlushKey")
+extern func Win32/Registry/RegFlushKey(key: UInt64) : UInt32
+
+@link(dll: \advapi32, symbol: "RegGetValueW")
+extern func Win32/Registry/RegGetValueW(base: UInt64, path: ptr<UInt16>, name: ptr<UInt16>, flags: UInt32, type: ptr<UInt32>, data: ptr<Void>, amount: ptr<UInt32>) : UInt32
+
+// ---------------------------------------------------------------------------
+// Key handles.
+// ---------------------------------------------------------------------------
+
+func Win32/Registry/open(base: UInt64, path: ptr<UInt8>, desired/access: UInt32, result: ptr<UInt64>) : Bool {
+    if path == nil || result == nil {
+        return false
+    }
+    result[0] = 0
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/Registry/RegOpenKeyExW(base, &wide[0], 0, desired/access, result) == Win32/Registry/Error/Success
+}
+
+func Win32/Registry/create(base: UInt64, path: ptr<UInt8>, desired/access: UInt32, result: ptr<UInt64>, disposition: ptr<UInt32>) : Bool {
+    if path == nil || result == nil {
+        return false
+    }
+    result[0] = 0
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    var state: UInt32 = 0
+    let status: UInt32 = Win32/Registry/RegCreateKeyExW(base, &wide[0], 0, nil, Win32/Registry/Option/Non/Volatile, desired/access, nil, result, &state)
+    if disposition != nil {
+        disposition[0] = state
+    }
+    return status == Win32/Registry/Error/Success
+}
+
+func Win32/Registry/close(key: UInt64) : Bool {
+    if key == 0 {
+        return false
+    }
+    return Win32/Registry/RegCloseKey(key) == Win32/Registry/Error/Success
+}
+
+func Win32/Registry/flush(key: UInt64) : Bool {
+    if key == 0 {
+        return false
+    }
+    return Win32/Registry/RegFlushKey(key) == Win32/Registry/Error/Success
+}
+
+func Win32/Registry/delete/key(base: UInt64, path: ptr<UInt8>) : Bool {
+    if path == nil || path[0] == 0 {
+        return false
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/Registry/RegDeleteKeyW(base, &wide[0]) == Win32/Registry/Error/Success
+}
+
+// ---------------------------------------------------------------------------
+// Generic value primitives (UTF-8 value names; `name == nil` is the default
+// value of the key).
+// ---------------------------------------------------------------------------
+
+func Win32/Registry/set/value(key: UInt64, name: ptr<UInt8>, type: UInt32, data: ptr<UInt8>, amount: UInt32) : Bool {
+    if key == 0 {
+        return false
+    }
+    if name == nil {
+        return Win32/Registry/RegSetValueExW(key, nil, 0, type, data, amount) == Win32/Registry/Error/Success
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(name, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/Registry/RegSetValueExW(key, &wide[0], 0, type, data, amount) == Win32/Registry/Error/Success
+}
+
+// Read a value of any type.  `type` and `amount` are in/out: pass the buffer
+// size in `amount[0]`; on return it holds the bytes written.
+func Win32/Registry/get/value(key: UInt64, name: ptr<UInt8>, type: ptr<UInt32>, data: ptr<UInt8>, amount: ptr<UInt32>) : Bool {
+    if key == 0 || amount == nil {
+        return false
+    }
+    if name == nil {
+        return Win32/Registry/RegQueryValueExW(key, nil, nil, type, data, amount) == Win32/Registry/Error/Success
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(name, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/Registry/RegQueryValueExW(key, &wide[0], nil, type, data, amount) == Win32/Registry/Error/Success
+}
+
+// Value as a raw LSTATUS (for callers that distinguish "missing" from "denied").
+func Win32/Registry/get/value/status(key: UInt64, name: ptr<UInt8>, type: ptr<UInt32>, data: ptr<UInt8>, amount: ptr<UInt32>) : UInt32 {
+    if key == 0 || amount == nil {
+        return Win32/Registry/Error/Invalid/Handle
+    }
+    if name == nil {
+        return Win32/Registry/RegQueryValueExW(key, nil, nil, type, data, amount)
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(name, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return Win32/Registry/Error/Invalid/Handle
+    }
+    return Win32/Registry/RegQueryValueExW(key, &wide[0], nil, type, data, amount)
+}
+
+func Win32/Registry/delete/value(key: UInt64, name: ptr<UInt8>) : Bool {
+    if key == 0 {
+        return false
+    }
+    if name == nil {
+        return Win32/Registry/RegDeleteValueW(key, nil) == Win32/Registry/Error/Success
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(name, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/Registry/RegDeleteValueW(key, &wide[0]) == Win32/Registry/Error/Success
+}
+
+// Read a value directly from a root key and subkey path (RegGetValueW).  The
+// value is copied as raw bytes; REG_SZ data is UTF-16.  The type filter defaults
+// to RRF_RT_ANY: this build of Windows rejects dwFlags == 0 with
+// ERROR_INVALID_PARAMETER, so an explicit "any type" bit is passed instead.
+func Win32/Registry/get/expanded(base: UInt64, path: ptr<UInt8>, name: ptr<UInt8>, type: ptr<UInt32>, data: ptr<UInt8>, amount: ptr<UInt32>) : Bool {
+    if path == nil || amount == nil {
+        return false
+    }
+    var wide/path: [1024]UInt16
+    var wide/name: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide/path[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    if name == nil {
+        return Win32/Registry/RegGetValueW(base, &wide/path[0], nil, Win32/Registry/Get/Any/Type, type, cast<ptr<Void>>(data), amount) == Win32/Registry/Error/Success
+    }
+    if Win32/Base/wide/from/utf8(name, &wide/name[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/Registry/RegGetValueW(base, &wide/path[0], &wide/name[0], Win32/Registry/Get/Any/Type, type, cast<ptr<Void>>(data), amount) == Win32/Registry/Error/Success
+}
+
+// ---------------------------------------------------------------------------
+// Typed helpers.
+// ---------------------------------------------------------------------------
+
+func Win32/Registry/set/dword(key: UInt64, name: ptr<UInt8>, value: UInt32) : Bool {
+    var storage: UInt32 = value
+    return Win32/Registry/set/value(key, name, Win32/Registry/Type/Dword, cast<ptr<UInt8>>(&storage), 4)
+}
+
+func Win32/Registry/get/dword(key: UInt64, name: ptr<UInt8>, value: ptr<UInt32>) : Bool {
+    if value == nil {
+        return false
+    }
+    var storage: UInt32 = 0
+    var amount: UInt32 = 4
+    var type: UInt32 = 0
+    if !Win32/Registry/get/value(key, name, &type, cast<ptr<UInt8>>(&storage), &amount) {
+        return false
+    }
+    if type != Win32/Registry/Type/Dword || amount != 4 {
+        return false
+    }
+    value[0] = storage
+    return true
+}
+
+func Win32/Registry/set/qword(key: UInt64, name: ptr<UInt8>, value: UInt64) : Bool {
+    var storage: UInt64 = value
+    return Win32/Registry/set/value(key, name, Win32/Registry/Type/Qword, cast<ptr<UInt8>>(&storage), 8)
+}
+
+func Win32/Registry/get/qword(key: UInt64, name: ptr<UInt8>, value: ptr<UInt64>) : Bool {
+    if value == nil {
+        return false
+    }
+    var storage: UInt64 = 0
+    var amount: UInt32 = 8
+    var type: UInt32 = 0
+    if !Win32/Registry/get/value(key, name, &type, cast<ptr<UInt8>>(&storage), &amount) {
+        return false
+    }
+    if type != Win32/Registry/Type/Qword || amount != 8 {
+        return false
+    }
+    value[0] = storage
+    return true
+}
+
+// Write a REG_SZ value from UTF-8 (the stored string is UTF-16 and includes the
+// terminating NUL code unit).
+func Win32/Registry/set/string(key: UInt64, name: ptr<UInt8>, value: ptr<UInt8>) : Bool {
+    if value == nil {
+        return false
+    }
+    var wide: [1024]UInt16
+    let units: UInt64 = Win32/Base/wide/from/utf8(value, &wide[0], 1024)
+    if units == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/Registry/set/value(key, name, Win32/Registry/Type/String, cast<ptr<UInt8>>(&wide[0]), ((units + 1) * 2) as UInt32)
+}
+
+func Win32/Registry/set/expand/string(key: UInt64, name: ptr<UInt8>, value: ptr<UInt8>) : Bool {
+    if value == nil {
+        return false
+    }
+    var wide: [1024]UInt16
+    let units: UInt64 = Win32/Base/wide/from/utf8(value, &wide[0], 1024)
+    if units == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/Registry/set/value(key, name, Win32/Registry/Type/Expand/String, cast<ptr<UInt8>>(&wide[0]), ((units + 1) * 2) as UInt32)
+}
+
+// Read a string value into a wide buffer.  Returns the number of units written
+// (excluding the NUL) in `units[0]`.
+func Win32/Registry/get/string/wide(key: UInt64, name: ptr<UInt8>, buffer: ptr<UInt16>, capacity: UInt32, units: ptr<UInt32>) : Bool {
+    if buffer == nil || capacity == 0 {
+        return false
+    }
+    var amount: UInt32 = capacity * 2
+    var type: UInt32 = 0
+    if units != nil {
+        units[0] = 0
+    }
+    if !Win32/Registry/get/value(key, name, &type, cast<ptr<UInt8>>(buffer), &amount) {
+        return false
+    }
+    if type != Win32/Registry/Type/String && type != Win32/Registry/Type/Expand/String {
+        return false
+    }
+    var count: UInt32 = amount ÷ 2
+    if count > capacity {
+        return false
+    }
+    if count == 0 {
+        buffer[0] = 0
+        return true
+    }
+    buffer[count - 1] = 0
+    if count < capacity {
+        buffer[count] = 0
+    }
+    if units != nil {
+        units[0] = count - 1
+    }
+    return true
+}
+
+// Read a string value as UTF-8.  Returns the byte count, or 0 on failure.
+func Win32/Registry/get/string(key: UInt64, name: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    if !Win32/Registry/get/string/wide(key, name, &wide[0], 1024, nil) {
+        return 0
+    }
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+func Win32/Registry/get/expand/string(key: UInt64, name: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    var amount: UInt32 = 2048
+    var type: UInt32 = 0
+    if !Win32/Registry/get/value(key, name, &type, cast<ptr<UInt8>>(&wide[0]), &amount) {
+        return 0
+    }
+    if type != Win32/Registry/Type/String && type != Win32/Registry/Type/Expand/String {
+        return 0
+    }
+    var count: UInt32 = amount ÷ 2
+    if count == 0 || count > 1024 {
+        return 0
+    }
+    wide[count - 1] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// ---------------------------------------------------------------------------
+// Introspection and enumeration.
+// ---------------------------------------------------------------------------
+
+func Win32/Registry/query/info(key: UInt64, sub/keys: ptr<UInt32>, values: ptr<UInt32>, max/sub/key: ptr<UInt32>, max/value/name: ptr<UInt32>, max/value: ptr<UInt32>) : Bool {
+    if key == 0 {
+        return false
+    }
+    return Win32/Registry/RegQueryInfoKeyW(key, nil, nil, nil, sub/keys, max/sub/key, nil, values, max/value/name, max/value, nil, nil) == Win32/Registry/Error/Success
+}
+
+// UTF-8 name of subkey `index`.  Returns the byte count, or 0 when the index is
+// past the end (ERROR_NO_MORE_ITEMS) or the name does not fit.
+func Win32/Registry/enum/key/name(key: UInt64, index: UInt32, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if key == 0 || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    var units: UInt32 = 1024
+    if Win32/Registry/RegEnumKeyExW(key, index, &wide[0], &units, nil, nil, nil, nil) != Win32/Registry/Error/Success {
+        return 0
+    }
+    if (units as UInt64) < 1024 {
+        wide[units] = 0
+    }
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// UTF-8 name of value `index`, together with its type.  Returns the byte count.
+func Win32/Registry/enum/value/name(key: UInt64, index: UInt32, buffer: ptr<UInt8>, capacity: UInt64, type: ptr<UInt32>) : UInt64 {
+    if key == 0 || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    var units: UInt32 = 1024
+    var value/type: UInt32 = 0
+    if Win32/Registry/RegEnumValueW(key, index, &wide[0], &units, nil, &value/type, nil, nil) != Win32/Registry/Error/Success {
+        return 0
+    }
+    if (units as UInt64) < 1024 {
+        wide[units] = 0
+    }
+    if type != nil {
+        type[0] = value/type
+    }
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// Read value `index` (name as UTF-8, data as register bytes).  Returns the byte
+// count of the data, or 0 when the index is past the end or the data does not
+// fit `capacity` bytes.
+func Win32/Registry/enum/value(key: UInt64, index: UInt32, name: ptr<UInt8>, name/capacity: UInt64, data: ptr<UInt8>, data/capacity: UInt64, type: ptr<UInt32>, data/amount: ptr<UInt32>) : UInt64 {
+    if key == 0 || name == nil || data == nil || data/amount == nil {
+        return 0
+    }
+    name[0] = 0
+    data/amount[0] = 0
+    var wide: [1024]UInt16
+    var units: UInt32 = 1024
+    var value/type: UInt32 = 0
+    var amount: UInt32 = data/capacity as UInt32
+    if Win32/Registry/RegEnumValueW(key, index, &wide[0], &units, nil, &value/type, data, &amount) != Win32/Registry/Error/Success {
+        return 0
+    }
+    if (units as UInt64) < 1024 {
+        wide[units] = 0
+    }
+    if type != nil {
+        type[0] = value/type
+    }
+    data/amount[0] = amount
+    return Win32/Base/utf8/from/wide(&wide[0], name, name/capacity)
+}

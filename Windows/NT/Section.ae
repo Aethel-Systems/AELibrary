@@ -1,0 +1,268 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Section - section objects (file and pagefile backed).
+//
+// A section is the NT kernel object behind every memory-mapped file and every
+// shared-memory window.  The flow is always the same:
+//
+//   NtCreateSection / NtOpenSection       one section handle
+//   NtMapViewOfSection                    one view inside a process
+//   ... use the view as ordinary memory ...
+//   NtUnmapViewOfSection                  release the view
+//   NtClose (Nt/Section/close)            release the section handle
+//
+// A view keeps the section alive until it is unmapped, so the order matters:
+// unmap first, then close.  The mapping process is the current process
+// (Nt/Section/current/process) unless the caller passes an explicit handle.
+//
+// File-backed sections require the file object to be open with at least
+// FILE_READ_DATA; a writable mapping additionally needs FILE_WRITE_DATA and the
+// section page protection must be PAGE_READWRITE.  Nt/Section/file/create does
+// the open/create/close bookkeeping for the caller and leaves only the section
+// handle owned.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\Device
+
+use "../ABI/ntdll.aecb"
+
+// HANDLE of the current process (NtCurrentProcess).
+let Nt/Section/Current/Process: UInt64 = 0xFFFFFFFFFFFFFFFF
+
+// Allocation attributes.
+let Nt/Section/Commit: UInt32 = 0x08000000
+let Nt/Section/Reserve: UInt32 = 0x04000000
+let Nt/Section/Image: UInt32 = 0x01000000
+let Nt/Section/No/Cache: UInt32 = 0x10000000
+let Nt/Section/Large/Pages: UInt32 = 0x80000000
+
+// SECTION_INHERIT.
+let Nt/Section/View/Share: UInt32 = 1
+let Nt/Section/View/Unmap: UInt32 = 2
+
+// SECTION_INFORMATION_CLASS.
+let Nt/Section/Info/Basic: UInt32 = 0
+let Nt/Section/Info/Image: UInt32 = 1
+
+// SECTION_BASIC_INFORMATION, x64 layout (24 bytes).
+struct Nt/Section/BasicInformation {
+    base/address: UInt64
+    attributes: UInt32
+    pad: UInt32
+    size: Int64
+}
+
+@link(dll: \ntdll, symbol: "NtCreateSection")
+extern func Nt/Section/ex/Create(section/out: ptr<UInt64>, desired/access: UInt32,
+                                 object/attributes: ptr<Nt/ObjectAttributes>,
+                                 maximum/size: ptr<Int64>, page/protect: UInt32,
+                                 allocation/attributes: UInt32, file: UInt64) : UInt32
+
+@link(dll: \ntdll, symbol: "NtOpenSection")
+extern func Nt/Section/ex/Open(section/out: ptr<UInt64>, desired/access: UInt32,
+                               object/attributes: ptr<Nt/ObjectAttributes>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtMapViewOfSection")
+extern func Nt/Section/ex/Map(section: UInt64, process: UInt64, base: ptr<UInt64>,
+                              zero/bits: UInt64, commit/size: UInt64, offset: ptr<Int64>,
+                              view/size: ptr<UInt64>, inherit: UInt32,
+                              allocation/type: UInt32, protect: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtUnmapViewOfSection")
+extern func Nt/Section/ex/Unmap(process: UInt64, base: UInt64) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQuerySection")
+extern func Nt/Section/ex/Query(section: UInt64, info/class: UInt32, info: ptr<Void>,
+                                length: UInt64, out/length: ptr<UInt64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtExtendSection")
+extern func Nt/Section/ex/Extend(section: UInt64, new/size: ptr<Int64>) : UInt32
+
+// ---------------------------------------------------------------------------
+// Creation.
+// ---------------------------------------------------------------------------
+
+// Create a pagefile-backed section of `size` bytes with the given page
+// protection.  `size` must be non-zero; the kernel rounds it up to a page.
+func Nt/Section/create/ex(size: Int64, protect: UInt32, attributes: UInt32,
+                          section/out: ptr<UInt64>) : UInt32 {
+    var handle: UInt64 = 0
+    var maximum: Int64 = size
+    section/out[0] = 0
+    if size <= 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    let status: UInt32 = Nt/Section/ex/Create(&handle, Nt/Section/All/Access, nil,
+                                               &maximum, protect, attributes, 0)
+    if Nt/Succeeded(status) {
+        section/out[0] = handle
+    }
+    return status
+}
+
+// Pagefile-backed, committed, with an explicit page protection.
+func Nt/Section/create(size: Int64, protect: UInt32, section/out: ptr<UInt64>) : UInt32 {
+    return Nt/Section/create/ex(size, protect, Nt/Section/Commit, section/out)
+}
+
+// Open an existing named section.  `path` is a fully qualified NT object path
+// such as `\Sessions\1\BaseNamedObjects\foo`; this module does not create
+// named sections (the create helpers above always pass a null name so the
+// section stays private to the process).
+func Nt/Section/open(path: ptr<UInt8>, desired/access: UInt32, section/out: ptr<UInt64>) : UInt32 {
+    var storage: [512]UInt16
+    var name: Nt/UnicodeString
+    var object: Nt/ObjectAttributes
+    var handle: UInt64 = 0
+    section/out[0] = 0
+    let units: UInt64 = Nt/Text/ascii/to/utf16(path, &storage[0], 512)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    Nt/UnicodeString/set(&name, &storage[0], units as UInt32)
+    Nt/ObjectAttributes/init(&object, &name, Nt/Object/Case/Insensitive, 0)
+    let status: UInt32 = Nt/Section/ex/Open(&handle, desired/access, &object)
+    if Nt/Succeeded(status) {
+        section/out[0] = handle
+    }
+    return status
+}
+
+// Create a section backed by a file.  Opens `path` for the requested access,
+// creates the section and closes the temporary file handle again; only the
+// section handle stays open.  `size` 0 means "use the file's current size".
+func Nt/Section/file/create/ex(path: ptr<UInt8>, desired/access: UInt32, size: Int64,
+                               protect: UInt32, section/out: ptr<UInt64>) : UInt32 {
+    var file: UInt64 = 0
+    var handle: UInt64 = 0
+    var maximum: Int64 = size
+    section/out[0] = 0
+    let open/status: UInt32 = Nt/Device/create/ex(path, desired/access, Nt/Share/All,
+                                                   Nt/Disposition/Open, Nt/File/Option/Non/Directory,
+                                                   &file)
+    if Nt/Failed(open/status) {
+        return open/status
+    }
+    var size/pointer: ptr<Int64> = nil
+    if size != 0 {
+        size/pointer = &maximum
+    }
+    let status: UInt32 = Nt/Section/ex/Create(&handle, Nt/Section/All/Access, nil,
+                                               size/pointer, protect, Nt/Section/Commit, file)
+    Nt/Runtime/close(file)
+    if Nt/Succeeded(status) {
+        section/out[0] = handle
+    }
+    return status
+}
+
+// Read-only file mapping (the common case for an image or a data file).
+func Nt/Section/file/create(path: ptr<UInt8>, desired/access: UInt32, size: Int64,
+                            section/out: ptr<UInt64>) : UInt32 {
+    var protect: UInt32 = Nt/Page/Read/Only
+    if (desired/access & (Nt/Access/File/Write/Data | Nt/Access/File/Append/Data)) != 0 {
+        protect = Nt/Page/Read/Write
+    }
+    return Nt/Section/file/create/ex(path, desired/access, size, protect, section/out)
+}
+
+// ---------------------------------------------------------------------------
+// Mapping.
+// ---------------------------------------------------------------------------
+
+// Map `section` into `process`.  On entry `size/out[0]` is the wanted view size
+// (0 = the whole section); on return it holds the size the kernel mapped.  A
+// non-zero `commit/size` pre-commits that many bytes of the view (it must be
+// page aligned and not larger than the view).
+func Nt/Section/map(section: UInt64, process: UInt64, address/out: ptr<UInt64>,
+                    size/out: ptr<UInt64>, protect: UInt32, commit/size: UInt64) : UInt32 {
+    var base: UInt64 = 0
+    var view: UInt64 = 0
+    address/out[0] = 0
+    if section == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    if size/out != nil {
+        view = size/out[0]
+    }
+    let status: UInt32 = Nt/Section/ex/Map(section, process, &base, 0, commit/size, nil,
+                                            &view, Nt/Section/View/Unmap, 0, protect)
+    if Nt/Succeeded(status) {
+        address/out[0] = base
+        if size/out != nil {
+            size/out[0] = view
+        }
+    }
+    return status
+}
+
+// Map at a caller-chosen address.  The address is a hint the kernel honours
+// when the range is free; on success `base/out` holds the real base.
+func Nt/Section/map/at(section: UInt64, process: UInt64, address: UInt64, size/out: ptr<UInt64>,
+                       protect: UInt32, commit/size: UInt64) : UInt32 {
+    var base: UInt64 = address
+    var view: UInt64 = 0
+    if section == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    if size/out != nil {
+        view = size/out[0]
+    }
+    let status: UInt32 = Nt/Section/ex/Map(section, process, &base, 0, commit/size, nil,
+                                            &view, Nt/Section/View/Unmap, 0, protect)
+    if Nt/Succeeded(status) {
+        if size/out != nil {
+            size/out[0] = view
+        }
+    }
+    return status
+}
+
+func Nt/Section/unmap(process: UInt64, address: UInt64) : UInt32 {
+    if address == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/Section/ex/Unmap(process, address)
+}
+
+func Nt/Section/unmap/current(address: UInt64) : UInt32 {
+    return Nt/Section/unmap(Nt/Section/Current/Process, address)
+}
+
+// ---------------------------------------------------------------------------
+// Information.
+// ---------------------------------------------------------------------------
+
+func Nt/Section/query(section: UInt64, info: ptr<Nt/Section/BasicInformation>,
+                      out/length: ptr<UInt64>) : UInt32 {
+    var written: UInt64 = 0
+    if info == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    info\base/address = 0
+    info\attributes = 0
+    info\pad = 0
+    info\size = 0
+    let status: UInt32 = Nt/Section/ex/Query(section, Nt/Section/Info/Basic, info as ptr<Void>,
+                                              24, &written)
+    if out/length != nil {
+        out/length[0] = written
+    }
+    return status
+}
+
+// Grow (or shrink) a pagefile-backed section.  Existing views are not resized;
+// map a new view to see the new size.
+func Nt/Section/extend(section: UInt64, size: Int64) : UInt32 {
+    var maximum: Int64 = size
+    if section == 0 || size <= 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/Section/ex/Extend(section, &maximum)
+}
+
+func Nt/Section/close(section: UInt64) : Bool {
+    return Nt/Runtime/close(section)
+}

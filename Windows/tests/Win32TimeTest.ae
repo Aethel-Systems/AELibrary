@@ -1,0 +1,174 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32TimeTest - Win32 clock/calendar gate.
+//
+// Round-trips a fixed UTC calendar through SystemTimeToFileTime and back,
+// formats it as ISO 8601, checks the Unix epoch conversions for a known instant
+// and for "now", round-trips the local-time conversion, queries the time zone,
+// the performance counter/frequency, the monotonic tick counter, the precise
+// clock and the multimedia timer resolution.
+//
+// SetSystemTime is declared for completeness but never called: changing the
+// system clock needs SeSystemtimePrivilege.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Base
+import CORE\Win32\Time
+
+func Time/Test/equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while true {
+        if a[i] != b[i] {
+            return false
+        }
+        if a[i] == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func Time/Test/last/char(text: ptr<UInt8>) : UInt8 {
+    var i: UInt64 = 0
+    while text[i] != 0 {
+        i = i + 1
+    }
+    if i == 0 {
+        return 0
+    }
+    return text[i - 1]
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var text: [64]UInt8
+
+    // --- fixed calendar round trip (leap day) -----------------------------
+    var fixed: Win32/Time/SystemTime
+    Win32/Time/SystemTime/set(&fixed, 2024, 2, 29, 12, 34, 56, 0)
+    var ticks: Int64 = 0
+    let to/file: Bool = Win32/Time/system/time/to/file(&fixed, &ticks)
+    var back: Win32/Time/SystemTime
+    let to/system: Bool = Win32/Time/file/time/to/system(ticks, &back)
+    if to/file && to/system && back\year == 2024 && back\month == 2 && back\day == 29 && back\hour == 12 && back\minute == 34 && back\second == 56 {
+        print("ok system time round trip")
+    } else {
+        print("FAIL system time round trip")
+        failures = failures + 1
+    }
+
+    let formatted: UInt64 = Win32/Time/format/iso8601(&back, &text[0], 64)
+    let same: Bool = Time/Test/equal(&text[0], cast<ptr<UInt8>>("2024-02-29T12:34:56Z"))
+    if formatted == 20 && same {
+        print("ok iso8601")
+    } else {
+        print("FAIL iso8601")
+        failures = failures + 1
+    }
+
+    // --- Unix epoch conversions -------------------------------------------
+    let epoch: Int64 = Win32/Time/filetime/from/unix(0)
+    let epoch/unix: Int64 = Win32/Time/unix/from/filetime(epoch)
+    let known: Int64 = Win32/Time/filetime/from/unix(1700000000)
+    let known/unix: Int64 = Win32/Time/unix/from/filetime(known)
+    if epoch == 116444736000000000 && epoch/unix == 0 && known/unix == 1700000000 {
+        print("ok unix conversion")
+    } else {
+        print("FAIL unix conversion")
+        failures = failures + 1
+    }
+
+    // --- current time ------------------------------------------------------
+    let now: Int64 = Win32/Time/file/time()
+    let unix/now: Int64 = Win32/Time/unix/seconds()
+    if now > 0 && unix/now > 1700000000 {
+        print("ok unix now")
+    } else {
+        print("FAIL unix now")
+        failures = failures + 1
+    }
+    let now/formatted: UInt64 = Win32/Time/iso8601(&text[0], 64)
+    let tail: UInt8 = Time/Test/last/char(&text[0])
+    if now/formatted == 20 && tail == 90 {
+        print("ok iso8601 now")
+    } else {
+        print("FAIL iso8601 now")
+        failures = failures + 1
+    }
+
+    // --- local time round trip --------------------------------------------
+    var local: Int64 = 0
+    var restored: Int64 = 0
+    let to/local: Bool = Win32/Time/file/time/to/local(now, &local)
+    let to/utc: Bool = Win32/Time/local/file/time/to/file(local, &restored)
+    if to/local && to/utc && restored == now {
+        print("ok local round trip")
+    } else {
+        print("FAIL local round trip")
+        failures = failures + 1
+    }
+    var local/fields: Win32/Time/SystemTime
+    let local/ok: Bool = Win32/Time/local/time(&local/fields)
+    if local/ok && local/fields\year >= 2024 {
+        print("ok local time")
+    } else {
+        print("FAIL local time")
+        failures = failures + 1
+    }
+
+    // --- time zone ---------------------------------------------------------
+    var zone: Win32/Time/TimeZoneInformation
+    let zone/id: UInt32 = Win32/Time/zone/information(&zone)
+    if zone/id != Win32/Time/Zone/Id/Invalid && zone\standard/name[0] != 0 {
+        print("ok time zone")
+    } else {
+        print("FAIL time zone")
+        failures = failures + 1
+    }
+
+    // --- performance counter / frequency ----------------------------------
+    var frequency: Int64 = 0
+    var first: Int64 = 0
+    var second: Int64 = 0
+    let got/frequency: Bool = Win32/Time/performance/frequency(&frequency)
+    let got/first: Bool = Win32/Time/performance/counter(&first)
+    var spin: UInt64 = 0
+    while spin < 10000 {
+        spin = spin + 1
+    }
+    let got/second: Bool = Win32/Time/performance/counter(&second)
+    if got/frequency && got/first && got/second && frequency > 0 && first > 0 && second >= first {
+        print("ok performance counter")
+    } else {
+        print("FAIL performance counter")
+        failures = failures + 1
+    }
+
+    // --- monotonic ticks and precise clock --------------------------------
+    let ticks/now: UInt64 = Win32/Base/ticks()
+    let precise: Int64 = Win32/Time/precise/file/time()
+    if ticks/now > 0 && precise > 0 && precise >= now {
+        print("ok precise time")
+    } else {
+        print("FAIL precise time")
+        failures = failures + 1
+    }
+
+    // --- timer resolution --------------------------------------------------
+    let begun: Bool = Win32/Time/period/begin(1)
+    let ended: Bool = Win32/Time/period/end(1)
+    if begun && ended {
+        print("ok timer period")
+    } else {
+        print("FAIL timer period")
+        failures = failures + 1
+    }
+
+    if failures == 0 {
+        print("RESULT: PASS")
+        return 0
+    }
+    print("RESULT: FAIL", failures as UInt64)
+    return 1
+}

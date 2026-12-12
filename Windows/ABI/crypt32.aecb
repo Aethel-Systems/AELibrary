@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: crypt32.dll
+// `use "../ABI/crypt32.aecb"` + @link(dll: \crypt32, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\crypt32
+[Dll/crypt32]: [crypt32.dll]

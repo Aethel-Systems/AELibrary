@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: user32.dll
+// `use "../ABI/user32.aecb"` + @link(dll: \user32, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\user32
+[Dll/user32]: [user32.dll]

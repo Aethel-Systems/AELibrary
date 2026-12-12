@@ -1,0 +1,273 @@
+// ---------------------------------------------------------------------------
+// NtDirTest - AELibrary NT directory layer gate.
+//
+// Creates a scratch directory holding three files and one subdirectory, then
+// checks the raw NtQueryDirectoryFile wrapper, the streaming iterator (counts,
+// names, sizes, attributes, is-directory), the too-small name buffer contract
+// (the record must not be consumed) and the end-of-enumeration status.  All
+// scratch state is removed again.
+//
+// Paths use forward slashes so the Aethelium literal needs no backslash escapes;
+// the RTL DOS converter normalises them.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\File
+import CORE\NT\Directory
+import CORE\NT\Info
+
+func Test/Make(path: ptr<UInt8>, value: UInt8, length: UInt64) : Bool {
+    var handle: UInt64 = 0
+    let opened: UInt32 = Nt/File/Create/Write(path, &handle)
+    if !Nt/Succeeded(opened) {
+        return false
+    }
+    var buffer: [32]UInt8
+    var i: UInt64 = 0
+    while i < length && i < 32 {
+        buffer[i] = value
+        i = i + 1
+    }
+    var written: UInt64 = 0
+    let status: UInt32 = Nt/File/Write(handle, &buffer[0], length as UInt32, nil, &written)
+    Nt/File/Close(handle)
+    if !Nt/Succeeded(status) {
+        return false
+    }
+    return written == length
+}
+
+// Compare a directory record name (UTF-16, NUL terminated) with ASCII text.
+func Test/Name/Is(units: ptr<UInt16>, expected: ptr<UInt8>) : Bool {
+    if units == nil {
+        return false
+    }
+    if expected == nil {
+        return false
+    }
+    var i: UInt64 = 0
+    while expected[i] != 0 {
+        if units[i] != (expected[i] as UInt16) {
+            return false
+        }
+        i = i + 1
+    }
+    return units[i] == 0
+}
+
+@entry
+func app/start() : Int32 {
+    // Pre-clean anything a previous run left behind.
+    Nt/File/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir/alpha.txt"))
+    Nt/File/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir/beta.txt"))
+    Nt/File/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir/gamma.txt"))
+    Nt/Dir/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir/child"))
+    Nt/Dir/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir"))
+
+    var status: UInt32 = Nt/Dir/Create(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir"), nil)
+    if status != Nt/Status/Invalid/Parameter {
+        print("nt-dir: FAIL create accepted nil handle", status)
+        return 1
+    }
+    var dir: UInt64 = 0
+    status = Nt/Dir/Create(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir"), &dir)
+    if !Nt/Succeeded(status) {
+        print("nt-dir: FAIL create scratch directory", status)
+        return 2
+    }
+    Nt/File/Close(dir)
+    print("nt-dir: scratch directory")
+
+    if !Test/Make(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir/alpha.txt"), 65, 5) {
+        print("nt-dir: FAIL create alpha.txt")
+        return 3
+    }
+    if !Test/Make(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir/beta.txt"), 66, 6) {
+        print("nt-dir: FAIL create beta.txt")
+        return 4
+    }
+    if !Test/Make(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir/gamma.txt"), 67, 7) {
+        print("nt-dir: FAIL create gamma.txt")
+        return 5
+    }
+    var child: UInt64 = 0
+    status = Nt/Dir/Create(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir/child"), &child)
+    if !Nt/Succeeded(status) {
+        print("nt-dir: FAIL create child directory", status)
+        return 6
+    }
+    Nt/File/Close(child)
+    print("nt-dir: create files and subdirectory")
+
+    // -----------------------------------------------------------------------
+    // Raw query wrapper.
+    // -----------------------------------------------------------------------
+    var query/handle: UInt64 = 0
+    status = Nt/Dir/Create(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir"), &query/handle)
+    if !Nt/Succeeded(status) {
+        print("nt-dir: FAIL open for raw query", status)
+        return 7
+    }
+    var batch: [4096]UInt8
+    var used: UInt64 = 0
+    status = Nt/Dir/Query(query/handle, Nt/File/Info/Both/Directory, &batch[0], 4096, true, &used)
+    if !Nt/Succeeded(status) || used == 0 {
+        print("nt-dir: FAIL raw query", status, used)
+        Nt/File/Close(query/handle)
+        return 8
+    }
+    Nt/File/Close(query/handle)
+    print("nt-dir: raw query")
+
+    // -----------------------------------------------------------------------
+    // Streaming iterator.
+    // -----------------------------------------------------------------------
+    var iter: Nt/Dir/Iterator
+    status = Nt/Dir/Open(&iter, cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir"))
+    if !Nt/Succeeded(status) {
+        print("nt-dir: FAIL open iterator", status)
+        return 9
+    }
+    var count: UInt64 = 0
+    var files: UInt64 = 0
+    var folders: UInt64 = 0
+    var saw/alpha: Bool = false
+    var saw/beta: Bool = false
+    var saw/gamma: Bool = false
+    var saw/child: Bool = false
+    var name: [256]UInt16
+    loop {
+        var is/dir: UInt8 = 0
+        var size: UInt64 = 0
+        var attrs: UInt32 = 0
+        status = Nt/Dir/Next(&iter, &name[0], 256, &is/dir, &size, &attrs)
+        if status == Nt/Status/No/More/Files {
+            break
+        }
+        if !Nt/Succeeded(status) {
+            print("nt-dir: FAIL next", status)
+            Nt/Dir/Close(&iter)
+            return 10
+        }
+        count = count + 1
+        if is/dir != 0 {
+            folders = folders + 1
+        } else {
+            files = files + 1
+            if (attrs & Nt/File/Attribute/Directory) != 0 {
+                print("nt-dir: FAIL file reported as directory")
+                Nt/Dir/Close(&iter)
+                return 11
+            }
+        }
+        if Test/Name/Is(&name[0], cast<ptr<UInt8>>("alpha.txt")) {
+            saw/alpha = true
+            if is/dir != 0 || size != 5 {
+                print("nt-dir: FAIL alpha record", is/dir as UInt64, size)
+                Nt/Dir/Close(&iter)
+                return 12
+            }
+        } else if Test/Name/Is(&name[0], cast<ptr<UInt8>>("beta.txt")) {
+            saw/beta = true
+            if is/dir != 0 || size != 6 {
+                print("nt-dir: FAIL beta record", is/dir as UInt64, size)
+                Nt/Dir/Close(&iter)
+                return 13
+            }
+        } else if Test/Name/Is(&name[0], cast<ptr<UInt8>>("gamma.txt")) {
+            saw/gamma = true
+            if is/dir != 0 || size != 7 {
+                print("nt-dir: FAIL gamma record", is/dir as UInt64, size)
+                Nt/Dir/Close(&iter)
+                return 14
+            }
+        } else if Test/Name/Is(&name[0], cast<ptr<UInt8>>("child")) {
+            saw/child = true
+            if is/dir == 0 {
+                print("nt-dir: FAIL child not marked as directory")
+                Nt/Dir/Close(&iter)
+                return 15
+            }
+        } else {
+            print("nt-dir: FAIL unexpected record", is/dir as UInt64, size)
+            Nt/Dir/Close(&iter)
+            return 16
+        }
+    }
+    if count != 4 {
+        print("nt-dir: FAIL record count", count)
+        Nt/Dir/Close(&iter)
+        return 17
+    }
+    if files != 3 || folders != 1 {
+        print("nt-dir: FAIL kind counts", files, folders)
+        Nt/Dir/Close(&iter)
+        return 18
+    }
+    if !saw/alpha || !saw/beta || !saw/gamma || !saw/child {
+        print("nt-dir: FAIL missing record")
+        Nt/Dir/Close(&iter)
+        return 19
+    }
+    // The iterator stays finished once the batch is exhausted.
+    status = Nt/Dir/Next(&iter, &name[0], 256, nil, nil, nil)
+    if status != Nt/Status/No/More/Files {
+        print("nt-dir: FAIL end status", status)
+        Nt/Dir/Close(&iter)
+        return 20
+    }
+    if !Nt/Dir/Close(&iter) {
+        print("nt-dir: FAIL iterator close")
+        return 21
+    }
+    print("nt-dir: enumerate three files and one directory")
+    print("nt-dir: end of enumeration")
+
+    // -----------------------------------------------------------------------
+    // A too small name buffer must not consume the record.
+    // -----------------------------------------------------------------------
+    var second: Nt/Dir/Iterator
+    status = Nt/Dir/Open(&second, cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir"))
+    if !Nt/Succeeded(status) {
+        print("nt-dir: FAIL reopen iterator", status)
+        return 22
+    }
+    var tiny: [3]UInt16
+    status = Nt/Dir/Next(&second, &tiny[0], 3, nil, nil, nil)
+    if status != Nt/Status/Buffer/Too/Small {
+        print("nt-dir: FAIL small name buffer returned", status)
+        Nt/Dir/Close(&second)
+        return 23
+    }
+    var name2: [256]UInt16
+    status = Nt/Dir/Next(&second, &name2[0], 256, nil, nil, nil)
+    if !Nt/Succeeded(status) || name2[0] == 0 {
+        print("nt-dir: FAIL retry after small buffer", status)
+        Nt/Dir/Close(&second)
+        return 24
+    }
+    Nt/Dir/Close(&second)
+    print("nt-dir: small name buffer")
+
+    // -----------------------------------------------------------------------
+    // Cleanup: files first, then the subdirectory, then the directory.
+    // -----------------------------------------------------------------------
+    Nt/File/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir/alpha.txt"))
+    Nt/File/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir/beta.txt"))
+    Nt/File/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir/gamma.txt"))
+    status = Nt/Dir/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir/child"))
+    if !Nt/Succeeded(status) {
+        print("nt-dir: FAIL remove child directory", status)
+        return 25
+    }
+    status = Nt/Dir/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-dir"))
+    if !Nt/Succeeded(status) {
+        print("nt-dir: FAIL remove scratch directory", status)
+        return 26
+    }
+    print("nt-dir: cleanup")
+    print("nt-dir: PASS")
+    return 0
+}

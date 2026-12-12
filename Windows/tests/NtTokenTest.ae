@@ -1,0 +1,161 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/NtTokenTest - NT/Token on a real Windows x64 host.
+//
+// Opens the primary token of the test process and reads its user SID, account
+// name, groups, privileges, elevation and integrity level.  The privilege
+// helpers are exercised against SeDebugPrivilege (found through Advapi32's
+// LookupPrivilegeValueW) and SeShutdownPrivilege.
+//
+// The test does not assume a particular elevation state: it checks that the
+// elevation report agrees with the integrity RID and with the elevation type,
+// which is what matters for a security-context binding.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\Process
+import CORE\NT\Token
+
+func Test/check(failures: ptr<UInt32>, label: ptr<UInt8>, condition: Bool) : Void {
+    if condition {
+        print("ok", label)
+    } else {
+        print("FAIL", label)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func Test/finish(failures: UInt32) : Int32 {
+    if failures != 0 {
+        print("RESULT: FAIL", failures)
+        return 1
+    }
+    print("RESULT: PASS")
+    return 0
+}
+
+func Test/contains/slash(buffer: ptr<UInt8>, length: UInt64) : Bool {
+    var index: UInt64 = 1
+    while index < length {
+        if buffer[index] == 92 {
+            return true
+        }
+        index = index + 1
+    }
+    return false
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var token: UInt64 = 0
+    let open/status: UInt32 = Nt/Token/open/process(Nt/Proc/current/handle(), Nt/Token/All/Access, &token)
+    Test/check(&failures, cast<ptr<UInt8>>("open process token succeeds"), Nt/Succeeded(open/status))
+    Test/check(&failures, cast<ptr<UInt8>>("open returns a handle"), token != 0)
+    if Nt/Failed(open/status) {
+        return Test/finish(failures)
+    }
+
+    // --- user SID -----------------------------------------------------------
+    var sid: [68]UInt8
+    var sid/size: UInt32 = 0
+    let sid/status: UInt32 = Nt/Token/user/sid(token, &sid[0], 68, &sid/size)
+    Test/check(&failures, cast<ptr<UInt8>>("user SID readable"), Nt/Succeeded(sid/status))
+    Test/check(&failures, cast<ptr<UInt8>>("SID has revision 1"), sid[0] == 1)
+    Test/check(&failures, cast<ptr<UInt8>>("SID has sub-authorities"), sid[1] >= 1)
+    Test/check(&failures, cast<ptr<UInt8>>("SID size matches its header"),
+               sid/size == 8 + 4 * (sid[1] as UInt32))
+    Test/check(&failures, cast<ptr<UInt8>>("SID length helper agrees"),
+               Nt/Token/sid/length(&sid[0]) == sid/size)
+
+    // --- account name -------------------------------------------------------
+    var name: [256]UInt8
+    let name/status: UInt32 = Nt/Token/user/name(token, &name[0], 256)
+    Test/check(&failures, cast<ptr<UInt8>>("user name readable"), Nt/Succeeded(name/status))
+    Test/check(&failures, cast<ptr<UInt8>>("user name is DOMAIN/user"),
+               Test/contains/slash(&name[0], 256))
+    Test/check(&failures, cast<ptr<UInt8>>("user name is printable"), name[0] >= 65 && name[0] <= 90)
+
+    // --- groups and privileges ---------------------------------------------
+    var groups: [1032]UInt8
+    var group/count: UInt32 = 0
+    let groups/status: UInt32 = Nt/Token/groups/query(token, &groups[0], 1032, &group/count)
+    Test/check(&failures, cast<ptr<UInt8>>("groups readable"), Nt/Succeeded(groups/status))
+    Test/check(&failures, cast<ptr<UInt8>>("token belongs to at least one group"),
+               group/count >= 1)
+
+    var privileges: [1024]UInt8
+    var privilege/count: UInt32 = 0
+    let priv/status: UInt32 = Nt/Token/privileges/query(token, &privileges[0], 1024, &privilege/count)
+    Test/check(&failures, cast<ptr<UInt8>>("privileges readable"), Nt/Succeeded(priv/status))
+    Test/check(&failures, cast<ptr<UInt8>>("token holds at least one privilege"),
+               privilege/count >= 1)
+    Test/check(&failures, cast<ptr<UInt8>>("privilege array fits the buffer"),
+               privilege/count as UInt64 <= 84)
+
+    // --- elevation and integrity -------------------------------------------
+    var rid: UInt32 = 0
+    let integrity/status: UInt32 = Nt/Token/integrity/rid(token, &rid)
+    Test/check(&failures, cast<ptr<UInt8>>("integrity level readable"), Nt/Succeeded(integrity/status))
+    Test/check(&failures, cast<ptr<UInt8>>("integrity level is a known RID"),
+               rid == 0x1000 || rid == 0x2000 || rid == 0x3000 || rid == 0x4000)
+    let elevated: Bool = Nt/Token/elevated(token)
+    Test/check(&failures, cast<ptr<UInt8>>("elevation agrees with the integrity level"),
+               elevated == (rid >= 0x3000))
+    let kind: UInt32 = Nt/Token/elevation/type(token)
+    Test/check(&failures, cast<ptr<UInt8>>("elevation type is defined"), kind >= 1 && kind <= 3)
+
+    // --- privilege LUIDs ----------------------------------------------------
+    let debug: Nt/Luid = Nt/Token/privilege/lookup(cast<ptr<UInt8>>("SeDebugPrivilege"))
+    Test/check(&failures, cast<ptr<UInt8>>("SeDebugPrivilege has a LUID"), debug\low != 0)
+    Test/check(&failures, cast<ptr<UInt8>>("SeDebugPrivilege LUID has no high part"), debug\high == 0)
+
+    var shutdown: Nt/Luid
+    let found: Bool = Nt/Token/privilege/lookup/ex(cast<ptr<UInt8>>("SeShutdownPrivilege"), &shutdown)
+    Test/check(&failures, cast<ptr<UInt8>>("SeShutdownPrivilege has a LUID"), found && shutdown\low != 0)
+    Test/check(&failures, cast<ptr<UInt8>>("SeShutdownPrivilege and SeDebugPrivilege differ"),
+               shutdown\low != debug\low)
+    let missing: Nt/Luid = Nt/Token/privilege/lookup(cast<ptr<UInt8>>("SeNoSuchPrivilege"))
+    Test/check(&failures, cast<ptr<UInt8>>("unknown privilege maps to a null LUID"),
+               missing\low == 0 && missing\high == 0)
+
+    // --- enable / disable ---------------------------------------------------
+    let enable/status: UInt32 = Nt/Token/privilege/enable(token, debug, true)
+    Test/check(&failures, cast<ptr<UInt8>>("privilege can be enabled"), Nt/Succeeded(enable/status))
+    let disable/status: UInt32 = Nt/Token/privilege/enable(token, debug, false)
+    Test/check(&failures, cast<ptr<UInt8>>("privilege can be disabled"), Nt/Succeeded(disable/status))
+
+    // --- duplicate ----------------------------------------------------------
+    var duplicate: UInt64 = 0
+    let dup/status: UInt32 = Nt/Token/duplicate(token, Nt/Token/All/Access,
+                                                 Nt/Token/Type/Primary, &duplicate)
+    Test/check(&failures, cast<ptr<UInt8>>("duplicate succeeds"), Nt/Succeeded(dup/status))
+    Test/check(&failures, cast<ptr<UInt8>>("duplicate returns a handle"), duplicate != 0)
+    if Nt/Succeeded(dup/status) {
+        var dup/sid: [68]UInt8
+        var dup/size: UInt32 = 0
+        Test/check(&failures, cast<ptr<UInt8>>("duplicate carries the same SID"),
+                   Nt/Succeeded(Nt/Token/user/sid(duplicate, &dup/sid[0], 68, &dup/size)) &&
+                   dup/size == sid/size && dup/sid[0] == sid[0])
+        Test/check(&failures, cast<ptr<UInt8>>("duplicate closed"), Nt/Token/close(duplicate))
+    }
+
+    // --- failure paths ------------------------------------------------------
+    var short: [8]UInt8
+    var short/size: UInt32 = 0
+    let short/status: UInt32 = Nt/Token/user/sid(token, &short[0], 8, &short/size)
+    Test/check(&failures, cast<ptr<UInt8>>("a short SID buffer is rejected"),
+               short/status == Nt/Status/Buffer/Too/Small)
+    Test/check(&failures, cast<ptr<UInt8>>("the short SID buffer reports the need"),
+               short/size == sid/size)
+
+    var absent: UInt64 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("open on a null process handle is rejected"),
+               Nt/Failed(Nt/Token/open/process(0, Nt/Token/Query, &absent)))
+    Test/check(&failures, cast<ptr<UInt8>>("a non-impersonating thread has no token"),
+               Nt/Failed(Nt/Token/open/thread(0xFFFFFFFFFFFFFFFE, Nt/Token/Query, true, &absent)))
+
+    Test/check(&failures, cast<ptr<UInt8>>("token closed"), Nt/Token/close(token))
+
+    return Test/finish(failures)
+}

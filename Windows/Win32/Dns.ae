@@ -1,0 +1,337 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Dns - the Windows DNS client (dnsapi.dll).
+//
+// DnsQuery_W returns a singly linked list of DNS_RECORDW.  This module owns the
+// byte-exact x64 view of that record (88 bytes: eight header words followed by
+// the 56-byte Data union) and hands out typed accessors instead of raw offsets.
+// The ASCII helpers (Win32/Dns/query/a, /aaaa, /cname) convert UTF-8 input to
+// UTF-16 and copy results back to caller storage; the generic Win32/Dns/query
+// exposes the live record list for MX/TXT/SRV/PTR consumers and must be paired
+// with Win32/Dns/records/free.
+//
+// A non-zero return value from DnsQuery_W is a DNS_STATUS code, never a
+// "success with no data"; the helpers return false and Win32/Dns/last/status
+// keeps the code for diagnostics.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Text
+
+use "../ABI/dnsapi.aecb"
+
+let Win32/Dns/TYPE/A: UInt16 = 1
+let Win32/Dns/TYPE/NS: UInt16 = 2
+let Win32/Dns/TYPE/CNAME: UInt16 = 5
+let Win32/Dns/TYPE/SOA: UInt16 = 6
+let Win32/Dns/TYPE/PTR: UInt16 = 12
+let Win32/Dns/TYPE/MX: UInt16 = 15
+let Win32/Dns/TYPE/TXT: UInt16 = 16
+let Win32/Dns/TYPE/AAAA: UInt16 = 28
+let Win32/Dns/TYPE/SRV: UInt16 = 33
+
+let Win32/Dns/FREE/RECORD/LIST: UInt32 = 1
+let Win32/Dns/QUERY/STANDARD: UInt32 = 0
+let Win32/Dns/QUERY/NO/RECURSION: UInt32 = 0x00000008
+let Win32/Dns/QUERY/BYPASS/CACHE: UInt32 = 0x00000002
+
+let Win32/Dns/STATUS/OK: Int32 = 0
+let Win32/Dns/STATUS/NO/RECORDS: Int32 = 9501
+let Win32/Dns/STATUS/NAME/ERROR: Int32 = 9003
+
+@packed
+struct Win32/Dns/Record {
+    next: ptr<Win32/Dns/Record>
+    name: ptr<UInt16>
+    kind: UInt16
+    data/length: UInt16
+    flags: UInt32
+    ttl: UInt32
+    reserved: UInt32
+    data: [56]UInt8
+}
+
+@packed
+struct Win32/Dns/Addr6 {
+    bytes: [16]UInt8
+}
+
+@link(dll: "dnsapi", symbol: "DnsQuery_W")
+extern func Win32/Dns/QueryW(name: ptr<UInt16>, kind: UInt16, options: UInt32,
+                             extra: ptr<Void>, results: ptr<ptr<Win32/Dns/Record>>,
+                             reserved: ptr<ptr<Void>>) : Int32
+
+@link(dll: "dnsapi", symbol: "DnsRecordListFree")
+extern func Win32/Dns/Record/Release(list: ptr<Win32/Dns/Record>, how: UInt32) : Void
+
+var Win32/Dns/status/value: Int32 = 0
+
+func Win32/Dns/last/status() : Int32 {
+    return Win32/Dns/status/value
+}
+
+// ---------------------------------------------------------------------------
+// Record accessors.  DNS_RECORDW.Data starts at offset 32 and is a union; the
+// layout of each member is the documented one for x64.
+// ---------------------------------------------------------------------------
+
+func Win32/Dns/record/next(record: ptr<Win32/Dns/Record>) : ptr<Win32/Dns/Record> {
+    if record == nil {
+        return nil
+    }
+    return record\next
+}
+
+func Win32/Dns/record/type(record: ptr<Win32/Dns/Record>) : UInt16 {
+    if record == nil {
+        return 0
+    }
+    return record\kind
+}
+
+func Win32/Dns/record/ttl(record: ptr<Win32/Dns/Record>) : UInt32 {
+    if record == nil {
+        return 0
+    }
+    return record\ttl
+}
+
+func Win32/Dns/record/ipv4(record: ptr<Win32/Dns/Record>) : UInt32 {
+    if record == nil {
+        return 0
+    }
+    return cast<ptr<UInt32>>(&record\data[0])[0]
+}
+
+func Win32/Dns/record/ipv6(record: ptr<Win32/Dns/Record>, out: ptr<Win32/Dns/Addr6>) : Bool {
+    if record == nil || record\kind != Win32/Dns/TYPE/AAAA {
+        return false
+    }
+    var i: UInt64 = 0
+    while i < 16 {
+        out\bytes[i] = record\data[i]
+        i = i + 1
+    }
+    return true
+}
+
+// CNAME / PTR / MX / SRV all begin their Data with a PWSTR target name.
+func Win32/Dns/record/target(record: ptr<Win32/Dns/Record>) : ptr<UInt16> {
+    if record == nil {
+        return nil
+    }
+    let value: UInt64 = cast<ptr<UInt64>>(&record\data[0])[0]
+    return cast<ptr<UInt16>>(value)
+}
+
+func Win32/Dns/record/mx/preference(record: ptr<Win32/Dns/Record>) : UInt16 {
+    if record == nil {
+        return 0
+    }
+    return cast<ptr<UInt16>>(&record\data[8])[0]
+}
+
+func Win32/Dns/record/srv/priority(record: ptr<Win32/Dns/Record>) : UInt16 {
+    if record == nil {
+        return 0
+    }
+    return cast<ptr<UInt16>>(&record\data[8])[0]
+}
+
+func Win32/Dns/record/srv/weight(record: ptr<Win32/Dns/Record>) : UInt16 {
+    if record == nil {
+        return 0
+    }
+    return cast<ptr<UInt16>>(&record\data[10])[0]
+}
+
+func Win32/Dns/record/srv/port(record: ptr<Win32/Dns/Record>) : UInt16 {
+    if record == nil {
+        return 0
+    }
+    return cast<ptr<UInt16>>(&record\data[12])[0]
+}
+
+func Win32/Dns/record/txt/count(record: ptr<Win32/Dns/Record>) : UInt32 {
+    if record == nil {
+        return 0
+    }
+    return cast<ptr<UInt32>>(&record\data[0])[0]
+}
+
+func Win32/Dns/record/txt/string(record: ptr<Win32/Dns/Record>, index: UInt32) : ptr<UInt16> {
+    if record == nil {
+        return nil
+    }
+    let count: UInt32 = Win32/Dns/record/txt/count(record)
+    if index >= count {
+        return nil
+    }
+    let array: ptr<UInt64> = cast<ptr<UInt64>>(&record\data[8])
+    return cast<ptr<UInt16>>(array[index as UInt64])
+}
+
+// Convert a UTF-16 record name into the caller's UTF-8 buffer.
+func Win32/Dns/record/name(record: ptr<Win32/Dns/Record>, text: ptr<UInt8>, capacity: UInt64) : Bool {
+    if record == nil || record\name == nil {
+        return false
+    }
+    let units: UInt64 = Nt/Text/utf16/to/utf8(record\name, text, capacity)
+    return units != Nt/Text/Failed
+}
+
+// ---------------------------------------------------------------------------
+// Query entry points.
+// ---------------------------------------------------------------------------
+
+// Generic query returning the live DNS_RECORDW list.  The caller owns the list
+// and must call Win32/Dns/records/free.
+func Win32/Dns/query(host: ptr<UInt8>, kind: UInt16,
+                     results: ptr<ptr<Win32/Dns/Record>>) : Bool {
+    Win32/Dns/status/value = 0
+    results[0] = nil
+    if host == nil || host[0] == 0 {
+        Win32/Dns/status/value = 87
+        return false
+    }
+    var wide: [256]UInt16
+    if Nt/Text/utf8/to/utf16(host, &wide[0], 256) == Nt/Text/Failed {
+        Win32/Dns/status/value = 87
+        return false
+    }
+    var list: ptr<Win32/Dns/Record> = nil
+    var status: Int32 = Win32/Dns/QueryW(&wide[0], kind, Win32/Dns/QUERY/STANDARD,
+                                        nil, &list, nil)
+    Win32/Dns/status/value = status
+    if status != 0 || list == nil {
+        if list != nil {
+            Win32/Dns/Record/Release(list, Win32/Dns/FREE/RECORD/LIST)
+        }
+        results[0] = nil
+        return false
+    }
+    results[0] = list
+    return true
+}
+
+func Win32/Dns/query/flags(host: ptr<UInt8>, kind: UInt16, options: UInt32,
+                           results: ptr<ptr<Win32/Dns/Record>>) : Bool {
+    Win32/Dns/status/value = 0
+    results[0] = nil
+    if host == nil || host[0] == 0 {
+        return false
+    }
+    var wide: [256]UInt16
+    if Nt/Text/utf8/to/utf16(host, &wide[0], 256) == Nt/Text/Failed {
+        return false
+    }
+    var list: ptr<Win32/Dns/Record> = nil
+    let status: Int32 = Win32/Dns/QueryW(&wide[0], kind, options, nil, &list, nil)
+    Win32/Dns/status/value = status
+    if status != 0 || list == nil {
+        if list != nil {
+            Win32/Dns/Record/Release(list, Win32/Dns/FREE/RECORD/LIST)
+        }
+        return false
+    }
+    results[0] = list
+    return true
+}
+
+func Win32/Dns/records/free(list: ptr<Win32/Dns/Record>) : Void {
+    if list != nil {
+        Win32/Dns/Record/Release(list, Win32/Dns/FREE/RECORD/LIST)
+    }
+}
+
+// A records: IPv4 addresses in network byte order.  Returns false when the
+// query fails or yields no A record.
+func Win32/Dns/query/a(host: ptr<UInt8>, addresses: ptr<UInt32>, capacity: UInt32,
+                       count: ptr<UInt32>) : Bool {
+    count[0] = 0
+    var list: ptr<Win32/Dns/Record> = nil
+    if !Win32/Dns/query(host, Win32/Dns/TYPE/A, &list) {
+        return false
+    }
+    var node: ptr<Win32/Dns/Record> = list
+    var used: UInt32 = 0
+    while node != nil && used < capacity {
+        if node\kind == Win32/Dns/TYPE/A {
+            addresses[used as UInt64] = Win32/Dns/record/ipv4(node)
+            used = used + 1
+        }
+        node = node\next
+    }
+    Win32/Dns/records/free(list)
+    count[0] = used
+    return used > 0
+}
+
+func Win32/Dns/query/aaaa(host: ptr<UInt8>, addresses: ptr<Win32/Dns/Addr6>, capacity: UInt32,
+                          count: ptr<UInt32>) : Bool {
+    count[0] = 0
+    var list: ptr<Win32/Dns/Record> = nil
+    if !Win32/Dns/query(host, Win32/Dns/TYPE/AAAA, &list) {
+        return false
+    }
+    var node: ptr<Win32/Dns/Record> = list
+    var used: UInt32 = 0
+    while node != nil && used < capacity {
+        if node\kind == Win32/Dns/TYPE/AAAA {
+            let slot: ptr<Win32/Dns/Addr6> = cast<ptr<Win32/Dns/Addr6>>(
+                cast<UInt64>(addresses) + (used as UInt64) * 16)
+            Win32/Dns/record/ipv6(node, slot)
+            used = used + 1
+        }
+        node = node\next
+    }
+    Win32/Dns/records/free(list)
+    count[0] = used
+    return used > 0
+}
+
+// Canonical name: copy the first CNAME target as UTF-8 into `text`.
+func Win32/Dns/query/cname(host: ptr<UInt8>, text: ptr<UInt8>, capacity: UInt32) : Bool {
+    text[0] = 0
+    var list: ptr<Win32/Dns/Record> = nil
+    if !Win32/Dns/query(host, Win32/Dns/TYPE/CNAME, &list) {
+        return false
+    }
+    var copied: Bool = false
+    var node: ptr<Win32/Dns/Record> = list
+    while node != nil {
+        if node\kind == Win32/Dns/TYPE/CNAME {
+            let target: ptr<UInt16> = Win32/Dns/record/target(node)
+            if target != nil {
+                let units: UInt64 = Nt/Text/utf16/to/utf8(target, text, capacity as UInt64)
+                copied = units != Nt/Text/Failed
+            }
+            break
+        }
+        node = node\next
+    }
+    Win32/Dns/records/free(list)
+    return copied
+}
+
+// PTR records (reverse lookup).  The caller supplies the `x.y.z.w.in-addr.arpa`
+// name; the first target is copied as UTF-8.
+func Win32/Dns/query/ptr(host: ptr<UInt8>, text: ptr<UInt8>, capacity: UInt32) : Bool {
+    text[0] = 0
+    var list: ptr<Win32/Dns/Record> = nil
+    if !Win32/Dns/query(host, Win32/Dns/TYPE/PTR, &list) {
+        return false
+    }
+    var copied: Bool = false
+    var node: ptr<Win32/Dns/Record> = list
+    while node != nil {
+        if node\kind == Win32/Dns/TYPE/PTR {
+            let target: ptr<UInt16> = Win32/Dns/record/target(node)
+            if target != nil {
+                copied = Nt/Text/utf16/to/utf8(target, text, capacity as UInt64) != Nt/Text/Failed
+            }
+            break
+        }
+        node = node\next
+    }
+    Win32/Dns/records/free(list)
+    return copied
+}

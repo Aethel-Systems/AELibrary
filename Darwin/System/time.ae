@@ -1,0 +1,144 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/System/Time - clocks, calendar conversion and formatting.
+//
+// CLOCK_* ids are the Darwin <time.h> values.  Monotonic time is taken from
+// mach_absolute_time() scaled by mach_timebase_info(); CLOCK_MONOTONIC comes
+// from libSystem and is equivalent for interval work.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+
+const Darwin/Time/Clock/Real:       Int32 = 0
+const Darwin/Time/Clock/Monotonic:  Int32 = 6
+const Darwin/Time/Clock/Monotonic/Raw: Int32 = 4
+const Darwin/Time/Clock/Uptime/Raw: Int32 = 8
+const Darwin/Time/Clock/Process:    Int32 = 12
+const Darwin/Time/Clock/Thread:     Int32 = 16
+
+@link(dylib: \System, symbol: "clock_gettime")
+extern func Darwin/Time/Clock/Get(clock: Int32,
+                                  value: ptr<Darwin/Timespec>) : Int32
+
+@link(dylib: \System, symbol: "clock_getres")
+extern func Darwin/Time/Clock/Resolution(clock: Int32,
+                                         value: ptr<Darwin/Timespec>) : Int32
+
+@link(dylib: \System, symbol: \nanosleep)
+extern func Darwin/Time/Nano/Sleep(request: ptr<Darwin/Timespec>,
+                                   remaining: ptr<Darwin/Timespec>) : Int32
+
+@link(dylib: \System, symbol: "gettimeofday")
+extern func Darwin/Time/Value(value: ptr<Darwin/Timeval>,
+                              zone: ptr<UInt8>) : Int32
+
+@link(dylib: \System, symbol: "mach_absolute_time")
+extern func Darwin/Time/Mach/Absolute() : UInt64
+
+@link(dylib: \System, symbol: "mach_continuous_time")
+extern func Darwin/Time/Mach/Continuous() : UInt64
+
+@link(dylib: \System, symbol: "mach_timebase_info")
+extern func Darwin/Time/Mach/Base(info: ptr<Darwin/Mach/TimeBase>) : Int32
+
+@link(dylib: \System, symbol: \time)
+extern func Darwin/Time/Epoch(value: ptr<Int64>) : Int64
+
+@link(dylib: \System, symbol: "timegm")
+extern func Darwin/Time/Epoch/Utc(value: ptr<Darwin/Tm>) : Int64
+
+@link(dylib: \System, symbol: "gmtime_r")
+extern func Darwin/Time/Utc/Breakdown(value: ptr<Int64>,
+                                      out/tm: ptr<Darwin/Tm>) : ptr<Darwin/Tm>
+
+@link(dylib: \System, symbol: "localtime_r")
+extern func Darwin/Time/Local/Breakdown(value: ptr<Int64>,
+                                        out/tm: ptr<Darwin/Tm>) : ptr<Darwin/Tm>
+
+@link(dylib: \System, symbol: \mktime)
+extern func Darwin/Time/Make/Epoch(value: ptr<Darwin/Tm>) : Int64
+
+@link(dylib: \System, symbol: \strftime)
+extern func Darwin/Time/Format(buffer: ptr<UInt8>, capacity: UInt64,
+                               text: ptr<UInt8>,
+                               value: ptr<Darwin/Tm>) : UInt64
+
+// ---------------------------------------------------------------------------
+// High-level helpers
+// ---------------------------------------------------------------------------
+
+func Darwin/Time/unix/seconds() : Int64 {
+    return Darwin/Time/Epoch(nil)
+}
+
+func Darwin/Time/unix/millis() : Int64 {
+    var value: Darwin/Timeval
+    if Darwin/Time/Value(&value, nil) != 0 {
+        return -1
+    }
+    return value\seconds * 1000 + value\micros ÷ 1000
+}
+
+func Darwin/Time/unix/micros() : Int64 {
+    var value: Darwin/Timeval
+    if Darwin/Time/Value(&value, nil) != 0 {
+        return -1
+    }
+    return value\seconds * 1000000 + value\micros
+}
+
+func Darwin/Time/monotonic/nanos() : UInt64 {
+    var base: Darwin/Mach/TimeBase
+    let ticks: UInt64 = Darwin/Time/Mach/Absolute()
+    if Darwin/Time/Mach/Base(&base) != 0 || base\denom == 0 {
+        return ticks
+    }
+    return ticks * cast<UInt64>(base\numer) ÷ cast<UInt64>(base\denom)
+}
+
+func Darwin/Time/monotonic/millis() : UInt64 {
+    return Darwin/Time/monotonic/nanos() ÷ 1000000
+}
+
+func Darwin/Time/monotonic/micros() : UInt64 {
+    return Darwin/Time/monotonic/nanos() ÷ 1000
+}
+
+func Darwin/Time/utc(value: ptr<Darwin/Tm>, seconds: Int64) : Bool {
+    var epoch: Int64 = seconds
+    return Darwin/Time/Utc/Breakdown(&epoch, value) != nil
+}
+
+func Darwin/Time/local(value: ptr<Darwin/Tm>, seconds: Int64) : Bool {
+    var epoch: Int64 = seconds
+    return Darwin/Time/Local/Breakdown(&epoch, value) != nil
+}
+
+// RFC 3339 / ISO 8601 in UTC, e.g. "2026-12-12T05:40:00Z" (20 bytes + NUL).
+func Darwin/Time/iso8601(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    return Darwin/Time/format(buffer, capacity,
+                              cast<ptr<UInt8>>("%Y-%m-%dT%H:%M:%SZ"))
+}
+
+// Format the current local time with a strftime pattern.
+func Darwin/Time/format(buffer: ptr<UInt8>, capacity: UInt64,
+                        text: ptr<UInt8>) : UInt64 {
+    var value: Darwin/Timespec
+    if Darwin/Time/Clock/Get(Darwin/Time/Clock/Real, &value) != 0 {
+        return 0
+    }
+    var tm: Darwin/Tm
+    if Darwin/Time/local(&tm, value\seconds) == false {
+        return 0
+    }
+    return Darwin/Time/Format(buffer, capacity, text, &tm)
+}
+
+// Format an explicit Unix instant with a strftime pattern, in UTC.
+func Darwin/Time/format/utc(buffer: ptr<UInt8>, capacity: UInt64,
+                            text: ptr<UInt8>, seconds: Int64) : UInt64 {
+    var tm: Darwin/Tm
+    if Darwin/Time/utc(&tm, seconds) == false {
+        return 0
+    }
+    return Darwin/Time/Format(buffer, capacity, text, &tm)
+}

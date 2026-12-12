@@ -1,0 +1,38 @@
+ok current id is not zero
+ok current handle is the pseudo handle
+ok open succeeds
+ok open returns a handle
+ok basic information readable
+ok basic reports our id
+ok basic reports a parent
+ok basic reports a PEB
+ok basic reports a base priority
+ok image name readable
+ok image name is an NT device path
+ok command line readable
+ok command line is not empty
+ok times readable
+ok process time keeps growing
+ok handle count readable
+ok priority readable
+ok priority is a known class
+ok priority can be set
+ok priority reads back as normal
+ok invalid priority is rejected
+ok cross-process read succeeds
+ok cross-process read copies the value
+ok cross-process write succeeds
+ok cross-process write lands
+ok cross-process read of address 1 fails
+ok duplicate succeeds
+ok duplicate returns a handle
+ok duplicate can be closed
+ok exit status readable
+ok running process reports pending
+ok process closed
+ok open of id 0 is rejected
+ok open of a missing process fails
+ok terminate of a null handle is rejected
+ok NtCreateUserProcess without parameters is rejected
+ok failed create returns no handles
+RESULT: PASS

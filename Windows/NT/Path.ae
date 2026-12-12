@@ -1,0 +1,121 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Path - canonical DOS <-> NT path conversion.
+//
+// NT object-manager paths are `\??\C:\...` (dismounted drive) or
+// `\Device\...`.  Rather than re-implement every Win32 path rule, this module
+// calls the same RTL routine the loader uses (RtlDosPathNameToNtPathName_U),
+// so short names, `.`/`..`, drive-relative, UNC and `\\?\` prefixes all behave
+// exactly like the operating system.  The returned UNICODE_STRING owns an RTL
+// heap buffer and must be released with Nt/Path/free.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+
+func Nt/Path/dos/to/nt(dos: ptr<UInt16>, nt: ptr<Nt/UnicodeString>) : Bool {
+    Nt/UnicodeString/clear(nt)
+    if dos == nil {
+        return false
+    }
+    if dos[0] == 0 {
+        return false
+    }
+    let ok: UInt8 = Rtl/DosPathToNtPath(dos, nt, nil, 0)
+    return ok != 0
+}
+
+// Convert UTF-8 to UTF-16 in the caller's scratch buffer and then to an NT
+// path.  `scratch/units` is the capacity of `scratch` in UInt16 units.
+func Nt/Path/utf8/to/nt(src: ptr<UInt8>, scratch: ptr<UInt16>, scratch/units: UInt64, nt: ptr<Nt/UnicodeString>) : Bool {
+    if src == nil {
+        return false
+    }
+    if src[0] == 0 {
+        return false
+    }
+    let units: UInt64 = Nt/Text/utf8/to/utf16(src, scratch, scratch/units)
+    if units == Nt/Text/Failed {
+        return false
+    }
+    return Nt/Path/dos/to/nt(scratch, nt)
+}
+
+func Nt/Path/free(nt: ptr<Nt/UnicodeString>) : Void {
+    Nt/Runtime/unicode/free(nt)
+}
+
+// Copy a wide NT path into a caller buffer, NUL terminated.  Returns the
+// number of units excluding the NUL, or Nt/Text/Failed when it does not fit.
+func Nt/Path/copy/nt(nt: ptr<Nt/UnicodeString>, dst: ptr<UInt16>, capacity: UInt64) : UInt64 {
+    if nt == nil {
+        dst[0] = 0
+        return Nt/Text/Failed
+    }
+    let source: ptr<UInt16> = nt\buffer
+    if source == nil {
+        dst[0] = 0
+        return Nt/Text/Failed
+    }
+    let units: UInt64 = (nt\length as UInt64) ÷ 2
+    if units + 1 > capacity {
+        dst[0] = 0
+        return Nt/Text/Failed
+    }
+    var i: UInt64 = 0
+    while i < units {
+        dst[i] = source[i]
+        i = i + 1
+    }
+    dst[units] = 0
+    return units
+}
+
+// Case-insensitive ASCII comparison of a UNICODE_STRING against an ASCII
+// literal (for object manager names such as `\Device\Tcp`).
+func Nt/Path/nt/equal/ascii(nt: ptr<Nt/UnicodeString>, text: ptr<UInt8>) : Bool {
+    if nt == nil {
+        return false
+    }
+    let source: ptr<UInt16> = nt\buffer
+    if source == nil {
+        return false
+    }
+    let units: UInt64 = (nt\length as UInt64) ÷ 2
+    var i: UInt64 = 0
+    while i < units {
+        var expected: UInt16 = 0
+        if text[i] != 0 {
+            expected = text[i] as UInt16
+        }
+        var actual: UInt16 = source[i]
+        if actual >= 65 && actual <= 90 {
+            actual = actual + 32
+        }
+        if expected >= 65 && expected <= 90 {
+            expected = expected + 32
+        }
+        if actual != expected {
+            return false
+        }
+        i = i + 1
+    }
+    return text[units] == 0
+}
+
+// True when a DOS path is rooted (drive absolute or UNC).  No allocation.
+func Nt/Path/dos/is/rooted(dos: ptr<UInt16>) : Bool {
+    if dos == nil {
+        return false
+    }
+    if dos[0] == 0 {
+        return false
+    }
+    if dos[0] == 92 || dos[0] == 47 {
+        return true
+    }
+    if dos[1] == 58 {
+        return true
+    }
+    return false
+}

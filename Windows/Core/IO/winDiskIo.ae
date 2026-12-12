@@ -1,30 +1,77 @@
+// ---------------------------------------------------------------------------
+// Core/IO/winDiskIo - Windows file/device compatibility layer.
+//
+// Public names, the Win/IO/Disk/IOStatusBlock struct and the signatures are
+// unchanged.  The bodies forward to NT/File (generic file queries) and NT/Device
+// (open and DeviceIoControl), which own the real ABI declarations.
+//
+// Win/IO/Disk/IOStatusBlock keeps its historical 64-bit `status` field while the
+// kernel writes a 32-bit NTSTATUS into the same slot; the wrappers zero the
+// block before the call so the upper half can never leak into the caller's view.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\File
+import CORE\NT\Device
+
 struct Win/IO/Disk/IOStatusBlock {
     status: UInt64
     information: UInt64
 }
 
+// NtOpenFile-equivalent: open an existing object described by the caller's
+// OBJECT_ATTRIBUTES (raw address).
 func Win/IO/Disk/open(file/handle: UInt64,
                       desired/access: UInt64,
                       object/attributes: UInt64,
                       io/status: ptr<Win/IO/Disk/IOStatusBlock>,
                       share/access: UInt64,
                       open/options: UInt64) : UInt64 {
-    return win/disk/open(file/handle,
-                         desired/access,
-                         object/attributes,
-                         io/status,
-                         share/access,
-                         open/options)
+    if file/handle == 0 {
+        return Nt/Status/Invalid/Parameter as UInt64
+    }
+    if io/status != nil {
+        io/status\status = 0
+        io/status\information = 0
+    }
+    return Nt/Device/ex/CreateFile(cast<ptr<UInt64>>(file/handle),
+                                   desired/access as UInt32,
+                                   cast<ptr<Nt/ObjectAttributes>>(object/attributes),
+                                   cast<ptr<Nt/IoStatusBlock>>(io/status),
+                                   nil,
+                                   0,
+                                   share/access as UInt32,
+                                   Nt/Disposition/Open,
+                                   open/options as UInt32,
+                                   nil,
+                                   0) as UInt64
 }
 
+// NtQueryInformationFile on an open handle.  The caller's status block is filled
+// from the same information the NT layer returns.
 func Win/IO/Disk/query/file(handle: UInt64,
                             io/status: ptr<Win/IO/Disk/IOStatusBlock>,
                             buffer: UInt64,
                             buffer/size: UInt64,
                             info/class: UInt64) : UInt64 {
-    return win/disk/query/file(handle, io/status, buffer, buffer/size, info/class)
+    if io/status != nil {
+        io/status\status = 0
+        io/status\information = 0
+    }
+    var moved: UInt64 = 0
+    let status: UInt32 = Nt/File/Query/Info(handle,
+                                            cast<ptr<Void>>(buffer),
+                                            buffer/size as UInt32,
+                                            info/class as UInt32,
+                                            &moved)
+    if io/status != nil {
+        io/status\status = status as UInt64
+        io/status\information = moved
+    }
+    return status as UInt64
 }
 
+// NtDeviceIoControlFile with the caller's raw in/out buffers.
 func Win/IO/Disk/device/ioctl(handle: UInt64,
                               event: UInt64,
                               apc/routine: UInt64,
@@ -35,14 +82,18 @@ func Win/IO/Disk/device/ioctl(handle: UInt64,
                               in/size: UInt64,
                               out/buffer: UInt64,
                               out/size: UInt64) : UInt64 {
-    return win/disk/ioctl(handle,
-                          event,
-                          apc/routine,
-                          apc/context,
-                          io/status,
-                          io/control,
-                          in/buffer,
-                          in/size,
-                          out/buffer,
-                          out/size)
+    if io/status != nil {
+        io/status\status = 0
+        io/status\information = 0
+    }
+    return Nt/Device/ex/Ioctl(handle,
+                              event,
+                              apc/routine,
+                              cast<ptr<Void>>(apc/context),
+                              cast<ptr<Nt/IoStatusBlock>>(io/status),
+                              io/control as UInt32,
+                              cast<ptr<Void>>(in/buffer),
+                              in/size as UInt32,
+                              cast<ptr<Void>>(out/buffer),
+                              out/size as UInt32) as UInt64
 }

@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: msimg32.dll
+// `use "../ABI/msimg32.aecb"` + @link(dll: \msimg32, symbol: "AlphaBlend")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\msimg32
+[Dll/msimg32]: [msimg32.dll]

@@ -1,0 +1,26 @@
+ok create succeeds
+ok map succeeds
+ok view is page aligned
+ok view is 64 KiB
+ok view is writable
+ok view is mapped memory
+ok unmap succeeds
+ok query succeeds
+ok query reports 24 bytes
+ok section size is 64 KiB
+ok extend of a null section is rejected
+ok close succeeds
+ok temp directory created
+ok data file created
+ok data file written
+ok file section created
+ok file section mapped
+ok file view covers 4096 bytes
+ok mapped file contains the payload
+ok extend of a file section succeeds
+ok file section grew to 8 KiB
+ok zero-size section is rejected
+ok map of a null handle is rejected
+ok missing file is rejected
+ok unmap of zero is rejected
+RESULT: PASS

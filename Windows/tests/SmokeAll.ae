@@ -1,0 +1,48 @@
+// Compile-time integration gate: every Windows module must coexist in one
+// translation unit.  This catches duplicate symbols/structs/externs that
+// per-module tests cannot see.
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\Path
+import CORE\NT\Heap
+import CORE\NT\File
+import CORE\NT\Directory
+import CORE\NT\Info
+import CORE\NT\Sync
+import CORE\NT\Memory
+import CORE\NT\Section
+import CORE\NT\Registry
+import CORE\NT\Thread
+import CORE\NT\Process
+import CORE\NT\Token
+import CORE\NT\Iocp
+import CORE\NT\Pipe
+import CORE\NT\System
+import CORE\NT\Device
+import CORE\NT\Module
+import CORE\Win32\Base
+import CORE\Win32\File
+import CORE\Win32\Process
+import CORE\Win32\Registry
+import CORE\Win32\Service
+import CORE\Win32\Console
+import CORE\Win32\System
+import CORE\Win32\Version
+import CORE\Win32\Psapi
+import CORE\Win32\Time
+import CORE\Win32\Net
+import CORE\Win32\Dns
+import CORE\Win32\Iphlp
+import CORE\Win32\Crypto
+import CORE\Win32\Gui
+import CORE\Win32\Gdi
+import CORE\Win32\Dwm
+import CORE\Win32\Shell
+import CORE\Win32\Com
+
+@entry
+func start() : UInt64 {
+    print("windows smoke ok")
+    return 0
+}

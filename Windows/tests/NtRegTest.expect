@@ -1,0 +1,41 @@
+ok parent key created
+ok parent key reports its disposition
+ok test key created
+ok test key reports creation
+ok string value written
+ok dword value written
+ok qword value written
+ok binary value written
+ok string value read
+ok string value has 15 bytes
+ok string value matches
+ok dword value read
+ok qword value read
+ok binary value read
+ok binary value matches
+ok reading a string as a dword is rejected
+ok short string buffer is rejected
+ok short string buffer reports the need
+ok missing value is rejected
+ok key statistics readable
+ok key has four values
+ok key has no subkeys yet
+ok child key created
+ok child key is new
+ok key now has one subkey
+ok subkey enumerated
+ok subkey name is Child
+ok enumerating past the last subkey fails
+ok string value is REG_SZ
+ok dword value is REG_DWORD
+ok qword value is REG_QWORD
+ok binary value is REG_BINARY
+ok all four value names enumerated
+ok flush succeeds
+ok value deleted
+ok three values remain
+ok key closed
+ok reopening the key succeeds
+ok deleting the key succeeds
+ok deleted key cannot be opened
+RESULT: PASS

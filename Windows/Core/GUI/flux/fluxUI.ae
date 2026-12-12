@@ -1,7 +1,19 @@
 // -----------------------------------------------------------------------------
 // Flux SwiftUI-like Declarative Core
 // Industrial-grade layout engine and rendering pipeline
+//
+// Rendering goes through the typed GDI layer (Win32/Gdi) and painting through
+// Win32/Gui: no `win` block and no runtime symbol lookup remains.  Text nodes
+// carry UTF-8 pointers, so DrawTextW is reached through Win32/Gdi/draw/text,
+// which widens the string locally.
+//
+// The layout algorithm, node structure and public entry points are unchanged.
+// RenderToDC paints an already-computed tree into any DC (a memory DC in tests,
+// the BeginPaint DC for a window); RenderNoRoot keeps its original contract.
 // -----------------------------------------------------------------------------
+
+import CORE\Win32\Gui
+import CORE\Win32\Gdi
 
 struct Flux/UI/Color {
     value: UInt32 // 0x00BBGGRR
@@ -25,7 +37,7 @@ struct Flux/UI/Node {
     type: UInt32
     children: ptr<UInt64> // array of pointers to Flux/UI/Node
     child/count: Int32
-    
+
     // Modifiers
     bg/color: UInt32
     corner/radius: Int32
@@ -35,7 +47,7 @@ struct Flux/UI/Node {
     text/ptr: UInt64
     text/color: UInt32
     font/size: Int32
-    
+
     // Computed Layout
     x: Int32
     y: Int32
@@ -43,10 +55,13 @@ struct Flux/UI/Node {
     h: Int32
 }
 
+let FLUX/UI/NODE/BYTES: UInt64 = 4096
+
 func Flux/UI/CreateNode(type: UInt32) : ptr<Flux/UI/Node> {
-    let base: UInt64 = 0
-    let size: UInt64 = 4096
-    win { ntdll/NtAllocateVirtualMemory(cast<UInt64>(-1), &base, 0, &size, 0x3000, 0x04) }
+    let base: ptr<UInt8> = Win32/Gui/memory/alloc(FLUX/UI/NODE/BYTES)
+    if base == nil {
+        return nil
+    }
     let node: ptr<Flux/UI/Node> = cast<ptr<Flux/UI/Node>>(base)
     node\type = type
     node\child/count = 0
@@ -55,6 +70,16 @@ func Flux/UI/CreateNode(type: UInt32) : ptr<Flux/UI/Node> {
     node\flex/grow = 0
     node\bg/color = 0x00000000
     return node
+}
+
+// Release the arena slot for a node created by Flux/UI/CreateNode.  Child arrays
+// are caller-owned and must be released by whoever allocated them.
+func Flux/UI/ReleaseNode(node: ptr<Flux/UI/Node>) : UInt64 {
+    if cast<UInt64>(node) == 0 {
+        return 0
+    }
+    Win32/Gui/memory/release(cast<ptr<UInt8>>(node), FLUX/UI/NODE/BYTES)
+    return 0
 }
 
 func Flux/UI/VStack(children: ptr<UInt64>, count: Int32) : ptr<Flux/UI/Node> {
@@ -103,12 +128,12 @@ func Flux/UI/Spacer() : ptr<Flux/UI/Node> {
 // Layout Engine
 func Flux/UI/ComputeLayout(node: ptr<Flux/UI/Node>, x: Int32, y: Int32, w: Int32, h: Int32) : UInt64 {
     if cast<UInt64>(node) == 0 { return 0 }
-    
+
     node\x = x
     node\y = y
     node\w = w
     node\h = h
-    
+
     let inner/x: Int32 = x + node\padding/x
     let inner/y: Int32 = y + node\padding/y
     let inner/w: Int32 = w - (node\padding/x * 2)
@@ -117,7 +142,7 @@ func Flux/UI/ComputeLayout(node: ptr<Flux/UI/Node>, x: Int32, y: Int32, w: Int32
     if node\type == FLUX/NODE/VSTACK {
         let total/fixed/h: Int32 = 0
         let total/grow: Int32 = 0
-        
+
         let i: Int32 = 0
         while i < node\child/count {
             let arr: ptr<UInt64> = node\children
@@ -129,10 +154,10 @@ func Flux/UI/ComputeLayout(node: ptr<Flux/UI/Node>, x: Int32, y: Int32, w: Int32
             }
             i = i + 1
         }
-        
+
         let remaining/h: Int32 = inner/h - total/fixed/h
         if remaining/h < 0 { remaining/h = 0 }
-        
+
         let cur/y: Int32 = inner/y
         i = 0
         while i < node\child/count {
@@ -149,7 +174,7 @@ func Flux/UI/ComputeLayout(node: ptr<Flux/UI/Node>, x: Int32, y: Int32, w: Int32
     } else if node\type == FLUX/NODE/HSTACK {
         let total/fixed/w: Int32 = 0
         let total/grow: Int32 = 0
-        
+
         let i: Int32 = 0
         while i < node\child/count {
             let arr: ptr<UInt64> = node\children
@@ -161,10 +186,10 @@ func Flux/UI/ComputeLayout(node: ptr<Flux/UI/Node>, x: Int32, y: Int32, w: Int32
             }
             i = i + 1
         }
-        
+
         let remaining/w: Int32 = inner/w - total/fixed/w
         if remaining/w < 0 { remaining/w = 0 }
-        
+
         let cur/x: Int32 = inner/x
         i = 0
         while i < node\child/count {
@@ -197,40 +222,39 @@ struct Flux/GDI/Rect {
     bottom: Int32
 }
 
-// Rendering Engine (using direct local Win32 resolving)
+// Rendering Engine (typed GDI; W entry points through Win32/Gdi).
 func Flux/UI/RenderNode(hdc: UInt64, node: ptr<Flux/UI/Node>) : UInt64 {
     if cast<UInt64>(node) == 0 { return 0 }
-    
+
     if node\type == FLUX/NODE/ROUNDEDRECT {
-        let brush: UInt64 = 0
-        win { brush = gdi32/CreateSolidBrush(node\bg/color) }
-        let old/brush: UInt64 = 0
-        win { old/brush = gdi32/SelectObject(hdc, brush) }
-        
-        let pen: UInt64 = 0
-        win { pen = gdi32/CreatePen(5, 0, 0) } // PS_NULL (无边框)
-        let old/pen: UInt64 = 0
-        win { old/pen = gdi32/SelectObject(hdc, pen) }
-        
-        win { gdi32/RoundRect(hdc, node\x, node\y, node\x + node\w, node\y + node\h, node\corner/radius, node\corner/radius) }
-        
-        win { gdi32/SelectObject(hdc, old/brush) }
-        win { gdi32/SelectObject(hdc, old/pen) }
-        win { gdi32/DeleteObject(brush) }
-        win { gdi32/DeleteObject(pen) }
+        let brush: UInt64 = Win32/Gdi/brush/create(node\bg/color)
+        let old/brush: UInt64 = Win32/Gdi/select(hdc, brush)
+
+        let pen: UInt64 = Win32/Gdi/CreatePen(Win32/Gdi/PS/NULL, 0, 0)
+        let old/pen: UInt64 = Win32/Gdi/select(hdc, pen)
+
+        Win32/Gdi/RoundRect(hdc, node\x, node\y, node\x + node\w, node\y + node\h,
+                            node\corner/radius, node\corner/radius)
+
+        Win32/Gdi/select(hdc, old/brush)
+        Win32/Gdi/select(hdc, old/pen)
+        Win32/Gdi/delete(brush)
+        Win32/Gdi/delete(pen)
     } else if node\type == FLUX/NODE/TEXT {
-        win { gdi32/SetBkMode(hdc, 1) } // TRANSPARENT
-        win { gdi32/SetTextColor(hdc, node\text/color) }
-        
-        let rect: Flux/GDI/Rect
+        Win32/Gdi/SetBkMode(hdc, Win32/Gdi/BK/TRANSPARENT)
+        Win32/Gdi/SetTextColor(hdc, node\text/color)
+
+        var rect: Flux/GDI/Rect
         rect\left = node\x
         rect\top = node\y
         rect\right = node\x + node\w
         rect\bottom = node\y + node\h
-        
-        win { user32/DrawTextA(hdc, node\text/ptr, -1, &rect, 0x24) }
+
+        let format: UInt32 = Win32/Gdi/DT/SINGLELINE | Win32/Gdi/DT/VCENTER
+        Win32/Gdi/draw/text(hdc, cast<ptr<UInt8>>(node\text/ptr),
+                            cast<ptr<Win32/Gdi/Rect>>(&rect), format)
     }
-    
+
     let i: Int32 = 0
     while i < node\child/count {
         let arr: ptr<UInt64> = node\children
@@ -238,54 +262,49 @@ func Flux/UI/RenderNode(hdc: UInt64, node: ptr<Flux/UI/Node>) : UInt64 {
         Flux/UI/RenderNode(hdc, child)
         i = i + 1
     }
-    
+
+    return 0
+}
+
+// Compose the tree into `hdc`.  A 32-bpp DIB back buffer is used when available
+// (Aura's pure-black-cleared canvas lets DWM treat the surface as glass);
+// otherwise the tree draws directly into the destination DC.
+func Flux/UI/RenderToDC(hdc: UInt64, view: ptr<Flux/UI/Node>, w: Int32, h: Int32) : UInt64 {
+    if hdc == 0 || cast<UInt64>(view) == 0 || w <= 0 || h <= 0 {
+        return 0
+    }
+
+    var mem/dc: UInt64 = 0
+    var mem/bmp: UInt64 = 0
+    if !Win32/Gdi/create/surface(hdc, w, h, &mem/dc, &mem/bmp) {
+        Flux/UI/ComputeLayout(view, 0, 0, w, h)
+        Flux/UI/RenderNode(hdc, view)
+        return 0
+    }
+
+    // Clear to pure black: DWM reads this layer as fully transparent glass, so
+    // the Mica material behind the window shows through.
+    var bg/rect: Win32/Gdi/Rect
+    Win32/Gdi/rect/set(&bg/rect, 0, 0, w, h)
+    Win32/Gdi/fill/color(mem/dc, &bg/rect, 0x00000000)
+
+    Flux/UI/ComputeLayout(view, 0, 0, w, h)
+    Flux/UI/RenderNode(mem/dc, view)
+
+    Win32/Gdi/copy(hdc, 0, 0, w, h, mem/dc, 0, 0, Win32/Gdi/ROP/SRCCOPY)
+
+    Win32/Gdi/release/surface(mem/dc, mem/bmp)
     return 0
 }
 
 func Flux/UI/RenderNoRoot(hwnd: UInt64, NoRoot: ptr<Flux/UI/Node>, w: Int32, h: Int32) : UInt64 {
-    let ps: [72]UInt8
-    let hdc: UInt64 = 0
-    
-    win { hdc = user32/BeginPaint(hwnd, &ps) }
-    
+    var ps: Win32/Gui/PaintStruct
+    let hdc: UInt64 = Win32/Gui/paint/begin(hwnd, &ps)
     if hdc != 0 {
         if cast<UInt64>(NoRoot) != 0 {
-            // 【核心修正二】恢复双缓冲！不仅防闪烁，更为了生成 Alpha = 0 的画布
-            let mem/dc: UInt64 = 0
-            win { mem/dc = gdi32/CreateCompatibleDC(hdc) }
-            
-            let mem/bmp: UInt64 = 0
-            win { mem/bmp = gdi32/CreateCompatibleBitmap(hdc, w, h) }
-            
-            let old/bmp: UInt64 = 0
-            win { old/bmp = gdi32/SelectObject(mem/dc, mem/bmp) }
-            
-            // 魔法时刻：用“纯黑 (0x00000000)”清空内存画布。
-            // DWM 会将这层纯黑判定为“全透明玻璃”，从而透出背后的深色云母材质！
-            let bg/rect: Flux/GDI/Rect
-            bg/rect\left = 0
-            bg/rect\top = 0
-            bg/rect\right = w
-            bg/rect\bottom = h
-            
-            let bg/brush: UInt64 = 0
-            win { bg/brush = gdi32/CreateSolidBrush(0x00000000) }
-            win { user32/FillRect(mem/dc, &bg/rect, bg/brush) }
-            win { gdi32/DeleteObject(bg/brush) }
-            
-            // 绘制 UI 组件，字和图形会盖在纯黑画布上
-            Flux/UI/ComputeLayout(NoRoot, 0, 0, w, h)
-            Flux/UI/RenderNode(mem/dc, NoRoot)
-            
-            // SRCCOPY 把合成好的画面拍到屏幕上
-            win { gdi32/BitBlt(hdc, 0, 0, w, h, mem/dc, 0, 0, 0x00CC0020) }
-            
-            // 释放 GDI 对象，拒绝内存泄漏
-            win { gdi32/SelectObject(mem/dc, old/bmp) }
-            win { gdi32/DeleteObject(mem/bmp) }
-            win { gdi32/DeleteDC(mem/dc) }
+            Flux/UI/RenderToDC(hdc, NoRoot, w, h)
         }
-        win { user32/EndPaint(hwnd, &ps) }
+        Win32/Gui/paint/end(hwnd, &ps)
     }
     return 0
 }

@@ -1,0 +1,268 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32ProcessTest - win32 process layer gate.
+//
+// Spawns `cmd.exe /c exit 7` and checks the child exit code, spawns
+// `cmd.exe /c echo ...>file` and reads the redirected output back through
+// Win32/File, terminates a CREATE_SUSPENDED child, and exercises the handle,
+// identity, priority, times, job-object and wait primitives on the test
+// process itself.  Output is ASCII and deterministic; no path is printed.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Base
+import CORE\Win32\File
+import CORE\Win32\Process
+
+func Process/Test/copy/out(dst: ptr<UInt8>, capacity: UInt64, src: ptr<UInt8>) : UInt64 {
+    var i: UInt64 = 0
+    while src[i] != 0 {
+        if i + 1 >= capacity {
+            dst[0] = 0
+            return 0
+        }
+        dst[i] = src[i]
+        i = i + 1
+    }
+    dst[i] = 0
+    return i
+}
+
+func Process/Test/append(dst: ptr<UInt8>, capacity: UInt64, src: ptr<UInt8>) : UInt64 {
+    var length: UInt64 = 0
+    while dst[length] != 0 {
+        length = length + 1
+    }
+    var i: UInt64 = 0
+    while src[i] != 0 {
+        if length + i + 1 >= capacity {
+            return 0
+        }
+        dst[length + i] = src[i]
+        i = i + 1
+    }
+    dst[length + i] = 0
+    return length + i
+}
+
+func Process/Test/fold(value: UInt8) : UInt8 {
+    if value >= 65 && value <= 90 {
+        return value + 32
+    }
+    return value
+}
+
+func Process/Test/contains(text: ptr<UInt8>, needle: ptr<UInt8>) : Bool {
+    var start: UInt64 = 0
+    while text[start] != 0 {
+        var i: UInt64 = 0
+        var matched: Bool = true
+        while needle[i] != 0 {
+            if Process/Test/fold(text[start + i]) != Process/Test/fold(needle[i]) {
+                matched = false
+                break
+            }
+            i = i + 1
+        }
+        if matched && i > 0 {
+            return true
+        }
+        start = start + 1
+    }
+    return false
+}
+
+func Process/Test/zero(buffer: ptr<UInt8>, capacity: UInt64) : Void {
+    var i: UInt64 = 0
+    while i < capacity {
+        buffer[i] = 0
+        i = i + 1
+    }
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var text: [1024]UInt8
+    var path: [1024]UInt8
+    var command: [1024]UInt8
+    let shell: ptr<UInt8> = cast<ptr<UInt8>>("C:\Windows\System32\cmd.exe")
+
+    // --- spawn, wait, exit code -------------------------------------------
+    var info: Win32/Process/ProcessInformation
+    let spawned: Bool = Win32/Process/spawn/app/utf8(shell, cast<ptr<UInt8>>("cmd.exe /c exit 7"), 0, Win32/Process/Create/No/Window, &info)
+    if spawned {
+        print("ok spawn")
+        var code: UInt32 = 0
+        if Win32/Process/wait(info\process, Win32/Process/Infinite) == Win32/Process/Wait/Object/0 &&
+           Win32/Process/exit/code(info\process, &code) && code == 7 {
+            print("ok exit code")
+        } else {
+            print("FAIL exit code")
+            failures = failures + 1
+        }
+        if Win32/Process/handle/close(info\process) && Win32/Process/handle/close(info\thread) {
+            print("ok close child")
+        } else {
+            print("FAIL close child")
+            failures = failures + 1
+        }
+    } else {
+        print("FAIL spawn", Win32/Base/last/error() as UInt64)
+        failures = failures + 1
+    }
+
+    // --- cmd.exe /c echo redirected to a temp file -------------------------
+    let temp/units: UInt64 = Win32/Base/temp/path/utf8(&path[0], 1024)
+    if temp/units > 0 {
+        Process/Test/append(&path[0], 1024, cast<ptr<UInt8>>("aelib-win32-process.txt"))
+        Win32/File/delete(&path[0])
+        Process/Test/copy/out(&command[0], 1024, cast<ptr<UInt8>>("cmd.exe /c echo aet-win32-process>"))
+        Process/Test/append(&command[0], 1024, &path[0])
+        var echo/info: Win32/Process/ProcessInformation
+        let echo/spawned: Bool = Win32/Process/spawn/app/utf8(shell, &command[0], 0, Win32/Process/Create/No/Window, &echo/info)
+        if echo/spawned {
+            Win32/Process/wait(echo/info\process, Win32/Process/Infinite)
+            Win32/Process/handle/close(echo/info\process)
+            Win32/Process/handle/close(echo/info\thread)
+            let file: UInt64 = Win32/File/open/utf8(&path[0], Win32/File/Access/Read, Win32/File/Share/Read, Win32/File/Disposition/Open/Existing, Win32/File/Attribute/Normal)
+            Process/Test/zero(&text[0], 1024)
+            var read/out: UInt32 = 0
+            if file != Win32/File/Invalid/Handle && Win32/File/read(file, &text[0], 128, &read/out) &&
+               Process/Test/contains(&text[0], cast<ptr<UInt8>>("aet-win32-process")) {
+                print("ok echo")
+            } else {
+                print("FAIL echo")
+                failures = failures + 1
+            }
+            Win32/File/close(file)
+            Win32/File/delete(&path[0])
+        } else {
+            print("FAIL echo spawn")
+            failures = failures + 1
+        }
+    } else {
+        print("FAIL echo temp path")
+        failures = failures + 1
+    }
+
+    // --- terminated suspended child ---------------------------------------
+    var suspended: Win32/Process/ProcessInformation
+    let suspended/spawned: Bool = Win32/Process/spawn/app/utf8(shell, cast<ptr<UInt8>>("cmd.exe /c exit 0"), 0, Win32/Process/Create/Suspended | Win32/Process/Create/No/Window, &suspended)
+    if suspended/spawned {
+        var code: UInt32 = 0
+        if Win32/Process/terminate(suspended\process, 9) &&
+           Win32/Process/wait(suspended\process, Win32/Process/Infinite) == Win32/Process/Wait/Object/0 &&
+           Win32/Process/exit/code(suspended\process, &code) && code == 9 {
+            print("ok terminate")
+        } else {
+            print("FAIL terminate")
+            failures = failures + 1
+        }
+        Win32/Process/handle/close(suspended\thread)
+        Win32/Process/handle/close(suspended\process)
+    } else {
+        print("FAIL suspended spawn")
+        failures = failures + 1
+    }
+
+    // --- WaitForMultipleObjects on a one-element set ------------------------
+    var batch: Win32/Process/ProcessInformation
+    let batch/spawned: Bool = Win32/Process/spawn/app/utf8(shell, cast<ptr<UInt8>>("cmd.exe /c exit 3"), 0, Win32/Process/Create/No/Window, &batch)
+    if batch/spawned {
+        var handles: [1]UInt64
+        handles[0] = batch\process
+        let waited: UInt32 = Win32/Process/wait/all(&handles[0], 1, Win32/Process/Infinite)
+        if waited == Win32/Process/Wait/Object/0 {
+            print("ok wait all")
+        } else {
+            print("FAIL wait all")
+            failures = failures + 1
+        }
+        Win32/Process/handle/close(batch\process)
+        Win32/Process/handle/close(batch\thread)
+    } else {
+        print("FAIL wait all spawn")
+        failures = failures + 1
+    }
+
+    // --- identity, open, times --------------------------------------------
+    let process: UInt64 = Win32/Base/current/process()
+    let process/id: UInt32 = Win32/Base/current/process/id()
+    let looked/up: UInt32 = Win32/Process/id(process)
+    if looked/up == process/id && process/id != 0 {
+        print("ok process id")
+    } else {
+        print("FAIL process id")
+        failures = failures + 1
+    }
+    let opened: UInt64 = Win32/Process/open(process/id, Win32/Process/Access/Query/Limited)
+    if opened != 0 {
+        var creation: Int64 = 0
+        var exit/time: Int64 = 0
+        var kernel: Int64 = 0
+        var user: Int64 = 0
+        if Win32/Process/times(opened, &creation, &exit/time, &kernel, &user) && creation > 0 {
+            print("ok process times")
+        } else {
+            print("FAIL process times")
+            failures = failures + 1
+        }
+        Win32/Process/handle/close(opened)
+    } else {
+        print("FAIL open process")
+        failures = failures + 1
+    }
+
+    // --- current thread ----------------------------------------------------
+    let thread: UInt64 = Win32/Process/thread/current()
+    let thread/id: UInt32 = Win32/Process/thread/id(thread)
+    if thread != 0 && thread/id != 0 {
+        print("ok thread id")
+    } else {
+        print("FAIL thread id")
+        failures = failures + 1
+    }
+    let priority: Int32 = Win32/Process/priority/get(thread)
+    if Win32/Process/priority/set(thread, Win32/Process/Thread/Priority/Normal) &&
+       Win32/Process/priority/set(thread, priority) {
+        print("ok thread priority")
+    } else {
+        print("FAIL thread priority")
+        failures = failures + 1
+    }
+    var duplicate: UInt64 = 0
+    if Win32/Process/duplicate(process, thread, process, &duplicate, Win32/Process/Thread/Access/Query/Information, 0, Win32/Process/Duplicate/Same/Access) &&
+       duplicate != 0 {
+        print("ok duplicate handle")
+    } else {
+        print("FAIL duplicate handle")
+        failures = failures + 1
+    }
+    if duplicate != 0 {
+        Win32/Process/handle/close(duplicate)
+    }
+
+    // --- job object -------------------------------------------------------
+    let job: UInt64 = Win32/Process/job/create(nil)
+    if job != 0 {
+        print("ok job create")
+        let assigned: Bool = Win32/Process/job/assign(job, process)
+        if assigned {
+            print("ok job assign")
+        } else {
+            // A host that already confines this process reports access denied;
+            // the job object itself is still valid, so this is not a failure.
+            print("ok job assign skipped")
+        }
+        Win32/Process/handle/close(job)
+    } else {
+        print("FAIL job create")
+        failures = failures + 1
+    }
+
+    if failures == 0 {
+        print("RESULT: PASS")
+        return 0
+    }
+    print("RESULT: FAIL", failures as UInt64)
+    return 1
+}

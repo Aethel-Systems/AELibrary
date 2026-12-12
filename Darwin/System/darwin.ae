@@ -1,0 +1,293 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/System - shared Darwin (macOS arm64) ABI types.
+//
+// Every structure in this module is byte-exact with the Darwin arm64 ABI as
+// declared by the macOS SDK (<sys/stat.h>, <sys/mount.h>, <sys/resource.h>,
+// <sys/utsname.h>, <sys/uio.h>, <poll.h>, <sys/socket.h>, <sys/select.h>).
+// Layouts were verified against a clang probe on this host; the explicit pad
+// fields below encode the same alignment the C compiler produces.
+//
+// This layer never hides an error: every libSystem entry point returns the raw
+// C value (usually -1) and the caller reads `Darwin/Errno/value()`.  The
+// `Darwin/Succeeded` predicate is the only convenience offered here.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// errno numbers (Darwin <sys/errno.h>)
+// ---------------------------------------------------------------------------
+
+const Darwin/Status/Permission:           Int32 = 1
+const Darwin/Status/No/Entry:             Int32 = 2
+const Darwin/Status/No/Process:           Int32 = 3
+const Darwin/Status/Interrupted:          Int32 = 4
+const Darwin/Status/Input/Output:         Int32 = 5
+const Darwin/Status/No/Executable:        Int32 = 8
+const Darwin/Status/Bad/Descriptor:       Int32 = 9
+const Darwin/Status/No/Child:             Int32 = 10
+const Darwin/Status/Deadlock:             Int32 = 11
+const Darwin/Status/No/Memory:            Int32 = 12
+const Darwin/Status/Access/Denied:        Int32 = 13
+const Darwin/Status/Fault:                Int32 = 14
+const Darwin/Status/Busy:                 Int32 = 16
+const Darwin/Status/Already/Exists:       Int32 = 17
+const Darwin/Status/Cross/Device:         Int32 = 18
+const Darwin/Status/No/Device:            Int32 = 19
+const Darwin/Status/Not/A/Directory:      Int32 = 20
+const Darwin/Status/Is/A/Directory:       Int32 = 21
+const Darwin/Status/Invalid/Argument:     Int32 = 22
+const Darwin/Status/Too/Many/Files:       Int32 = 24
+const Darwin/Status/No/Space:             Int32 = 28
+const Darwin/Status/Broken/Pipe:          Int32 = 32
+const Darwin/Status/Range:                Int32 = 34
+const Darwin/Status/Would/Block:          Int32 = 35
+const Darwin/Status/In/Progress:          Int32 = 36
+const Darwin/Status/Not/A/Socket:         Int32 = 38
+const Darwin/Status/Not/Supported:        Int32 = 45
+const Darwin/Status/Address/In/Use:       Int32 = 48
+const Darwin/Status/Address/Unavailable:  Int32 = 49
+const Darwin/Status/Connection/Reset:     Int32 = 54
+const Darwin/Status/Not/Connected:        Int32 = 57
+const Darwin/Status/Timed/Out:            Int32 = 60
+const Darwin/Status/Connection/Refused:   Int32 = 61
+const Darwin/Status/Name/Too/Long:        Int32 = 63
+const Darwin/Status/Not/Empty:            Int32 = 66
+const Darwin/Status/Too/Many/Links:       Int32 = 31
+const Darwin/Status/No/Locks:             Int32 = 77
+
+// ---------------------------------------------------------------------------
+// Error access and the success predicate
+// ---------------------------------------------------------------------------
+
+// Darwin's errno accessor is the libSystem function `__error` whose Mach-O
+// symbol is `___error` (the ABI's "_" prefix is already part of the name, so
+// the quoted spelling below is the exact nlist entry).
+@link(dylib: \System, symbol: "___error")
+extern func Darwin/Errno/Address() : ptr<Int32>
+
+func Darwin/Errno/value() : Int32 {
+    return *Darwin/Errno/Address()
+}
+
+// The C convention: a non-negative result is success for the calls that return
+// a count or a descriptor; -1 signals that `Darwin/Errno/value()` is valid.
+func Darwin/Succeeded(value: Int64) : Bool {
+    return value >= 0
+}
+
+func Darwin/Failed(value: Int64) : Bool {
+    return value < 0
+}
+
+func Darwin/Errno/Is(code: Int32, expected: Int32) : Bool {
+    return code == expected
+}
+
+// ---------------------------------------------------------------------------
+// Time
+// ---------------------------------------------------------------------------
+
+@packed
+struct Darwin/Timespec {
+    seconds: Int64
+    nanos: Int64
+}
+
+@packed
+struct Darwin/Timeval {
+    seconds: Int64
+    micros: Int64
+}
+
+// struct tm: 9 x int32, then 4 bytes of padding, then long gmtoff and char*.
+@packed
+struct Darwin/Tm {
+    seconds: Int32
+    minutes: Int32
+    hours: Int32
+    day: Int32
+    month: Int32
+    year: Int32
+    weekday: Int32
+    year/day: Int32
+    daylight: Int32
+    pad: Int32
+    offset: Int64
+    zone: ptr<UInt8>
+}
+
+// ---------------------------------------------------------------------------
+// File status (struct stat, 144 bytes on Darwin arm64)
+// ---------------------------------------------------------------------------
+
+@packed
+struct Darwin/Stat {
+    device: Int32            // 0
+    mode: UInt16             // 4
+    links: UInt16            // 6
+    inode: UInt64            // 8
+    owner: UInt32            // 16
+    group: UInt32            // 20
+    device/type: Int32       // 24
+    pad: Int32               // 28
+    access/seconds: Int64    // 32
+    access/nanos: Int64      // 40
+    modify/seconds: Int64    // 48
+    modify/nanos: Int64      // 56
+    change/seconds: Int64    // 64
+    change/nanos: Int64      // 72
+    birth/seconds: Int64     // 80
+    birth/nanos: Int64       // 88
+    size: Int64              // 96
+    blocks: Int64            // 104
+    block/size: Int32        // 112
+    flags: UInt32            // 116
+    generation: Int32        // 120
+    spare: Int32             // 124
+    qspare: [16]UInt8        // 128 .. 144
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem status (struct statfs, 2168 bytes on Darwin arm64)
+// ---------------------------------------------------------------------------
+
+@packed
+struct Darwin/StatFs {
+    block/size: UInt32            // 0
+    io/size: Int32                // 4
+    blocks: UInt64                // 8
+    blocks/free: UInt64           // 16
+    blocks/available: UInt64      // 24
+    files: UInt64                 // 32
+    files/free: UInt64            // 40
+    fs/id: [8]UInt8               // 48
+    owner: UInt32                 // 56
+    type: UInt32                  // 60
+    flags: UInt32                 // 64
+    sub/type: UInt32              // 68
+    file/system/type: [16]UInt8   // 72
+    mount/on: [1024]UInt8         // 88
+    mount/from: [1024]UInt8       // 1112
+    extended/flags: UInt32        // 2136
+    reserved: [7]UInt32           // 2140 .. 2168
+}
+
+// ---------------------------------------------------------------------------
+// System identification (struct utsname, 1280 bytes)
+// ---------------------------------------------------------------------------
+
+@packed
+struct Darwin/Utsname {
+    system/name: [256]UInt8
+    node/name: [256]UInt8
+    release: [256]UInt8
+    version: [256]UInt8
+    machine: [256]UInt8
+}
+
+// ---------------------------------------------------------------------------
+// Resource usage (struct rusage, 144 bytes)
+// ---------------------------------------------------------------------------
+
+@packed
+struct Darwin/Rusage {
+    user/time: Darwin/Timeval
+    system/time: Darwin/Timeval
+    max/resident: Int64
+    integral/shared: Int64
+    integral/unshared/data: Int64
+    integral/unshared/stack: Int64
+    page/faults/minor: Int64
+    page/faults/major: Int64
+    swaps: Int64
+    block/input: Int64
+    block/output: Int64
+    messages/sent: Int64
+    messages/received: Int64
+    signals/received: Int64
+    voluntary/context/switches: Int64
+    involuntary/context/switches: Int64
+}
+
+@packed
+struct Darwin/Rlimit {
+    soft: UInt64
+    hard: UInt64
+}
+
+// ---------------------------------------------------------------------------
+// I/O vectors, polling, descriptor sets
+// ---------------------------------------------------------------------------
+
+@packed
+struct Darwin/Iovec {
+    base: ptr<UInt8>
+    length: UInt64
+}
+
+@packed
+struct Darwin/PollFd {
+    descriptor: Int32
+    events: Int16
+    returned: Int16
+}
+
+// fd_set is a 1024-bit bitmap on Darwin (128 bytes).
+@packed
+struct Darwin/FdSet {
+    words: [32]Int32
+}
+
+// ---------------------------------------------------------------------------
+// Socket addresses
+// ---------------------------------------------------------------------------
+
+@packed
+struct Darwin/SockAddr {
+    length: UInt8
+    family: UInt8
+    data: [14]UInt8
+}
+
+@packed
+struct Darwin/SockAddr/In {
+    length: UInt8
+    family: UInt8
+    port: UInt16
+    address: UInt32
+    zero: [8]UInt8
+}
+
+@packed
+struct Darwin/SockAddr/In6 {
+    length: UInt8
+    family: UInt8
+    port: UInt16
+    flow: UInt32
+    address: [16]UInt8
+    scope: UInt32
+}
+
+// struct addrinfo (48 bytes): ai_addrlen is a socklen_t (4) followed by four
+// bytes of padding before the first pointer.
+@packed
+struct Darwin/AddrInfo {
+    flags: Int32
+    family: Int32
+    socket/type: Int32
+    protocol: Int32
+    address/length: UInt32
+    pad: UInt32
+    canon/name: ptr<UInt8>
+    address: ptr<Darwin/SockAddr>
+    next: ptr<Darwin/AddrInfo>
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic loader facts
+// ---------------------------------------------------------------------------
+
+@packed
+struct Darwin/Mach/TimeBase {
+    numer: UInt32
+    denom: UInt32
+}

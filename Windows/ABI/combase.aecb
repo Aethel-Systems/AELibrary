@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: combase.dll
+// `use "../ABI/combase.aecb"` + @link(dll: \combase, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\combase
+[Dll/combase]: [combase.dll]

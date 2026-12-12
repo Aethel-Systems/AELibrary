@@ -1,0 +1,158 @@
+// ---------------------------------------------------------------------------
+// DarwinSystemTest - uname, sysctl, limits, usage and host identity.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\File
+import CORE\Darwin\SystemInfo
+
+func Test/Append/Unsigned(buffer: ptr<UInt8>, position: Int32,
+                          value: UInt64) : Int32 {
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = value
+    if current == 0 {
+        buffer[position] = 48
+        return position + 1
+    }
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    while count > 0 {
+        count = count - 1
+        buffer[position] = digits[count]
+        position = position + 1
+    }
+    return position
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var text: [16]UInt8
+    let count: Int32 = Test/Append/Unsigned(&text[0], 0, cast<UInt64>(code))
+    text[count] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(count + 1))
+    return code
+}
+
+@entry
+func app/start() : Int32 {
+    var info: Darwin/Utsname
+    if Darwin/System/uname(&info) != 0 {
+        return Test/Fail(1)
+    }
+    if info\system/name[0] != 68 || info\system/name[1] != 97 {
+        return Test/Fail(2)
+    }
+    if info\machine[0] != 97 || info\machine[1] != 114 {
+        return Test/Fail(3)
+    }
+    if info\release[0] < 48 || info\release[0] > 57 {
+        return Test/Fail(4)
+    }
+    if info\node/name[0] == 0 {
+        return Test/Fail(5)
+    }
+
+    var text: [256]UInt8
+    let version/length: UInt64 = Darwin/System/version(&text[0], 256)
+    if version/length < 3 {
+        return Test/Fail(6)
+    }
+    let product/length: UInt64 = Darwin/System/product/version(&text[0], 256)
+    if product/length < 2 || text[0] < 48 || text[0] > 57 {
+        return Test/Fail(64)
+    }
+    let host/length: UInt64 = Darwin/System/hostname(&text[0], 256)
+    if host/length < 1 {
+        return Test/Fail(7)
+    }
+    let machine/length: UInt64 = Darwin/System/machine(&text[0], 256)
+    if machine/length < 4 {
+        return Test/Fail(8)
+    }
+    if text[0] != 97 {
+        return Test/Fail(9)
+    }
+    let label/length: UInt64 = Darwin/System/name(&text[0], 256)
+    if label/length != 5 {
+        return Test/Fail(10)
+    }
+    if text[0] != 109 || text[4] != 83 {
+        return Test/Fail(11)
+    }
+
+    if Darwin/System/memory/size() < 4294967296 {
+        return Test/Fail(12)
+    }
+    if Darwin/System/cpu/count() < 1 {
+        return Test/Fail(13)
+    }
+    if Darwin/System/Conf(Darwin/System/Config/Page/Size) < 4096 {
+        return Test/Fail(14)
+    }
+    if Darwin/System/Conf(Darwin/System/Config/Cpu/Online) < 1 {
+        return Test/Fail(15)
+    }
+
+    // sysctl(3) by MIB.
+    var mib: [2]Int32
+    mib[0] = Darwin/System/Ctl/Kern
+    mib[1] = Darwin/System/Kern/Os/Release
+    var length: UInt64 = 256
+    if Darwin/System/Sysctl(&mib[0], 2, &text[0], &length, nil, 0) != 0 {
+        return Test/Fail(16)
+    }
+    if length < 2 {
+        return Test/Fail(17)
+    }
+    mib[0] = Darwin/System/Ctl/Hw
+    mib[1] = Darwin/System/Hw/Page/Size
+    var page/size: Int32 = 0
+    length = 4
+    if Darwin/System/Sysctl(&mib[0], 2, cast<ptr<UInt8>>(&page/size),
+                            &length, nil, 0) != 0 {
+        return Test/Fail(18)
+    }
+    if page/size < 4096 {
+        return Test/Fail(19)
+    }
+
+    // Resource limits: read then write the same tuple back.
+    var limit: Darwin/Rlimit
+    if Darwin/System/limit(Darwin/System/Limit/Descriptors, &limit) != 0 {
+        return Test/Fail(20)
+    }
+    if limit\soft < 16 {
+        return Test/Fail(21)
+    }
+    if Darwin/System/Limit/Set(Darwin/System/Limit/Descriptors, &limit) != 0 {
+        return Test/Fail(22)
+    }
+
+    // getrusage(2).
+    var usage: Darwin/Rusage
+    if Darwin/System/usage(&usage) != 0 {
+        return Test/Fail(23)
+    }
+    if usage\user/time\seconds < 0 || usage\system/time\seconds < 0 {
+        return Test/Fail(24)
+    }
+    if usage\max/resident < 0 {
+        return Test/Fail(25)
+    }
+    if usage\page/faults/minor < 0 {
+        return Test/Fail(26)
+    }
+
+    // getloadavg(3) fills three doubles.
+    var loads: [24]UInt8
+    if Darwin/System/Load/Average(&loads[0], 3) != 3 {
+        return Test/Fail(27)
+    }
+
+    print("DarwinSystemTest: ok")
+    return 0
+}

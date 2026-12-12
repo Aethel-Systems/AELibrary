@@ -1,0 +1,175 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/NtThreadTest - NT/Thread on a real Windows x64 host.
+//
+// Two worker threads are created with NtCreateThreadEx: one finishes on its own,
+// one spins until the test releases it, which exercises the timeout path of
+// NtWaitForSingleObject.  The test also reads thread times, the start address,
+// the basic information block, the integer context of the current thread, and
+// the failure paths.
+//
+// A thread start routine must end with NtTerminateThread: there is no return
+// frame to fall back to.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\Memory
+import CORE\NT\Thread
+
+func Test/worker(argument: UInt64) : UInt32 {
+    let cells: ptr<UInt64> = argument as ptr<UInt64>
+    cells[0] = 1
+    while cells[1] == 0 {
+        cells[0] = cells[0] + 1
+    }
+    Nt/Thread/terminate(Nt/Thread/Current/Handle, 0)
+    return 0
+}
+
+func Test/check(failures: ptr<UInt32>, label: ptr<UInt8>, condition: Bool) : Void {
+    if condition {
+        print("ok", label)
+    } else {
+        print("FAIL", label)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func Test/finish(failures: UInt32) : Int32 {
+    if failures != 0 {
+        print("RESULT: FAIL", failures)
+        return 1
+    }
+    print("RESULT: PASS")
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var cells: [4]UInt64
+    cells[0] = 0
+    cells[1] = 1
+    cells[2] = 0
+    cells[3] = 0
+
+    // --- create, resume, join ---------------------------------------------
+    var thread: UInt64 = 0
+    let create/status: UInt32 = Nt/Thread/create(cast<UInt64>(&Test/worker),
+                                                  &cells[0] as UInt64, true, &thread)
+    Test/check(&failures, cast<ptr<UInt8>>("create succeeds"), Nt/Succeeded(create/status))
+    Test/check(&failures, cast<ptr<UInt8>>("create returns a handle"), thread != 0)
+    if Nt/Failed(create/status) {
+        return Test/finish(failures)
+    }
+
+    var previous: UInt32 = 0
+    let resume/status: UInt32 = Nt/Thread/resume(thread, &previous)
+    Test/check(&failures, cast<ptr<UInt8>>("resume succeeds"), Nt/Succeeded(resume/status))
+    Test/check(&failures, cast<ptr<UInt8>>("resume reports suspend count 1"), previous == 1)
+
+    let join/status: UInt32 = Nt/Thread/join(thread, 10000)
+    Test/check(&failures, cast<ptr<UInt8>>("join succeeds"), join/status == Nt/Status/Wait/0)
+    Test/check(&failures, cast<ptr<UInt8>>("worker ran"), cells[0] > 0)
+
+    // --- information ------------------------------------------------------
+    var times: Nt/Thread/Times
+    let times/status: UInt32 = Nt/Thread/times(thread, &times)
+    Test/check(&failures, cast<ptr<UInt8>>("thread times readable"), Nt/Succeeded(times/status))
+    Test/check(&failures, cast<ptr<UInt8>>("thread create time is set"), times\create/time > 0)
+    Test/check(&failures, cast<ptr<UInt8>>("thread exit time is set"), times\exit/time > 0)
+
+    var start: UInt64 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("start address readable"),
+               Nt/Succeeded(Nt/Thread/start/address(thread, &start)) && start != 0)
+
+    var basic: Nt/Thread/BasicInformation
+    let basic/status: UInt32 = Nt/Thread/basic(thread, &basic)
+    Test/check(&failures, cast<ptr<UInt8>>("basic information readable"), Nt/Succeeded(basic/status))
+    Test/check(&failures, cast<ptr<UInt8>>("basic reports a thread id"), basic\thread/id != 0)
+    Test/check(&failures, cast<ptr<UInt8>>("basic reports our process"),
+               basic\process/id == Nt/Thread/current/process/id())
+
+    var priority: Int32 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("priority readable"),
+               Nt/Succeeded(Nt/Thread/priority/get(thread, &priority)))
+    Test/check(&failures, cast<ptr<UInt8>>("priority is in range"),
+               priority >= -15 && priority <= 15)
+    Test/check(&failures, cast<ptr<UInt8>>("priority can be raised"),
+               Nt/Succeeded(Nt/Thread/priority/set(thread, 1)))
+
+    // --- the current thread ------------------------------------------------
+    Test/check(&failures, cast<ptr<UInt8>>("current id is not zero"), Nt/Thread/current/id() != 0)
+    Test/check(&failures, cast<ptr<UInt8>>("current handle is the pseudo handle"),
+               Nt/Thread/current/handle() == 0xFFFFFFFFFFFFFFFE)
+    var own: Nt/Thread/BasicInformation
+    Nt/Thread/basic(Nt/Thread/current/handle(), &own)
+    Test/check(&failures, cast<ptr<UInt8>>("current thread has a TEB"), own\teb != 0)
+
+    // A CONTEXT record must be 16-byte aligned, so the buffer comes from the
+    // page allocator rather than the stack.
+    var context/base: UInt64 = 0
+    if Nt/Succeeded(Nt/Mem/alloc(4096, Nt/Page/Read/Write, &context/base)) {
+        let registers: ptr<UInt8> = context/base as ptr<UInt8>
+        Nt/Thread/context/init(registers, Nt/Thread/Context/Integer | Nt/Thread/Context/Control)
+        let context/status: UInt32 = Nt/Thread/get/context(Nt/Thread/current/handle(), registers)
+        Test/check(&failures, cast<ptr<UInt8>>("context readable"), Nt/Succeeded(context/status))
+        let instruction: UInt64 = Nt/Thread/context/get(registers, Nt/Thread/Context/Rip/Offset)
+        let stack: UInt64 = Nt/Thread/context/get(registers, Nt/Thread/Context/Rsp/Offset)
+        Test/check(&failures, cast<ptr<UInt8>>("context has an instruction pointer"), instruction != 0)
+        Test/check(&failures, cast<ptr<UInt8>>("context has a stack pointer"), stack != 0)
+        Nt/Mem/free(context/base, 4096)
+    } else {
+        Test/check(&failures, cast<ptr<UInt8>>("context buffer allocated"), false)
+    }
+
+    // --- suspend / resume / terminate --------------------------------------
+    // The second worker must still be spinning when the short join runs.
+    cells[1] = 0
+    var spinning: UInt64 = 0
+    let spin/status: UInt32 = Nt/Thread/create(cast<UInt64>(&Test/worker),
+                                                &cells[0] as UInt64, true, &spinning)
+    Test/check(&failures, cast<ptr<UInt8>>("second thread created"), Nt/Succeeded(spin/status))
+    if Nt/Succeeded(spin/status) {
+        let suspend/status: UInt32 = Nt/Thread/suspend(spinning, &previous)
+        Test/check(&failures, cast<ptr<UInt8>>("suspend of a suspended thread succeeds"),
+                   Nt/Succeeded(suspend/status) && previous == 1)
+        Test/check(&failures, cast<ptr<UInt8>>("resume clears one suspend"),
+                   Nt/Succeeded(Nt/Thread/resume(spinning, &previous)) && previous == 2)
+        Test/check(&failures, cast<ptr<UInt8>>("second resume starts the thread"),
+                   Nt/Succeeded(Nt/Thread/resume(spinning, &previous)) && previous == 1)
+
+        // The worker spins on cells[1] == 0, so a short join has to time out.
+        let timeout: UInt32 = Nt/Thread/join(spinning, 20)
+        Test/check(&failures, cast<ptr<UInt8>>("short join times out"), timeout == Nt/Status/Timeout)
+        Test/check(&failures, cast<ptr<UInt8>>("timed join is not a completion"),
+                   !Nt/Thread/joined(spinning, 0))
+        cells[1] = 1
+        let settled: UInt32 = Nt/Thread/join(spinning, 10000)
+        Test/check(&failures, cast<ptr<UInt8>>("join after release succeeds"),
+                   settled == Nt/Status/Wait/0)
+        Test/check(&failures, cast<ptr<UInt8>>("terminate of an exited thread reports success"),
+                   Nt/Succeeded(Nt/Thread/terminate(spinning, 0)))
+        Test/check(&failures, cast<ptr<UInt8>>("second thread closed"), Nt/Thread/close(spinning))
+    }
+
+    Test/check(&failures, cast<ptr<UInt8>>("first thread closed"), Nt/Thread/close(thread))
+    Test/check(&failures, cast<ptr<UInt8>>("alert of a closed thread fails"),
+               Nt/Failed(Nt/Thread/alert(thread)))
+    let tested: UInt32 = Nt/Thread/test/alert()
+    Test/check(&failures, cast<ptr<UInt8>>("test alert reports no queued APCs"),
+               Nt/Succeeded(tested))
+
+    // --- failure paths ------------------------------------------------------
+    var bad: UInt64 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("open of thread id 0 is rejected"),
+               Nt/Thread/open(0, Nt/Thread/All/Access, &bad) == Nt/Status/Invalid/Parameter)
+    Test/check(&failures, cast<ptr<UInt8>>("create without a start routine is rejected"),
+               Nt/Thread/create(0, 0, false, &bad) == Nt/Status/Invalid/Parameter)
+    Test/check(&failures, cast<ptr<UInt8>>("join of a null handle is rejected"),
+               Nt/Thread/join(0, 1) == Nt/Status/Invalid/Handle)
+    Test/check(&failures, cast<ptr<UInt8>>("terminate of a null handle is rejected"),
+               Nt/Failed(Nt/Thread/terminate(0, 0)))
+
+    return Test/finish(failures)
+}

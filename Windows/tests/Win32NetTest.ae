@@ -1,0 +1,257 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32NetTest - Winsock2 end-to-end gate.
+//
+// Verifies, on a real Windows x64 machine:
+//   * WSAStartup / WSACleanup through the real ws2_32 IAT imports;
+//   * getaddrinfo("localhost") through Win32/Net/resolve;
+//   * a loopback TCP server thread (CreateThread + callback ABI thunk) that
+//     accepts one client, receives five bytes and echoes them back;
+//   * bind to port 0, getsockname, connect, send/all, recv/all, shutdown;
+//   * every handle is closed and the thread is joined.
+//
+// Output is ASCII and deterministic; the ephemeral port is never printed.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Net
+
+use "../ABI/kernel32.aecb"
+
+@link(dll: "kernel32", symbol: "CreateThread")
+extern func Kernel/Thread/Create(attrs: ptr<Void>, stack: UInt64, start: UInt64,
+                                 param: ptr<Void>, flags: UInt32, ident: ptr<UInt32>) : UInt64
+
+@link(dll: "kernel32", symbol: "WaitForSingleObject")
+extern func Kernel/Thread/Wait(handle: UInt64, milliseconds: UInt32) : UInt32
+
+@link(dll: "kernel32", symbol: "GetExitCodeThread")
+extern func Kernel/Thread/ExitCode(handle: UInt64, code: ptr<UInt32>) : Int32
+
+@link(dll: "kernel32", symbol: "CloseHandle")
+extern func Kernel/Handle/Close(handle: UInt64) : Int32
+
+let Net/Test/WAIT/OBJECT/0: UInt32 = 0
+let Net/Test/WAIT/TIMEOUT: UInt32 = 0x00000102
+
+var Net/Test/listener: UInt64 = 0
+var Net/Test/accept/ok: UInt64 = 0
+var Net/Test/echo/ok: UInt64 = 0
+
+func Net/Test/message/data(buffer: ptr<UInt8>, text: ptr<UInt8>, length: Int32) : Bool {
+    var i: Int32 = 0
+    while i < length {
+        if buffer[i as UInt64] != text[i as UInt64] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Thread entry point.  The compiler materialises a Microsoft x64 ABI thunk for
+// `&Net/Test/server`, so Windows can call it directly.
+func Net/Test/server(param: UInt64) : UInt32 {
+    if Net/Test/listener == 0 {
+        return 10
+    }
+    var peer: UInt64 = 0
+    if !Win32/Net/accept(Net/Test/listener, &peer) {
+        return 11
+    }
+    Net/Test/accept/ok = 1
+    var received: [8]UInt8
+    let got: Int32 = Win32/Net/recv/all(peer, &received[0], 5)
+    if got != 5 {
+        Win32/Net/close(peer)
+        return 12
+    }
+    let sent: Int32 = Win32/Net/send/all(peer, &received[0], 5)
+    if sent != 5 {
+        Win32/Net/close(peer)
+        return 13
+    }
+    Net/Test/echo/ok = 1
+    Win32/Net/shutdown(peer, Win32/Net/SHUT/RDWR)
+    Win32/Net/close(peer)
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+
+    if !Win32/Net/startup() {
+        print("FAIL net startup")
+        return 1
+    }
+    print("net startup ok")
+
+    // --- getaddrinfo("localhost") -------------------------------------------
+    var name: [16]UInt8
+    name[0] = 108
+    name[1] = 111
+    name[2] = 99
+    name[3] = 97
+    name[4] = 108
+    name[5] = 104
+    name[6] = 111
+    name[7] = 115
+    name[8] = 116
+    name[9] = 0
+    var addresses: [8]Win32/Net/Addr/In
+    var address/count: UInt32 = 0
+    if !Win32/Net/resolve(&name[0], 80, &addresses[0], 8, &address/count) {
+        print("FAIL net resolve localhost", Win32/Net/last/error() as UInt64)
+        Win32/Net/cleanup()
+        return 2
+    }
+    if address/count == 0 {
+        print("FAIL net resolve empty")
+        Win32/Net/cleanup()
+        return 3
+    }
+    var text: [32]UInt8
+    if !Win32/Net/text/address(&addresses[0], &text[0], 32) {
+        print("FAIL net inet ntop")
+        Win32/Net/cleanup()
+        return 4
+    }
+    print("net resolve localhost ok")
+
+    // --- loopback listener --------------------------------------------------
+    var listener: UInt64 = 0
+    if !Win32/Net/socket(Win32/Net/AF/INET, Win32/Net/SOCK/STREAM, Win32/Net/IPPROTO/TCP, &listener) {
+        print("FAIL net socket listener", Win32/Net/last/error() as UInt64)
+        Win32/Net/cleanup()
+        return 5
+    }
+    if !Win32/Net/set/reuse/address(listener, true) {
+        print("FAIL net reuseaddr", Win32/Net/last/error() as UInt64)
+        Win32/Net/close(listener)
+        Win32/Net/cleanup()
+        return 6
+    }
+    var local: Win32/Net/Addr/In
+    Win32/Net/Addr/In/loopback(&local, 0)
+    if !Win32/Net/bind(listener, &local) {
+        print("FAIL net bind", Win32/Net/last/error() as UInt64)
+        Win32/Net/close(listener)
+        Win32/Net/cleanup()
+        return 7
+    }
+    if !Win32/Net/listen(listener, 4) {
+        print("FAIL net listen", Win32/Net/last/error() as UInt64)
+        Win32/Net/close(listener)
+        Win32/Net/cleanup()
+        return 8
+    }
+    if !Win32/Net/local/address(listener, &local) {
+        print("FAIL net getsockname", Win32/Net/last/error() as UInt64)
+        Win32/Net/close(listener)
+        Win32/Net/cleanup()
+        return 9
+    }
+    let bound/port: UInt16 = Win32/Net/Addr/In/port/target(&local)
+    if bound/port == 0 {
+        print("FAIL net ephemeral port")
+        Win32/Net/close(listener)
+        Win32/Net/cleanup()
+        return 10
+    }
+    print("net listen ok")
+    Net/Test/listener = listener
+
+    var thread/id: UInt32 = 0
+    let worker: UInt64 = Kernel/Thread/Create(nil, 0, cast<UInt64>(&Net/Test/server),
+                                              nil, 0, &thread/id)
+    if worker == 0 {
+        print("FAIL net thread create")
+        Win32/Net/close(listener)
+        Win32/Net/cleanup()
+        return 11
+    }
+    print("net thread started ok")
+
+    // --- client echo --------------------------------------------------------
+    var client: UInt64 = 0
+    if !Win32/Net/socket(Win32/Net/AF/INET, Win32/Net/SOCK/STREAM, Win32/Net/IPPROTO/TCP, &client) {
+        print("FAIL net socket client", Win32/Net/last/error() as UInt64)
+        failures = failures + 1
+    }
+    var target: Win32/Net/Addr/In
+    Win32/Net/Addr/In/loopback(&target, bound/port)
+    if failures == 0 && !Win32/Net/connect(client, &target) {
+        print("FAIL net connect", Win32/Net/last/error() as UInt64)
+        failures = failures + 1
+    }
+    var outbound: [8]UInt8
+    outbound[0] = 112
+    outbound[1] = 105
+    outbound[2] = 110
+    outbound[3] = 103
+    outbound[4] = 10
+    if failures == 0 && Win32/Net/send/all(client, &outbound[0], 5) != 5 {
+        print("FAIL net send", Win32/Net/last/error() as UInt64)
+        failures = failures + 1
+    }
+    var inbound: [8]UInt8
+    inbound[0] = 0
+    inbound[1] = 0
+    inbound[2] = 0
+    inbound[3] = 0
+    inbound[4] = 0
+    if failures == 0 && Win32/Net/recv/all(client, &inbound[0], 5) != 5 {
+        print("FAIL net recv", Win32/Net/last/error() as UInt64)
+        failures = failures + 1
+    }
+    if failures == 0 && !Net/Test/message/data(&inbound[0], &outbound[0], 5) {
+        print("FAIL net echo mismatch")
+        failures = failures + 1
+    }
+    if failures == 0 {
+        print("net echo ok")
+    }
+    if client != 0 {
+        Win32/Net/shutdown(client, Win32/Net/SHUT/RDWR)
+        Win32/Net/close(client)
+    }
+
+    // --- join ---------------------------------------------------------------
+    var code: UInt32 = 0
+    let waited: UInt32 = Kernel/Thread/Wait(worker, 5000)
+    if waited != Net/Test/WAIT/OBJECT/0 {
+        print("FAIL net thread join", waited as UInt64)
+        failures = failures + 1
+    }
+    Kernel/Thread/ExitCode(worker, &code)
+    Kernel/Handle/Close(worker)
+    if failures == 0 {
+        if Net/Test/accept/ok != 1 {
+            print("FAIL net accept flag")
+            failures = failures + 1
+        }
+        if Net/Test/echo/ok != 1 {
+            print("FAIL net echo flag")
+            failures = failures + 1
+        }
+        if code != 0 {
+            print("FAIL net thread code", code as UInt64)
+            failures = failures + 1
+        }
+    }
+    if failures == 0 {
+        print("net thread joined ok")
+    }
+
+    Win32/Net/close(listener)
+    if !Win32/Net/cleanup() {
+        print("FAIL net cleanup")
+        return 12
+    }
+    print("net cleanup ok")
+
+    if failures != 0 {
+        return 13
+    }
+    print("RESULT PASS")
+    return 0
+}

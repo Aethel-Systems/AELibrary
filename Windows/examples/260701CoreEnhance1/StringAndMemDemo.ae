@@ -1,142 +1,167 @@
-// -----------------------------------------------------------------------------
-// Integration/StringAndMemIntegrationDemo.ae - 内存与文本处理集成主程序
-// 功能：集成并完整调用 winString.ae 与 winMemHeap.ae 中的全部 11 个高层接口
-// 包含接口：Wstr/FromA, Wstr/FromU, Str/FromW, Wstr/Copy, Wstr/Cat, Wstr/Len, Wstr/MatchC, Wstr/MatchN, Mem/Alloc, Mem/Free, Mem/Realloc
-// -----------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/examples/260701CoreEnhance1/StringAndMemDemo -
+// UTF-8/UTF-16 text pipeline over the process heap.
+//
+// Modern rewrite of the original winString/winMemHeap integration demo.  The
+// legacy helpers are gone; this version imports the layers directly:
+//
+//   NT/Text     ascii -> UTF-16, UTF-8 -> UTF-16, UTF-16 -> UTF-8,
+//               length, copy, case-sensitive and ASCII case-insensitive compare
+//   Win32/Base  process-heap alloc / resize / capacity / release
+//
+// The demo builds a wide path in heap memory (ASCII prefix), decodes a
+// multi-byte UTF-8 file name, grows the heap block, joins the two, writes the
+// result back as UTF-8, verifies the comparison semantics and finally checks
+// that a too-small output buffer is refused instead of truncated.
+//
+// Exit code 0 means every step succeeded.
+// ---------------------------------------------------------------------------
 
-// 辅助状态报告函数
-func print/test/status(step: ptr<UInt8>, success: Bool) : Void {
-    print("[RUN] ")
-    print(cast<ptr<Void>>(step))
-    if success {
-        print(" : SUCCESS")
+import CORE\NT\Text
+import CORE\Win32\Base
+
+// ---------------------------------------------------------------------------
+// Local helpers (presentation plus the one primitive the layers do not expose:
+// appending one wide string to another).
+// ---------------------------------------------------------------------------
+
+func Demo/report(step: ptr<UInt8>, ok: Bool, failed: ptr<UInt32>) : Void {
+    if ok {
+        print("[RUN]", step, ": SUCCESS")
     } else {
-        print(" : FAILED")
+        print("[RUN]", step, ": FAILED")
+        failed[0] = failed[0] + 1
     }
 }
 
+// Append `src` to the NUL-terminated wide string `dst`.
+func Demo/wide/append(dst: ptr<UInt16>, src: ptr<UInt16>, capacity: UInt64) : UInt64 {
+    var length: UInt64 = 0
+    while dst[length] != 0 {
+        length = length + 1
+    }
+    var i: UInt64 = 0
+    while src[i] != 0 {
+        if length + i + 1 >= capacity {
+            return Nt/Text/Failed
+        }
+        dst[length + i] = src[i]
+        i = i + 1
+    }
+    dst[length + i] = 0
+    return length + i
+}
+
+// Byte equality of two NUL-terminated UTF-8 strings.
+func Demo/equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while true {
+        if a[i] != b[i] {
+            return false
+        }
+        if a[i] == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
 @entry
-func start() : UInt64 {
+func start() : Int32 {
+    var failed: UInt32 = 0
+
     print("================================================================================")
-    print("Starting String & MemHeap High-Level Integration Test Pipeline")
+    print("Aethelium String + Heap Pipeline (NT/Text over the process heap)")
     print("================================================================================")
 
-    // -------------------------------------------------------------------------
-    // 接口 1: Mem/Alloc - 分配初始小块堆内存
-    // -------------------------------------------------------------------------
-    print("[TEST] Mem/Alloc - Allocating initial staging buffer...")
-    let initial/size: UInt64 = 64
-    let buffer/ptr: ptr<UInt16> = cast<ptr<UInt16>>(Mem/Alloc(initial/size))
-    
-    let alloc/ok: Bool = (buffer/ptr != nil)
-    print/test/status(cast<ptr<UInt8>>("Mem/Alloc (64 bytes)"), alloc/ok)
-    if !alloc/ok {
+    // --- 1. heap allocation ------------------------------------------------
+    print("[STEP] Win32/Base - allocate a 64-byte staging block")
+    let block: UInt64 = Win32/Base/heap/alloc(64)
+    let capacity: UInt64 = Win32/Base/heap/capacity(block)
+    Demo/report(cast<ptr<UInt8>>("heap/alloc (64 bytes)"), block != 0 && capacity >= 64, &failed)
+    if block == 0 {
+        print("RESULT: ABORT (no heap block)")
         return 1
     }
 
-    // -------------------------------------------------------------------------
-    // 接口 2: Wstr/FromA - 将 ASCII 路径安全转码并写入 Staging 缓冲区
-    // -------------------------------------------------------------------------
-    print("[TEST] Wstr/FromA - Transcoding ASCII directory prefix...")
-    let ascii/path: ptr<UInt8> = cast<ptr<UInt8>>("C:\Aethelium\S\")
-    Wstr/FromA(ascii/path, buffer/ptr)
-    
-    // 接口 3: Wstr/Len - 验证转码后的长度是否匹配
-    let len/prefix: UInt64 = Wstr/Len(buffer/ptr)
-    let trans/ansi/ok: Bool = (len/prefix == 15) // "C:\Aethelium\S\" 长度为15
-    print/test/status(cast<ptr<UInt8>>("Wstr/FromA & Wstr/Len Check"), trans/ansi/ok)
+    // --- 2. ASCII -> UTF-16 into heap memory -------------------------------
+    print("[STEP] NT/Text - transcode an ASCII directory prefix into the block")
+    let ascii/prefix: ptr<UInt8> = cast<ptr<UInt8>>("C:\Aethelium\S\")
+    var staging: ptr<UInt16> = cast<ptr<UInt16>>(block)
+    let units: UInt64 = Nt/Text/ascii/to/utf16(ascii/prefix, staging, capacity ÷ 2)
+    let prefix/units: UInt64 = Nt/Text/utf16/length(staging)
+    Demo/report(cast<ptr<UInt8>>("ascii/to/utf16 + utf16/length (15 units)"), units == 15 && prefix/units == 15, &failed)
 
-    // -------------------------------------------------------------------------
-    // 接口 4: Wstr/FromU - 转换包含多字节变长字符的 UTF-8 标识至栈缓冲区
-    // -------------------------------------------------------------------------
-    print("[TEST] Wstr/FromU - Transcoding multi-byte UTF-8 file name...")
-    let utf8/filename: ptr<UInt8> = cast<ptr<UInt8>>("CoreKernelSpec核架构.ini")
-    var file/wide/buf: [128]UInt16
-    let file/wide/ptr: ptr<UInt16> = &file/wide/buf as ptr<UInt16>
-    Wstr/FromU(utf8/filename, file/wide/ptr)
-    
-    let len/filename: UInt64 = Wstr/Len(file/wide/ptr)
-    let trans/utf8/ok: Bool = (len/filename > 0)
-    print/test/status(cast<ptr<UInt8>>("Wstr/FromU & Wstr/Len Check"), trans/utf8/ok)
+    // --- 3. UTF-8 -> UTF-16 for a multi-byte file name ---------------------
+    print("[STEP] NT/Text - decode a multi-byte UTF-8 file name")
+    let utf8/name: ptr<UInt8> = cast<ptr<UInt8>>("CoreKernelSpec核架构.ini")
+    var name/wide: [128]UInt16
+    let name/units: UInt64 = Nt/Text/utf8/to/utf16(utf8/name, &name/wide[0], 128)
+    let measured: UInt64 = Nt/Text/utf16/length(&name/wide[0])
+    Demo/report(cast<ptr<UInt8>>("utf8/to/utf16 + utf16/length"), name/units != Nt/Text/Failed && name/units == measured && measured > 0, &failed)
 
-    // -------------------------------------------------------------------------
-    // 接口 5: Mem/Realloc - 发现 Staging 空间不足以承载合并，动态调整堆大小
-    // -------------------------------------------------------------------------
-    print("[TEST] Mem/Realloc - Dynamically expanding staging buffer to 1024 bytes...")
-    let expanded/size: UInt64 = 1024
-    let realloc/ptr: ptr<UInt16> = cast<ptr<UInt16>>(Mem/Realloc(cast<ptr<Void>>(buffer/ptr), expanded/size))
-    
-    let realloc/ok: Bool = (realloc/ptr != nil)
-    print/test/status(cast<ptr<UInt8>>("Mem/Realloc (1024 bytes)"), realloc/ok)
-    if !realloc/ok {
-        Mem/Free(cast<ptr<Void>>(buffer/ptr)) // 发生错误时的降级安全释放
+    // --- 4. grow the staging block ----------------------------------------
+    print("[STEP] Win32/Base - grow the staging block to 1024 bytes")
+    let grown: UInt64 = Win32/Base/heap/resize(block, 1024)
+    let grown/capacity: UInt64 = Win32/Base/heap/capacity(grown)
+    Demo/report(cast<ptr<UInt8>>("heap/resize (1024 bytes)"), grown != 0 && grown/capacity >= 1024, &failed)
+    if grown == 0 {
+        Win32/Base/heap/release(block)
+        print("RESULT: ABORT (resize failed)")
         return 2
     }
+    // HeapReAlloc may move the block: re-derive the wide view from the new base.
+    staging = cast<ptr<UInt16>>(grown)
 
-    // -------------------------------------------------------------------------
-    // 接口 6: Wstr/Copy - 先将原始基路径复制到重新分配的扩容堆空间
-    // -------------------------------------------------------------------------
-    print("[TEST] Wstr/Copy - Copying directory path to newly reallocated heap...")
-    var temp/wide/buf: [256]UInt16
-    let temp/wide/ptr: ptr<UInt16> = &temp/wide/buf as ptr<UInt16>
-    
-    // 执行 Copy 逻辑
-    Wstr/Copy(temp/wide/ptr, realloc/ptr)
-    let len/copy: UInt64 = Wstr/Len(temp/wide/ptr)
-    let copy/ok: Bool = (len/copy == len/prefix)
-    print/test/status(cast<ptr<UInt8>>("Wstr/Copy & Wstr/Len Verification"), copy/ok)
+    // --- 5. copy the prefix, then join the file name ----------------------
+    print("[STEP] NT/Text - copy the prefix and join the file name")
+    var joined: [512]UInt16
+    let copied: UInt64 = Nt/Text/utf16/copy(&joined[0], staging, 512)
+    let copy/ok: Bool = copied == prefix/units
+    let total: UInt64 = Demo/wide/append(&joined[0], &name/wide[0], 512)
+    Demo/report(cast<ptr<UInt8>>("utf16/copy + append (prefix + name)"), copy/ok && total == prefix/units + name/units, &failed)
 
-    // -------------------------------------------------------------------------
-    // 接口 7: Wstr/Cat - 将解码后的 UTF-16 宽文件名和路径执行尾部拼接
-    // -------------------------------------------------------------------------
-    print("[TEST] Wstr/Cat - Concatenating directory prefix and filename on heap...")
-    Wstr/Cat(temp/wide/ptr, file/wide/ptr)
-    
-    let total/len: UInt64 = Wstr/Len(temp/wide/ptr)
-    let cat/ok: Bool = (total/len == (len/prefix + len/filename))
-    print/test/status(cast<ptr<UInt8>>("Wstr/Cat & Wstr/Len Check"), cat/ok)
+    // --- 6. UTF-16 -> UTF-8 and print the path ----------------------------
+    print("[STEP] NT/Text - demote the joined path back to UTF-8")
+    var utf8/out: [512]UInt8
+    let out/units: UInt64 = Nt/Text/utf16/to/utf8(&joined[0], &utf8/out[0], 512)
+    let expected: ptr<UInt8> = cast<ptr<UInt8>>("C:\Aethelium\S\CoreKernelSpec核架构.ini")
+    let same: Bool = Demo/equal(&utf8/out[0], expected)
+    print("  path: ", &utf8/out[0] as ptr<UInt8>)
+    Demo/report(cast<ptr<UInt8>>("utf16/to/utf8 reproduces the source path"), out/units == Nt/Text/ascii/length(expected) && same, &failed)
 
-    // -------------------------------------------------------------------------
-    // 接口 8: Str/FromW - 将合并后的完整宽字符路径写回 ASCII 缓冲区，供最终流控输出
-    // -------------------------------------------------------------------------
-    print("[TEST] Str/FromW - Demoting complete wide path back to ANSI block...")
-    var ansi/out/buf: [512]UInt8
-    let ansi/out/ptr: ptr<UInt8> = &ansi/out/buf as ptr<UInt8>
-    Str/FromW(temp/wide/ptr, ansi/out/ptr)
-    
-    print("Demoted ANSI Output: ")
-    print(cast<ptr<Void>>(ansi/out/ptr))
-    print/test/status(cast<ptr<UInt8>>("Str/FromW Final Path Output"), true)
+    // --- 7. comparisons ----------------------------------------------------
+    print("[STEP] NT/Text - comparison semantics")
+    var exact: [128]UInt16
+    Nt/Text/utf8/to/utf16(expected, &exact[0], 128)
+    let matches: Bool = Nt/Text/utf16/equal(&joined[0], &exact[0])
+    Demo/report(cast<ptr<UInt8>>("utf16/equal (case sensitive, identical)"), matches, &failed)
 
-    // -------------------------------------------------------------------------
-    // 接口 9: Wstr/MatchC - 区分大小写比对校验
-    // -------------------------------------------------------------------------
-    print("[TEST] Wstr/MatchC - Evaluating case-sensitive matching...")
-    var match/target1: [256]UInt16
-    Wstr/FromA(cast<ptr<UInt8>>("C:\Aethelium\S\CoreKernelSpec核架构.ini"), &match/target1 as ptr<UInt16>)
-    
-    let match/c/ok: Bool = Wstr/MatchC(temp/wide/ptr, &match/target1 as ptr<UInt16>)
-    print/test/status(cast<ptr<UInt8>>("Wstr/MatchC Case-Sensitive Exact Match"), match/c/ok)
+    var upper: [128]UInt16
+    Nt/Text/utf8/to/utf16(cast<ptr<UInt8>>("C:\Aethelium\S\CoreKernelSpec核架构.INI"), &upper[0], 128)
+    let strict: Bool = Nt/Text/utf16/equal(&joined[0], &upper[0])
+    let folded: Bool = Nt/Text/utf16/equal/ascii/case(&joined[0], &upper[0])
+    Demo/report(cast<ptr<UInt8>>("equal/rejects INI, equal/ascii/case accepts it"), !strict && folded, &failed)
 
-    // -------------------------------------------------------------------------
-    // 接口 10: Wstr/MatchN - 不区分大小写比对校验 (引入大写的 INI 和 C 盘)
-    // -------------------------------------------------------------------------
-    print("[TEST] Wstr/MatchN - Evaluating case-insensitive matching...")
-    var match/target2: [256]UInt16
-    Wstr/FromA(cast<ptr<UInt8>>("C:\Aethelium\S\CoreKernelSpec核架构.INI"), &match/target2 as ptr<UInt16>)
-    
-    let match/n/ok: Bool = Wstr/MatchN(temp/wide/ptr, &match/target2 as ptr<UInt16>)
-    print/test/status(cast<ptr<UInt8>>("Wstr/MatchN Case-Insensitive Normalization Match"), match/n/ok)
+    // --- 8. bounded conversion refuses to truncate ------------------------
+    print("[STEP] NT/Text - a too-small output buffer is refused")
+    var tiny: [4]UInt8
+    let clipped: UInt64 = Nt/Text/utf16/to/utf8(&joined[0], &tiny[0], 4)
+    Demo/report(cast<ptr<UInt8>>("utf16/to/utf8 reports failure instead of truncating"), clipped == Nt/Text/Failed && tiny[0] == 0, &failed)
 
-    // -------------------------------------------------------------------------
-    // 接口 11: Mem/Free - 彻底归还并终结整个扩展堆分配生存期
-    // -------------------------------------------------------------------------
-    print("[TEST] Mem/Free - Reclaiming final reallocated heap buffer...")
-    Mem/Free(cast<ptr<Void>>(realloc/ptr))
-    print/test/status(cast<ptr<UInt8>>("Mem/Free Final Heap Cleanup"), true)
+    // --- 9. release --------------------------------------------------------
+    print("[STEP] Win32/Base - release the staging block")
+    let released: Bool = Win32/Base/heap/release(grown)
+    Demo/report(cast<ptr<UInt8>>("heap/release"), released, &failed)
 
     print("================================================================================")
-    print("String and Memory Heap integration completed with 100% Coverage.")
+    if failed == 0 {
+        print("String + heap pipeline completed: every step SUCCEEDED.")
+        print("================================================================================")
+        return 0
+    }
+    print("RESULT: FAILED steps:", failed as UInt64)
     print("================================================================================")
-    return 0
+    return 1
 }

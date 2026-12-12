@@ -1,0 +1,692 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Net - Winsock2 (ws2_32.dll) for Windows x64.
+//
+// This module owns the peer of the old `Windows/Core/IO/winSockets.ae` AFD
+// driver path: it talks to the documented Winsock2 API through real PE IAT
+// imports (Windows/ABI/ws2_32.aecb), never through `win { }` dynamic lookup.
+//
+// Every structure below is byte-exact with the Windows x64 ABI:
+//   WSADATA 408, SOCKADDR_IN 16, SOCKADDR_IN6 28, SOCKADDR_STORAGE 128,
+//   ADDRINFO 48, FD_SET 520, TIMEVAL 8, HOSTENT 32.
+//
+// Winsock is not initialised automatically.  Call Win32/Net/startup once per
+// process and Win32/Net/cleanup when the process no longer needs sockets.
+// Every helper reports failure through Bool or -1; Win32/Net/last/error then
+// returns the Winsock error code.  Sockets are owned by the caller and must be
+// released with Win32/Net/close.
+// ---------------------------------------------------------------------------
+
+use "../ABI/ws2_32.aecb"
+
+@packed
+struct Win32/Net/WsaData {
+    version: UInt16
+    high/version: UInt16
+    max/sockets: UInt16
+    max/udp/dg: UInt16
+    vendor/info: ptr<UInt8>
+    description: [257]UInt8
+    system/status: [129]UInt8
+    pad: [6]UInt8
+}
+
+@packed
+struct Win32/Net/SockAddr {
+    family: UInt16
+    data: [14]UInt8
+}
+
+@packed
+struct Win32/Net/Addr/In {
+    family: UInt16
+    port: UInt16
+    address: UInt32
+    zero: [8]UInt8
+}
+
+@packed
+struct Win32/Net/Addr/In6 {
+    family: UInt16
+    port: UInt16
+    flow/info: UInt32
+    address: [16]UInt8
+    scope/id: UInt32
+}
+
+@packed
+struct Win32/Net/Addr/Storage {
+    family: UInt16
+    pad1: [6]UInt8
+    align: Int64
+    pad2: [112]UInt8
+}
+
+@packed
+struct Win32/Net/AddrInfo {
+    flags: Int32
+    family: Int32
+    socktype: Int32
+    protocolr: Int32
+    addr/len: UInt64
+    canon/name: ptr<UInt8>
+    addr: ptr<Win32/Net/SockAddr>
+    next: ptr<Win32/Net/AddrInfo>
+}
+
+@packed
+struct Win32/Net/FdSet {
+    count: UInt32
+    pad: UInt32
+    array: [64]UInt64
+}
+
+@packed
+struct Win32/Net/TimeVal {
+    seconds: Int32
+    microseconds: Int32
+}
+
+@packed
+struct Win32/Net/HostEnt {
+    name: ptr<UInt8>
+    aliases: ptr<ptr<UInt8>>
+    addr/type: Int16
+    length: Int16
+    pad: UInt32
+    addr/list: ptr<ptr<UInt8>>
+}
+
+// ---------------------------------------------------------------------------
+// Constants.  `SO`, `FIONBIO` and the socket types are the documented Winsock
+// values; they are never redefined from another module.
+// ---------------------------------------------------------------------------
+
+let Win32/Net/AF/UNSPEC: Int32 = 0
+let Win32/Net/AF/UNIX: Int32 = 1
+let Win32/Net/AF/INET: Int32 = 2
+let Win32/Net/AF/INET6: Int32 = 23
+
+let Win32/Net/SOCK/STREAM: Int32 = 1
+let Win32/Net/SOCK/DGRAM: Int32 = 2
+let Win32/Net/SOCK/RAW: Int32 = 3
+
+let Win32/Net/IPPROTO/TCP: Int32 = 6
+let Win32/Net/IPPROTO/UDP: Int32 = 17
+
+let Win32/Net/SOL/SOCKET: Int32 = 0xFFFF
+let Win32/Net/SOL/LEVEL: Int32 = 0xFFFF
+
+let Win32/Net/SO/REUSEADDR: Int32 = 4
+let Win32/Net/SO/KEEPALIVE: Int32 = 8
+let Win32/Net/SO/SNDBUF: Int32 = 0x1001
+let Win32/Net/SO/RCVBUF: Int32 = 0x1002
+let Win32/Net/SO/SNDTIMEO: Int32 = 0x1005
+let Win32/Net/SO/RCVTIMEO: Int32 = 0x1006
+
+let Win32/Net/FIONBIO: UInt32 = 0x8004667E
+let Win32/Net/FIONREAD: UInt32 = 0x4004667F
+
+let Win32/Net/INVALID/SOCKET: UInt64 = 0xFFFFFFFFFFFFFFFF
+let Win32/Net/SOCKET/ERROR: Int32 = -1
+
+let Win32/Net/SHUT/RD: Int32 = 0
+let Win32/Net/SHUT/WR: Int32 = 1
+let Win32/Net/SHUT/RDWR: Int32 = 2
+
+let Win32/Net/ADDR/ANY: UInt32 = 0x00000000
+let Win32/Net/ADDR/LOOPBACK: UInt32 = 0x0100007F
+
+let Win32/Net/ERROR/INVALID/PARAM: Int32 = 10022
+let Win32/Net/ERROR/ADDRESS/IN/USE: Int32 = 10048
+let Win32/Net/ERROR/WOULD/BLOCK: Int32 = 10035
+let Win32/Net/ERROR/IN/PROGRESS: Int32 = 10036
+let Win32/Net/ERROR/NOT/SOCKET: Int32 = 10038
+let Win32/Net/ERROR/TIMED/OUT: Int32 = 10060
+let Win32/Net/ERROR/CONNECTION/REFUSED: Int32 = 10061
+let Win32/Net/ERROR/HOST/UNREACHABLE: Int32 = 10065
+
+// ---------------------------------------------------------------------------
+// Winsock2 imports.  The logical DLL name comes from the AECB blueprint and
+// contains an underscore, so it is written as a quoted @link value.
+// ---------------------------------------------------------------------------
+
+@link(dll: "ws2_32", symbol: "WSAStartup")
+extern func Win32/Net/Wsa/Startup(version: UInt16, data: ptr<Win32/Net/WsaData>) : Int32
+
+@link(dll: "ws2_32", symbol: "WSACleanup")
+extern func Win32/Net/Wsa/Cleanup() : Int32
+
+@link(dll: "ws2_32", symbol: "WSAGetLastError")
+extern func Win32/Net/Wsa/GetLastError() : Int32
+
+@link(dll: "ws2_32", symbol: "WSASetLastError")
+extern func Win32/Net/Wsa/SetLastError(code: Int32) : Void
+
+@link(dll: "ws2_32", symbol: "socket")
+extern func Win32/Net/Sock/Create(af: Int32, kind: Int32, protocolr: Int32) : UInt64
+
+@link(dll: "ws2_32", symbol: "bind")
+extern func Win32/Net/Sock/Bind(sock: UInt64, addr: ptr<Win32/Net/SockAddr>, length: Int32) : Int32
+
+@link(dll: "ws2_32", symbol: "listen")
+extern func Win32/Net/Sock/Listen(sock: UInt64, backlog: Int32) : Int32
+
+@link(dll: "ws2_32", symbol: "accept")
+extern func Win32/Net/Sock/Accept(sock: UInt64, addr: ptr<Win32/Net/SockAddr>, length: ptr<Int32>) : UInt64
+
+@link(dll: "ws2_32", symbol: "connect")
+extern func Win32/Net/Sock/Connect(sock: UInt64, addr: ptr<Win32/Net/SockAddr>, length: Int32) : Int32
+
+@link(dll: "ws2_32", symbol: "send")
+extern func Win32/Net/Sock/Send(sock: UInt64, data: ptr<UInt8>, length: Int32, flags: Int32) : Int32
+
+@link(dll: "ws2_32", symbol: "recv")
+extern func Win32/Net/Sock/Recv(sock: UInt64, data: ptr<UInt8>, length: Int32, flags: Int32) : Int32
+
+@link(dll: "ws2_32", symbol: "sendto")
+extern func Win32/Net/Sock/SendTo(sock: UInt64, data: ptr<UInt8>, length: Int32, flags: Int32,
+                                  addr: ptr<Win32/Net/SockAddr>, addr/length: Int32) : Int32
+
+@link(dll: "ws2_32", symbol: "recvfrom")
+extern func Win32/Net/Sock/RecvFrom(sock: UInt64, data: ptr<UInt8>, length: Int32, flags: Int32,
+                                    addr: ptr<Win32/Net/SockAddr>, addr/length: ptr<Int32>) : Int32
+
+@link(dll: "ws2_32", symbol: "shutdown")
+extern func Win32/Net/Sock/Shutdown(sock: UInt64, how: Int32) : Int32
+
+@link(dll: "ws2_32", symbol: "closesocket")
+extern func Win32/Net/Sock/Close(sock: UInt64) : Int32
+
+@link(dll: "ws2_32", symbol: "setsockopt")
+extern func Win32/Net/Sock/SetOption(sock: UInt64, level: Int32, name: Int32,
+                                     value: ptr<UInt8>, length: Int32) : Int32
+
+@link(dll: "ws2_32", symbol: "getsockopt")
+extern func Win32/Net/Sock/GetOption(sock: UInt64, level: Int32, name: Int32,
+                                     value: ptr<UInt8>, length: ptr<Int32>) : Int32
+
+@link(dll: "ws2_32", symbol: "ioctlsocket")
+extern func Win32/Net/Sock/Ioctl(sock: UInt64, command: UInt32, argument: ptr<UInt32>) : Int32
+
+@link(dll: "ws2_32", symbol: "select")
+extern func Win32/Net/Sock/Select(ignore: Int32, read/set: ptr<Win32/Net/FdSet>,
+                                  write/set: ptr<Win32/Net/FdSet>, except/set: ptr<Win32/Net/FdSet>,
+                                  timeout: ptr<Win32/Net/TimeVal>) : Int32
+
+@link(dll: "ws2_32", symbol: "getsockname")
+extern func Win32/Net/Sock/GetName(sock: UInt64, addr: ptr<Win32/Net/SockAddr>, length: ptr<Int32>) : Int32
+
+@link(dll: "ws2_32", symbol: "getpeername")
+extern func Win32/Net/Sock/GetPeerName(sock: UInt64, addr: ptr<Win32/Net/SockAddr>, length: ptr<Int32>) : Int32
+
+@link(dll: "ws2_32", symbol: "inet_pton")
+extern func Win32/Net/Inet/Pton(family: Int32, text: ptr<UInt8>, address: ptr<UInt8>) : Int32
+
+@link(dll: "ws2_32", symbol: "inet_ntop")
+extern func Win32/Net/Inet/Ntop(family: Int32, address: ptr<UInt8>, text: ptr<UInt8>, length: UInt64) : ptr<UInt8>
+
+@link(dll: "ws2_32", symbol: "getaddrinfo")
+extern func Win32/Net/Addr/Info(name: ptr<UInt8>, service: ptr<UInt8>,
+                                hints: ptr<Win32/Net/AddrInfo>,
+                                result: ptr<ptr<Win32/Net/AddrInfo>>) : Int32
+
+@link(dll: "ws2_32", symbol: "freeaddrinfo")
+extern func Win32/Net/Addr/InfoFree(info: ptr<Win32/Net/AddrInfo>) : Void
+
+@link(dll: "ws2_32", symbol: "getnameinfo")
+extern func Win32/Net/Addr/NameInfo(addr: ptr<Win32/Net/SockAddr>, addr/length: Int32,
+                                    host: ptr<UInt8>, host/length: UInt32,
+                                    service: ptr<UInt8>, service/length: UInt32,
+                                    flags: Int32) : Int32
+
+@link(dll: "ws2_32", symbol: "WSAIoctl")
+extern func Win32/Net/Wsa/Control(sock: UInt64, code: UInt32,
+                                  in/buffer: ptr<UInt8>, in/size: UInt32,
+                                  out/buffer: ptr<UInt8>, out/size: UInt32,
+                                  returned: ptr<UInt32>, overlapped: ptr<Void>,
+                                  completion: ptr<Void>) : Int32
+
+// ---------------------------------------------------------------------------
+// Byte order.  Winsock's htons/ntohs/htonl/ntohl are plain byte swaps for the
+// values this library accepts, so they are implemented directly instead of
+// being imported; the behaviour is identical on little-endian x64.
+// ---------------------------------------------------------------------------
+
+func Win32/Net/Inet/HostToNet16(value: UInt16) : UInt16 {
+    let wide: UInt32 = value as UInt32
+    return (((wide & 0xFF) << 8) | ((wide >> 8) & 0xFF)) as UInt16
+}
+
+func Win32/Net/Inet/NetToHost16(value: UInt16) : UInt16 {
+    return Win32/Net/Inet/HostToNet16(value)
+}
+
+func Win32/Net/Inet/HostToNet32(value: UInt32) : UInt32 {
+    let b0: UInt32 = (value & 0xFF) << 24
+    let b1: UInt32 = (value & 0xFF00) << 8
+    let b2: UInt32 = (value >> 8) & 0xFF00
+    let b3: UInt32 = (value >> 24) & 0xFF
+    return b0 | b1 | b2 | b3
+}
+
+func Win32/Net/Inet/NetToHost32(value: UInt32) : UInt32 {
+    return Win32/Net/Inet/HostToNet32(value)
+}
+
+// ---------------------------------------------------------------------------
+// Address initialisers.  All ports are host order; the helpers convert to the
+// network order the Win32 structures store.
+// ---------------------------------------------------------------------------
+
+func Win32/Net/Addr/In/zero(target: ptr<Win32/Net/Addr/In>) : Void {
+    target\family = Win32/Net/AF/INET as UInt16
+    target\port = 0
+    target\address = 0
+    var i: UInt64 = 0
+    while i < 8 {
+        target\zero[i] = 0
+        i = i + 1
+    }
+}
+
+func Win32/Net/Addr/In/set(target: ptr<Win32/Net/Addr/In>, address: UInt32, port: UInt16) : Void {
+    Win32/Net/Addr/In/zero(target)
+    target\address = address
+    target\port = Win32/Net/Inet/HostToNet16(port)
+}
+
+func Win32/Net/Addr/In/set/text(target: ptr<Win32/Net/Addr/In>, text: ptr<UInt8>, port: UInt16) : Bool {
+    Win32/Net/Addr/In/zero(target)
+    if Win32/Net/Inet/Pton(Win32/Net/AF/INET, text, cast<ptr<UInt8>>(target) + 4) != 1 {
+        return false
+    }
+    target\port = Win32/Net/Inet/HostToNet16(port)
+    return true
+}
+
+func Win32/Net/Addr/In/loopback(target: ptr<Win32/Net/Addr/In>, port: UInt16) : Void {
+    Win32/Net/Addr/In/set(target, Win32/Net/ADDR/LOOPBACK, port)
+}
+
+func Win32/Net/Addr/In/any(target: ptr<Win32/Net/Addr/In>, port: UInt16) : Void {
+    Win32/Net/Addr/In/set(target, Win32/Net/ADDR/ANY, port)
+}
+
+func Win32/Net/Addr/In/port/target(source: ptr<Win32/Net/Addr/In>) : UInt16 {
+    return Win32/Net/Inet/NetToHost16(source\port)
+}
+
+func Win32/Net/Addr/In6/zero(target: ptr<Win32/Net/Addr/In6>) : Void {
+    target\family = Win32/Net/AF/INET6 as UInt16
+    target\port = 0
+    target\flow/info = 0
+    target\scope/id = 0
+    var i: UInt64 = 0
+    while i < 16 {
+        target\address[i] = 0
+        i = i + 1
+    }
+}
+
+func Win32/Net/Addr/In6/set/text(target: ptr<Win32/Net/Addr/In6>, text: ptr<UInt8>, port: UInt16) : Bool {
+    Win32/Net/Addr/In6/zero(target)
+    if Win32/Net/Inet/Pton(Win32/Net/AF/INET6, text, &target\address[0]) != 1 {
+        return false
+    }
+    target\port = Win32/Net/Inet/HostToNet16(port)
+    return true
+}
+
+func Win32/Net/Addr/In6/loopback(target: ptr<Win32/Net/Addr/In6>, port: UInt16) : Void {
+    Win32/Net/Addr/In6/zero(target)
+    target\address[15] = 1
+    target\port = Win32/Net/Inet/HostToNet16(port)
+}
+
+func Win32/Net/AddrInfo/zero(target: ptr<Win32/Net/AddrInfo>) : Void {
+    target\flags = 0
+    target\family = 0
+    target\socktype = 0
+    target\protocolr = 0
+    target\addr/len = 0
+    target\canon/name = nil
+    target\addr = nil
+    target\next = nil
+}
+
+func Win32/Net/WsaData/zero(target: ptr<Win32/Net/WsaData>) : Void {
+    target\version = 0
+    target\high/version = 0
+    target\max/sockets = 0
+    target\max/udp/dg = 0
+    target\vendor/info = nil
+    target\description[0] = 0
+    target\system/status[0] = 0
+}
+
+// ---------------------------------------------------------------------------
+// Process lifetime.
+// ---------------------------------------------------------------------------
+
+// Request Winsock 2.2 and keep the WSADATA in the caller's storage.  A process
+// must call this once before any other helper in this module.
+func Win32/Net/startup() : Bool {
+    var data: Win32/Net/WsaData
+    Win32/Net/WsaData/zero(&data)
+    return Win32/Net/Wsa/Startup(0x0202, &data) == 0
+}
+
+func Win32/Net/startup/with(version: UInt16, data: ptr<Win32/Net/WsaData>) : Bool {
+    return Win32/Net/Wsa/Startup(version, data) == 0
+}
+
+func Win32/Net/cleanup() : Bool {
+    return Win32/Net/Wsa/Cleanup() == 0
+}
+
+func Win32/Net/last/error() : Int32 {
+    return Win32/Net/Wsa/GetLastError()
+}
+
+func Win32/Net/set/last/error(code: Int32) : Void {
+    Win32/Net/Wsa/SetLastError(code)
+}
+
+// ---------------------------------------------------------------------------
+// Socket lifecycle helpers.
+// ---------------------------------------------------------------------------
+
+func Win32/Net/socket(af: Int32, kind: Int32, protocolr: Int32, out: ptr<UInt64>) : Bool {
+    let created: UInt64 = Win32/Net/Sock/Create(af, kind, protocolr)
+    if created == Win32/Net/INVALID/SOCKET {
+        return false
+    }
+    out[0] = created
+    return true
+}
+
+func Win32/Net/bind(sock: UInt64, addr: ptr<Win32/Net/Addr/In>) : Bool {
+    return Win32/Net/Sock/Bind(sock, cast<ptr<Win32/Net/SockAddr>>(addr), 16) == 0
+}
+
+func Win32/Net/bind/any(sock: UInt64, port: UInt16) : Bool {
+    var addr: Win32/Net/Addr/In
+    Win32/Net/Addr/In/any(&addr, port)
+    return Win32/Net/bind(sock, &addr)
+}
+
+func Win32/Net/listen(sock: UInt64, backlog: Int32) : Bool {
+    return Win32/Net/Sock/Listen(sock, backlog) == 0
+}
+
+func Win32/Net/accept(sock: UInt64, out: ptr<UInt64>) : Bool {
+    return Win32/Net/accept/from(sock, out, nil, nil)
+}
+
+func Win32/Net/accept/from(sock: UInt64, out: ptr<UInt64>, addr: ptr<Win32/Net/Addr/In>, length: ptr<Int32>) : Bool {
+    let accepted: UInt64 = Win32/Net/Sock/Accept(sock,
+                                                cast<ptr<Win32/Net/SockAddr>>(addr),
+                                                length)
+    if accepted == Win32/Net/INVALID/SOCKET {
+        return false
+    }
+    out[0] = accepted
+    return true
+}
+
+func Win32/Net/connect(sock: UInt64, addr: ptr<Win32/Net/Addr/In>) : Bool {
+    return Win32/Net/Sock/Connect(sock, cast<ptr<Win32/Net/SockAddr>>(addr), 16) == 0
+}
+
+func Win32/Net/send(sock: UInt64, data: ptr<UInt8>, length: Int32) : Int32 {
+    return Win32/Net/Sock/Send(sock, data, length, 0)
+}
+
+func Win32/Net/recv(sock: UInt64, data: ptr<UInt8>, length: Int32) : Int32 {
+    return Win32/Net/Sock/Recv(sock, data, length, 0)
+}
+
+// Send every byte or report the first error.  Returns the number of bytes sent
+// (equal to `length` on success) or -1.
+func Win32/Net/send/all(sock: UInt64, data: ptr<UInt8>, length: Int32) : Int32 {
+    var sent: Int32 = 0
+    while sent < length {
+        let chunk: Int32 = Win32/Net/Sock/Send(sock, cast<ptr<UInt8>>(cast<UInt64>(data) + sent as UInt64), length - sent, 0)
+        if chunk <= 0 {
+            return -1
+        }
+        sent = sent + chunk
+    }
+    return sent
+}
+
+// Receive exactly `length` bytes.  Returns `length` on success or -1 when the
+// peer closes early or the call fails.
+func Win32/Net/recv/all(sock: UInt64, data: ptr<UInt8>, length: Int32) : Int32 {
+    var got: Int32 = 0
+    while got < length {
+        let chunk: Int32 = Win32/Net/Sock/Recv(sock, cast<ptr<UInt8>>(cast<UInt64>(data) + got as UInt64), length - got, 0)
+        if chunk <= 0 {
+            return -1
+        }
+        got = got + chunk
+    }
+    return got
+}
+
+func Win32/Net/shutdown(sock: UInt64, how: Int32) : Bool {
+    return Win32/Net/Sock/Shutdown(sock, how) == 0
+}
+
+func Win32/Net/close(sock: UInt64) : Bool {
+    if sock == Win32/Net/INVALID/SOCKET {
+        return true
+    }
+    return Win32/Net/Sock/Close(sock) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Options and blocking mode.
+// ---------------------------------------------------------------------------
+
+func Win32/Net/set/reuse/address(sock: UInt64, enabled: Bool) : Bool {
+    var value: UInt32 = 0
+    if enabled {
+        value = 1
+    }
+    return Win32/Net/Sock/SetOption(sock, Win32/Net/SOL/SOCKET, Win32/Net/SO/REUSEADDR,
+                                    cast<ptr<UInt8>>(&value), 4) == 0
+}
+
+func Win32/Net/set/receive/timeout(sock: UInt64, milliseconds: UInt32) : Bool {
+    var value: UInt32 = milliseconds
+    return Win32/Net/Sock/SetOption(sock, Win32/Net/SOL/SOCKET, Win32/Net/SO/RCVTIMEO,
+                                    cast<ptr<UInt8>>(&value), 4) == 0
+}
+
+func Win32/Net/set/send/timeout(sock: UInt64, milliseconds: UInt32) : Bool {
+    var value: UInt32 = milliseconds
+    return Win32/Net/Sock/SetOption(sock, Win32/Net/SOL/SOCKET, Win32/Net/SO/SNDTIMEO,
+                                    cast<ptr<UInt8>>(&value), 4) == 0
+}
+
+func Win32/Net/set/blocking(sock: UInt64, blocking: Bool) : Bool {
+    var mode: UInt32 = 1
+    if blocking {
+        mode = 0
+    }
+    return Win32/Net/Sock/Ioctl(sock, Win32/Net/FIONBIO, &mode) == 0
+}
+
+func Win32/Net/pending(sock: UInt64, out: ptr<UInt32>) : Bool {
+    return Win32/Net/Sock/Ioctl(sock, Win32/Net/FIONREAD, out) == 0
+}
+
+// ---------------------------------------------------------------------------
+// FD_SET / select.
+// ---------------------------------------------------------------------------
+
+func Win32/Net/FdSet/zero(target: ptr<Win32/Net/FdSet>) : Void {
+    target\count = 0
+    var i: UInt64 = 0
+    while i < 64 {
+        target\array[i] = 0
+        i = i + 1
+    }
+}
+
+func Win32/Net/FdSet/add(target: ptr<Win32/Net/FdSet>, sock: UInt64) : Bool {
+    if target\count >= 64 {
+        return false
+    }
+    target\array[target\count as UInt64] = sock
+    target\count = target\count + 1
+    return true
+}
+
+func Win32/Net/FdSet/has(target: ptr<Win32/Net/FdSet>, sock: UInt64) : Bool {
+    var i: UInt64 = 0
+    let total: UInt64 = target\count as UInt64
+    while i < total {
+        if target\array[i] == sock {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Wait until one of the sockets is readable.  `timeout/ms` is a whole
+// millisecond budget; negative means "block forever".  Returns 1 when ready,
+// 0 on timeout and -1 on error.
+func Win32/Net/wait/readable(sock: UInt64, timeout/ms: Int32) : Int32 {
+    var set: Win32/Net/FdSet
+    Win32/Net/FdSet/zero(&set)
+    if !Win32/Net/FdSet/add(&set, sock) {
+        return -1
+    }
+    if timeout/ms < 0 {
+        return Win32/Net/Sock/Select(0, &set, nil, nil, nil) as Int32
+    }
+    var budget: Win32/Net/TimeVal
+    budget\seconds = timeout/ms ÷ 1000
+    budget\microseconds = (timeout/ms % 1000) * 1000
+    return Win32/Net/Sock/Select(0, &set, nil, nil, &budget) as Int32
+}
+
+// ---------------------------------------------------------------------------
+// Names and addresses.
+// ---------------------------------------------------------------------------
+
+func Win32/Net/resolve(host: ptr<UInt8>, port: UInt16,
+                       addresses: ptr<Win32/Net/Addr/In>, capacity: UInt32,
+                       count: ptr<UInt32>) : Bool {
+    count[0] = 0
+    var hints: Win32/Net/AddrInfo
+    Win32/Net/AddrInfo/zero(&hints)
+    hints\family = Win32/Net/AF/INET
+    hints\socktype = Win32/Net/SOCK/STREAM
+    hints\protocolr = Win32/Net/IPPROTO/TCP
+    var result: ptr<Win32/Net/AddrInfo> = nil
+    if Win32/Net/Addr/Info(host, nil, &hints, &result) != 0 {
+        return false
+    }
+    var node: ptr<Win32/Net/AddrInfo> = result
+    var used: UInt32 = 0
+    while node != nil && used < capacity {
+        let raw: ptr<Win32/Net/Addr/In> = cast<ptr<Win32/Net/Addr/In>>(node\addr)
+        if raw != nil && raw\family == Win32/Net/AF/INET as UInt16 {
+            let slot: ptr<Win32/Net/Addr/In> = cast<ptr<Win32/Net/Addr/In>>(cast<UInt64>(addresses) + (used as UInt64) * 16)
+            Win32/Net/Addr/In/set(slot, raw\address, Win32/Net/Inet/NetToHost16(raw\port))
+            slot\port = Win32/Net/Inet/HostToNet16(port)
+            used = used + 1
+        }
+        node = node\next
+    }
+    Win32/Net/Addr/InfoFree(result)
+    count[0] = used
+    return used > 0
+}
+
+func Win32/Net/resolve/6(host: ptr<UInt8>, port: UInt16,
+                         addresses: ptr<Win32/Net/Addr/In6>, capacity: UInt32,
+                         count: ptr<UInt32>) : Bool {
+    count[0] = 0
+    var hints: Win32/Net/AddrInfo
+    Win32/Net/AddrInfo/zero(&hints)
+    hints\family = Win32/Net/AF/INET6
+    hints\socktype = Win32/Net/SOCK/STREAM
+    hints\protocolr = Win32/Net/IPPROTO/TCP
+    var result: ptr<Win32/Net/AddrInfo> = nil
+    if Win32/Net/Addr/Info(host, nil, &hints, &result) != 0 {
+        return false
+    }
+    var node: ptr<Win32/Net/AddrInfo> = result
+    var used: UInt32 = 0
+    while node != nil && used < capacity {
+        let raw: ptr<Win32/Net/Addr/In6> = cast<ptr<Win32/Net/Addr/In6>>(node\addr)
+        if raw != nil && raw\family == Win32/Net/AF/INET6 as UInt16 {
+            let slot: ptr<Win32/Net/Addr/In6> = cast<ptr<Win32/Net/Addr/In6>>(cast<UInt64>(addresses) + (used as UInt64) * 28)
+            Win32/Net/Addr/In6/zero(slot)
+            var i: UInt64 = 0
+            while i < 16 {
+                slot\address[i] = raw\address[i]
+                i = i + 1
+            }
+            slot\scope/id = raw\scope/id
+            slot\port = Win32/Net/Inet/HostToNet16(port)
+            used = used + 1
+        }
+        node = node\next
+    }
+    Win32/Net/Addr/InfoFree(result)
+    count[0] = used
+    return used > 0
+}
+
+// Copy the socket's local address (the usual way to learn the port after
+// binding to port 0).
+func Win32/Net/local/address(sock: UInt64, addr: ptr<Win32/Net/Addr/In>) : Bool {
+    var length: Int32 = 16
+    return Win32/Net/Sock/GetName(sock, cast<ptr<Win32/Net/SockAddr>>(addr), &length) == 0
+}
+
+func Win32/Net/peer/address(sock: UInt64, addr: ptr<Win32/Net/Addr/In>) : Bool {
+    var length: Int32 = 16
+    return Win32/Net/Sock/GetPeerName(sock, cast<ptr<Win32/Net/SockAddr>>(addr), &length) == 0
+}
+
+// Present a dotted IPv4 address in `text` (NUL terminated).  Returns false when
+// the buffer cannot hold the text or inet_ntop fails.
+func Win32/Net/text/address(source: ptr<Win32/Net/Addr/In>, text: ptr<UInt8>, capacity: UInt64) : Bool {
+    let written: ptr<UInt8> = Win32/Net/Inet/Ntop(Win32/Net/AF/INET,
+                                                  cast<ptr<UInt8>>(&source\address),
+                                                  text, capacity)
+    return written != nil
+}
+
+func Win32/Net/text/address/6(source: ptr<Win32/Net/Addr/In6>, text: ptr<UInt8>, capacity: UInt64) : Bool {
+    let written: ptr<UInt8> = Win32/Net/Inet/Ntop(Win32/Net/AF/INET6,
+                                                  &source\address[0], text, capacity)
+    return written != nil
+}
+
+// Reverse lookup: write the numeric host name of `source` into `text`.
+func Win32/Net/text/host(source: ptr<Win32/Net/Addr/In>, text: ptr<UInt8>, capacity: UInt32) : Bool {
+    return Win32/Net/Addr/NameInfo(cast<ptr<Win32/Net/SockAddr>>(source), 16,
+                                   text, capacity, nil, 0, 4) == 0
+}
+
+// ---------------------------------------------------------------------------
+// WSAIoctl.  Only the two codes this library uses are given names; callers may
+// pass any documented control code to Win32/Net/Wsa/Control directly.
+// ---------------------------------------------------------------------------
+
+let Win32/Net/IOC/VENDOR: UInt32 = 0x4004667F
+let Win32/Net/IOC/TCP/INFO: UInt32 = 0x20000004
+
+func Win32/Net/bytes/available(sock: UInt64, out: ptr<UInt32>) : Bool {
+    var returned: UInt32 = 0
+    return Win32/Net/Wsa/Control(sock, Win32/Net/FIONREAD, nil, 0,
+                                 cast<ptr<UInt8>>(out), 4, &returned, nil, nil) == 0
+}

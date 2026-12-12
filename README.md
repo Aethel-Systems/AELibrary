@@ -37,6 +37,8 @@ AELibrary/
 ├── Library.aecf                  # package manifest: targets/runtime/ABI/format
 ├── Core/                         # PortableCore: memory/string/error/collections
 ├── Darwin/                       # macOS native runtime + IO/memory surface
+│   └── System/                   # Mach/BSD/libSystem: files, mmap, sockets, threads, locks,
+│                                 #   time, sysctl, process, dyld
 ├── Linux/                        # Linux contract constants (small by design)
 ├── ABI/                          # .aecb ABI profiles (Darwin/Linux)
 ├── Formats/                      # .aecb binary blueprints (ELF arm64 today)
@@ -45,13 +47,21 @@ AELibrary/
 │   ├── Platform/                 # UEFI System Table, Boot/Runtime Services adaptation
 │   └── examples/                 # UEFI GUI dashboard application examples and QEMU launch scripts
 │
-├── Windows/                      # Windows desktop environment related libraries
+├── Windows/                      # Windows x64 native libraries (no CRT, no POSIX)
+│   ├── ABI/                      # One .aecb contract per Win32 DLL: real PE IAT imports
+│   ├── NT/                       # NT native layer: files, directories, sections, registry,
+│   │                             #   sync objects, threads, processes, tokens, IOCP, pipes,
+│   │                             #   devices, system information, loader (NTSTATUS semantics)
+│   ├── Win32/                    # Typed Win32 layer: kernel32, advapi32, user32, gdi32,
+│   │                             #   ws2_32, bcrypt, dnsapi, iphlpapi, shell32, ole32, dwmapi
 │   ├── Core/GUI/                 # Aura & Flux declarative lightweight GUI framework
-│   ├── Core/IO/                  # Contains low-level interfaces for files, asynchronous I/O, networking (AFD/Sockets), processes, etc.
+│   ├── Core/IO/                  # Legacy-compatible names, rewritten over the NT/Win32 layers
 │   ├── Core/Math/                # Software math library
-│   └── examples/                 # Integration verification examples for file system, memory, and text processing
+│   ├── examples/                 # Runnable integration programs
+│   └── tests/                    # Real-machine tests (run by tests/run_all.sh --windows)
 │
 ├── LICENSE
+├── tests/                        # macOS local + Windows real-machine matrix
 └── README.md
 ```
 

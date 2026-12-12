@@ -1,0 +1,12 @@
+ok system time round trip
+ok iso8601
+ok unix conversion
+ok unix now
+ok iso8601 now
+ok local round trip
+ok local time
+ok time zone
+ok performance counter
+ok precise time
+ok timer period
+RESULT: PASS

@@ -1,0 +1,657 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/File - NT native file objects.
+//
+// Every call goes to ntdll (NtCreateFile / NtReadFile / NtWriteFile /
+// NtQueryInformationFile / NtSetInformationFile / NtFlushBuffersFile) through
+// the real PE import table; there is no kernel32 or CRT layer underneath.
+//
+// Path handling: the public byte entry points take a UTF-8 DOS path and hand it
+// to the RTL converter, so `C:/dir/file`, `C:\dir\file`, drive relative names,
+// UNC shares and `\\?\` prefixes all behave exactly as the loader does.  The
+// converted NT path is an RTL allocation and is always released before return.
+// Callers that already own a wide path can use the `.../Wide` entry points, and
+// callers that own a ready UNICODE_STRING can use `Nt/File/Open/Nt`.
+//
+// Positions: a synchronous handle keeps a current byte offset, so Read/Write
+// with a nil offset use (and advance) it.  Passing an explicit offset performs
+// the transfer at that offset and leaves the current offset alone.  Async
+// handles (opened without FILE_SYNCHRONOUS_IO_NONALERT) must supply an event
+// and an explicit offset; the call then reports STATUS_PENDING and the caller
+// waits on the event before reading the IoStatusBlock.
+//
+// Every primitive returns NTSTATUS; `Nt/File/Close` is the only Bool here.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\Path
+import CORE\NT\Heap
+
+use "../ABI/ntdll.aecb"
+
+// Longest DOS path (in UTF-16 units) the UTF-8 entry points convert.  The RTL
+// converter fails closed above this, so a longer name is a clean NAME_TOO_LONG
+// instead of a truncated path.
+let Nt/File/Path/Units: UInt64 = 1024
+let Nt/File/Path/Max/Bytes: UInt64 = 2048
+
+// STATUS_NAME_TOO_LONG.
+let Nt/File/Status/Name/Too/Long: UInt32 = 0xC0000106
+
+// Sizes of the fixed information records (byte exact, x64).
+let Nt/File/Standard/Size: UInt32 = 24
+let Nt/File/Basic/Size: UInt32 = 40
+let Nt/File/Position/Size: UInt32 = 8
+let Nt/File/Disposition/Size: UInt32 = 1
+let Nt/File/End/Of/File/Size: UInt32 = 8
+let Nt/File/Network/Open/Size: UInt32 = 56
+let Nt/File/Attribute/Tag/Size: UInt32 = 8
+
+// FILE_RENAME_INFORMATION / FILE_LINK_INFORMATION put the variable length name
+// at byte 20 (BOOLEAN + 7 pad + RootDirectory + FileNameLength).
+let Nt/File/Name/Offset: UInt32 = 20
+let Nt/File/Name/Record/Size: UInt64 = 2080
+
+// Seek methods.
+let Nt/File/Seek/Set: UInt32 = 0
+let Nt/File/Seek/Current: UInt32 = 1
+let Nt/File/Seek/End: UInt32 = 2
+
+@link(dll: \ntdll, symbol: "NtCreateFile")
+extern func Nt/File/Io/Create(handle: ptr<UInt64>, desired/access: UInt32, oa: ptr<Nt/ObjectAttributes>, ios: ptr<Nt/IoStatusBlock>, alloc: ptr<Int64>, attrs: UInt32, share: UInt32, disposition: UInt32, options: UInt32, ea: ptr<Void>, ea/len: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtReadFile")
+extern func Nt/File/Io/Read(handle: UInt64, event: UInt64, apc: ptr<Void>, apc/context: ptr<Void>, ios: ptr<Nt/IoStatusBlock>, buffer: ptr<UInt8>, length: UInt32, offset: ptr<Int64>, key: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtWriteFile")
+extern func Nt/File/Io/Write(handle: UInt64, event: UInt64, apc: ptr<Void>, apc/context: ptr<Void>, ios: ptr<Nt/IoStatusBlock>, buffer: ptr<UInt8>, length: UInt32, offset: ptr<Int64>, key: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueryInformationFile")
+extern func Nt/File/Io/Query(handle: UInt64, ios: ptr<Nt/IoStatusBlock>, buffer: ptr<Void>, length: UInt32, info/class: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSetInformationFile")
+extern func Nt/File/Io/Set(handle: UInt64, ios: ptr<Nt/IoStatusBlock>, buffer: ptr<Void>, length: UInt32, info/class: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtFlushBuffersFile")
+extern func Nt/File/Io/Flush(handle: UInt64, ios: ptr<Nt/IoStatusBlock>) : UInt32
+
+// ---------------------------------------------------------------------------
+// Path conversion helpers.
+// ---------------------------------------------------------------------------
+
+// UTF-8 DOS path -> NT path (RTL allocation owned by `nt`, free with Path/free).
+func Nt/File/Path/Utf8(path: ptr<UInt8>, nt: ptr<Nt/UnicodeString>) : Bool {
+    if path == nil {
+        return false
+    }
+    if path[0] == 0 {
+        return false
+    }
+    var scratch: [1024]UInt16
+    return Nt/Path/utf8/to/nt(path, &scratch[0], Nt/File/Path/Units, nt)
+}
+
+// Already wide DOS path -> NT path.
+func Nt/File/Path/Wide(path: ptr<UInt16>, nt: ptr<Nt/UnicodeString>) : Bool {
+    if path == nil {
+        return false
+    }
+    if path[0] == 0 {
+        return false
+    }
+    return Nt/Path/dos/to/nt(path, nt)
+}
+
+// Byte address `offset` bytes past `buffer` (Aethelium pointer arithmetic is
+// byte addressed, spelled out here so the intent is explicit).
+func Nt/File/Bytes/at(buffer: ptr<UInt8>, offset: UInt64) : ptr<UInt8> {
+    return cast<ptr<UInt8>>((buffer as UInt64) + offset)
+}
+
+// ---------------------------------------------------------------------------
+// Open / create.
+// ---------------------------------------------------------------------------
+
+// The single NtCreateFile call site.  `name` must already be an NT path.
+func Nt/File/Open/Core(name: ptr<Nt/UnicodeString>, desired/access: UInt32, share: UInt32, disposition: UInt32, options: UInt32, attrs: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    if name == nil || handle/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    handle/out[0] = 0
+    var oa: Nt/ObjectAttributes
+    Nt/ObjectAttributes/init(&oa, name, Nt/Object/Case/Insensitive, 0)
+    var ios: Nt/IoStatusBlock
+    Nt/IoStatusBlock/clear(&ios)
+    var handle: UInt64 = 0
+    let status: UInt32 = Nt/File/Io/Create(&handle, desired/access, &oa, &ios, nil, attrs, share, disposition, options, nil, 0)
+    if !Nt/Succeeded(status) {
+        return status
+    }
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    handle/out[0] = handle
+    return status
+}
+
+// Open an object by its ready NT name.
+func Nt/File/Open/Nt(name: ptr<Nt/UnicodeString>, desired/access: UInt32, share: UInt32, disposition: UInt32, options: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    return Nt/File/Open/Core(name, desired/access, share, disposition, options, 0, handle/out)
+}
+
+// Open by UTF-8 DOS path with explicit create attributes (attributes apply only
+// when the target is created).
+func Nt/File/Open/Ex(path: ptr<UInt8>, desired/access: UInt32, share: UInt32, disposition: UInt32, options: UInt32, attrs: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    if handle/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    handle/out[0] = 0
+    var name: Nt/UnicodeString
+    if !Nt/File/Path/Utf8(path, &name) {
+        return Nt/File/Status/Name/Too/Long
+    }
+    let status: UInt32 = Nt/File/Open/Core(&name, desired/access, share, disposition, options, attrs, handle/out)
+    Nt/Path/free(&name)
+    return status
+}
+
+// Open by UTF-8 DOS path.
+func Nt/File/Open(path: ptr<UInt8>, desired/access: UInt32, share: UInt32, disposition: UInt32, options: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    return Nt/File/Open/Ex(path, desired/access, share, disposition, options, 0, handle/out)
+}
+
+// Open by already wide DOS path.
+func Nt/File/Open/Wide(path: ptr<UInt16>, desired/access: UInt32, share: UInt32, disposition: UInt32, options: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    if handle/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    handle/out[0] = 0
+    var name: Nt/UnicodeString
+    if !Nt/File/Path/Wide(path, &name) {
+        return Nt/File/Status/Name/Too/Long
+    }
+    let status: UInt32 = Nt/File/Open/Core(&name, desired/access, share, disposition, options, 0, handle/out)
+    Nt/Path/free(&name)
+    return status
+}
+
+// Convenience: open an existing file for reading at its current offset.
+func Nt/File/Open/Read(path: ptr<UInt8>, handle/out: ptr<UInt64>) : UInt32 {
+    return Nt/File/Open(path, Nt/Access/File/Generic/Read, Nt/Share/All, Nt/Disposition/Open, Nt/File/Option/Sync/Non/Alert | Nt/File/Option/Non/Directory, handle/out)
+}
+
+// Convenience: create or truncate a file for writing at its current offset.
+func Nt/File/Create/Write(path: ptr<UInt8>, handle/out: ptr<UInt64>) : UInt32 {
+    return Nt/File/Open(path, Nt/Access/File/Generic/Write, Nt/Share/All, Nt/Disposition/Overwrite/If, Nt/File/Option/Sync/Non/Alert | Nt/File/Option/Non/Directory, handle/out)
+}
+
+// Convenience: open a file that is deleted when the last handle closes.
+// FILE_DELETE_ON_CLOSE requires DELETE access, so it is always added here and a
+// caller that may not delete the file gets a clean access denied.
+func Nt/File/Temporary(path: ptr<UInt8>, desired/access: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    return Nt/File/Open(path, desired/access | Nt/Access/Delete, Nt/Share/All, Nt/Disposition/Overwrite/If, Nt/File/Option/Sync/Non/Alert | Nt/File/Option/Non/Directory | Nt/File/Option/Delete/On/Close, handle/out)
+}
+
+// Close a handle.  Bool because closing is a resource release, not an I/O step.
+func Nt/File/Close(handle: UInt64) : Bool {
+    return Nt/Runtime/close(handle)
+}
+
+// ---------------------------------------------------------------------------
+// Information records (used by this module and by NT/Info).
+// ---------------------------------------------------------------------------
+
+func Nt/File/Query/Info(handle: UInt64, buffer: ptr<Void>, length: UInt32, info/class: UInt32, bytes/out: ptr<UInt64>) : UInt32 {
+    if handle == 0 || buffer == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    var ios: Nt/IoStatusBlock
+    Nt/IoStatusBlock/clear(&ios)
+    let status: UInt32 = Nt/File/Io/Query(handle, &ios, buffer, length, info/class)
+    if bytes/out != nil {
+        if Nt/Succeeded(status) {
+            bytes/out[0] = ios\information
+        } else {
+            bytes/out[0] = 0
+        }
+    }
+    return status
+}
+
+func Nt/File/Set/Info(handle: UInt64, buffer: ptr<Void>, length: UInt32, info/class: UInt32) : UInt32 {
+    if handle == 0 || buffer == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    var ios: Nt/IoStatusBlock
+    Nt/IoStatusBlock/clear(&ios)
+    return Nt/File/Io/Set(handle, &ios, buffer, length, info/class)
+}
+
+// ---------------------------------------------------------------------------
+// Read / write.
+// ---------------------------------------------------------------------------
+
+// Read at `offset` (nil = current file position) on a synchronous handle.
+func Nt/File/Read(handle: UInt64, buffer: ptr<UInt8>, length: UInt32, offset: ptr<Int64>, bytes/out: ptr<UInt64>) : UInt32 {
+    if bytes/out != nil {
+        bytes/out[0] = 0
+    }
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    if length != 0 {
+        if buffer == nil {
+            return Nt/Status/Invalid/Parameter
+        }
+    }
+    var ios: Nt/IoStatusBlock
+    Nt/IoStatusBlock/clear(&ios)
+    let status: UInt32 = Nt/File/Io/Read(handle, 0, nil, nil, &ios, buffer, length, offset, nil)
+    if !Nt/Succeeded(status) {
+        return status
+    }
+    if bytes/out != nil {
+        bytes/out[0] = ios\information
+    }
+    return status
+}
+
+func Nt/File/Write(handle: UInt64, buffer: ptr<UInt8>, length: UInt32, offset: ptr<Int64>, bytes/out: ptr<UInt64>) : UInt32 {
+    if bytes/out != nil {
+        bytes/out[0] = 0
+    }
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    if length != 0 {
+        if buffer == nil {
+            return Nt/Status/Invalid/Parameter
+        }
+    }
+    var ios: Nt/IoStatusBlock
+    Nt/IoStatusBlock/clear(&ios)
+    let status: UInt32 = Nt/File/Io/Write(handle, 0, nil, nil, &ios, buffer, length, offset, nil)
+    if !Nt/Succeeded(status) {
+        return status
+    }
+    if bytes/out != nil {
+        bytes/out[0] = ios\information
+    }
+    return status
+}
+
+func Nt/File/Read/At(handle: UInt64, buffer: ptr<UInt8>, length: UInt32, offset: Int64, bytes/out: ptr<UInt64>) : UInt32 {
+    var at: Int64 = offset
+    return Nt/File/Read(handle, buffer, length, &at, bytes/out)
+}
+
+func Nt/File/Write/At(handle: UInt64, buffer: ptr<UInt8>, length: UInt32, offset: Int64, bytes/out: ptr<UInt64>) : UInt32 {
+    var at: Int64 = offset
+    return Nt/File/Write(handle, buffer, length, &at, bytes/out)
+}
+
+// ---------------------------------------------------------------------------
+// Asynchronous transfers.
+//
+// The handle must have been opened WITHOUT FILE_SYNCHRONOUS_IO_NONALERT.  The
+// call returns STATUS_PENDING on success; the event is signalled when the I/O
+// completes, and `ios\status` / `ios\information` carry the result.
+// ---------------------------------------------------------------------------
+
+func Nt/File/Read/Async(handle: UInt64, event: UInt64, buffer: ptr<UInt8>, length: UInt32, offset: Int64, ios: ptr<Nt/IoStatusBlock>) : UInt32 {
+    if handle == 0 || ios == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    if length != 0 {
+        if buffer == nil {
+            return Nt/Status/Invalid/Parameter
+        }
+    }
+    Nt/IoStatusBlock/clear(ios)
+    var at: Int64 = offset
+    return Nt/File/Io/Read(handle, event, nil, nil, ios, buffer, length, &at, nil)
+}
+
+func Nt/File/Write/Async(handle: UInt64, event: UInt64, buffer: ptr<UInt8>, length: UInt32, offset: Int64, ios: ptr<Nt/IoStatusBlock>) : UInt32 {
+    if handle == 0 || ios == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    if length != 0 {
+        if buffer == nil {
+            return Nt/Status/Invalid/Parameter
+        }
+    }
+    Nt/IoStatusBlock/clear(ios)
+    var at: Int64 = offset
+    return Nt/File/Io/Write(handle, event, nil, nil, ios, buffer, length, &at, nil)
+}
+
+// Final status of an async transfer, once its event has signalled.
+func Nt/File/Async/Status(ios: ptr<Nt/IoStatusBlock>) : UInt32 {
+    if ios == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    return ios\status
+}
+
+// Bytes transferred by an async transfer, once its event has signalled.
+func Nt/File/Async/Bytes(ios: ptr<Nt/IoStatusBlock>) : UInt64 {
+    if ios == nil {
+        return 0
+    }
+    return ios\information
+}
+
+// ---------------------------------------------------------------------------
+// Position.
+// ---------------------------------------------------------------------------
+
+func Nt/File/Position(handle: UInt64, offset/out: ptr<Int64>) : UInt32 {
+    if offset/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    offset/out[0] = 0
+    var info: Nt/FilePositionInformation
+    let status: UInt32 = Nt/File/Query/Info(handle, cast<ptr<Void>>(&info), Nt/File/Position/Size, Nt/File/Info/Position, nil)
+    if Nt/Succeeded(status) {
+        offset/out[0] = info\current/byte/offset
+    }
+    return status
+}
+
+// method: 0 = absolute, 1 = relative to current, 2 = relative to end of file.
+func Nt/File/Seek(handle: UInt64, offset: Int64, method: UInt32) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    var target: Int64 = offset
+    if method == Nt/File/Seek/Current {
+        var current: Int64 = 0
+        let status: UInt32 = Nt/File/Position(handle, &current)
+        if !Nt/Succeeded(status) {
+            return status
+        }
+        target = current + offset
+    } else if method == Nt/File/Seek/End {
+        var standard: Nt/FileStandardInformation
+        let status: UInt32 = Nt/File/Query/Info(handle, cast<ptr<Void>>(&standard), Nt/File/Standard/Size, Nt/File/Info/Standard, nil)
+        if !Nt/Succeeded(status) {
+            return status
+        }
+        target = standard\end/of/file + offset
+    } else if method != Nt/File/Seek/Set {
+        return Nt/Status/Invalid/Parameter
+    }
+    if target < 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    var info: Nt/FilePositionInformation
+    info\current/byte/offset = target
+    return Nt/File/Set/Info(handle, cast<ptr<Void>>(&info), Nt/File/Position/Size, Nt/File/Info/Position)
+}
+
+// ---------------------------------------------------------------------------
+// Flush, delete, rename, link.
+// ---------------------------------------------------------------------------
+
+func Nt/File/Flush(handle: UInt64) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    var ios: Nt/IoStatusBlock
+    Nt/IoStatusBlock/clear(&ios)
+    return Nt/File/Io/Flush(handle, &ios)
+}
+
+// Mark the open file for deletion when its last handle closes.
+func Nt/File/Delete/Handle(handle: UInt64) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    var info: Nt/FileDispositionInformation
+    info\delete/file = 1
+    return Nt/File/Set/Info(handle, cast<ptr<Void>>(&info), Nt/File/Disposition/Size, Nt/File/Info/Disposition)
+}
+
+// Set or clear the delete disposition of an open handle.
+func Nt/File/Set/Disposition(handle: UInt64, delete: Bool) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    var info: Nt/FileDispositionInformation
+    info\delete/file = 0
+    if delete {
+        info\delete/file = 1
+    }
+    return Nt/File/Set/Info(handle, cast<ptr<Void>>(&info), Nt/File/Disposition/Size, Nt/File/Info/Disposition)
+}
+
+// Delete a file by path.  Opens with DELETE and marks the disposition, so a
+// sharing violation is reported instead of being hidden by a delete-on-close.
+func Nt/File/Delete(path: ptr<UInt8>) : UInt32 {
+    var handle: UInt64 = 0
+    // A synchronous handle requires SYNCHRONIZE in the access mask, otherwise
+    // NtCreateFile rejects the open with STATUS_INVALID_PARAMETER.
+    let status: UInt32 = Nt/File/Open(path, Nt/Access/Delete | Nt/Access/Synchronize, Nt/Share/All, Nt/Disposition/Open, Nt/File/Option/Sync/Non/Alert | Nt/File/Option/Non/Directory, &handle)
+    if !Nt/Succeeded(status) {
+        return status
+    }
+    let removed: UInt32 = Nt/File/Delete/Handle(handle)
+    let closed: Bool = Nt/Runtime/close(handle)
+    if Nt/Succeeded(removed) && !closed {
+        return Nt/Status/Invalid/Handle
+    }
+    return removed
+}
+
+// Build FILE_RENAME_INFORMATION / FILE_LINK_INFORMATION and apply it to `handle`.
+// `target` is a ready NT path.  The record lives on the stack: the largest name
+// this module converts is 2048 bytes, so 2080 bytes always suffice.
+func Nt/File/Set/Name(handle: UInt64, target: ptr<Nt/UnicodeString>, replace: Bool, info/class: UInt32) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    if target == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    if target\buffer == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    let name/bytes: UInt64 = target\length as UInt64
+    if name/bytes == 0 || name/bytes > Nt/File/Path/Max/Bytes {
+        return Nt/File/Status/Name/Too/Long
+    }
+    var record: [2080]UInt8
+    Nt/Heap/clear(&record[0], Nt/File/Name/Record/Size)
+    let info: ptr<Nt/FileRenameInformation> = cast<ptr<Nt/FileRenameInformation>>(&record[0])
+    var flag: UInt8 = 0
+    if replace {
+        flag = 1
+    }
+    info\replace/if/exists = flag
+    info\root/directory = nil
+    info\name/length = name/bytes as UInt32
+    let source: ptr<UInt16> = target\buffer
+    let destination: ptr<UInt16> = &info\name[0]
+    var i: UInt64 = 0
+    while i < name/bytes ÷ 2 {
+        destination[i] = source[i]
+        i = i + 1
+    }
+    return Nt/File/Set/Info(handle, cast<ptr<Void>>(info), Nt/File/Name/Offset + (name/bytes as UInt32), info/class)
+}
+
+// Rename `path` to `new/path`.  `replace` allows overwriting the destination.
+func Nt/File/Rename(path: ptr<UInt8>, new/path: ptr<UInt8>, replace: Bool) : UInt32 {
+    var old/name: Nt/UnicodeString
+    var new/name: Nt/UnicodeString
+    if !Nt/File/Path/Utf8(path, &old/name) {
+        return Nt/File/Status/Name/Too/Long
+    }
+    if !Nt/File/Path/Utf8(new/path, &new/name) {
+        Nt/Path/free(&old/name)
+        return Nt/File/Status/Name/Too/Long
+    }
+    var handle: UInt64 = 0
+    let opened: UInt32 = Nt/File/Open/Nt(&old/name, Nt/Access/Delete | Nt/Access/Synchronize, Nt/Share/All, Nt/Disposition/Open, Nt/File/Option/Sync/Non/Alert | Nt/File/Option/Non/Directory, &handle)
+    Nt/Path/free(&old/name)
+    if !Nt/Succeeded(opened) {
+        Nt/Path/free(&new/name)
+        return opened
+    }
+    let status: UInt32 = Nt/File/Set/Name(handle, &new/name, replace, Nt/File/Info/Rename)
+    let closed: Bool = Nt/Runtime/close(handle)
+    Nt/Path/free(&new/name)
+    if Nt/Succeeded(status) && !closed {
+        return Nt/Status/Invalid/Handle
+    }
+    return status
+}
+
+// Create a hard link `target` pointing at the file at `path`.
+func Nt/File/Link(path: ptr<UInt8>, target: ptr<UInt8>) : UInt32 {
+    var old/name: Nt/UnicodeString
+    var new/name: Nt/UnicodeString
+    if !Nt/File/Path/Utf8(path, &old/name) {
+        return Nt/File/Status/Name/Too/Long
+    }
+    if !Nt/File/Path/Utf8(target, &new/name) {
+        Nt/Path/free(&old/name)
+        return Nt/File/Status/Name/Too/Long
+    }
+    var handle: UInt64 = 0
+    let opened: UInt32 = Nt/File/Open/Nt(&old/name, Nt/Access/Delete | Nt/Access/File/Write/Attributes | Nt/Access/Synchronize, Nt/Share/All, Nt/Disposition/Open, Nt/File/Option/Sync/Non/Alert | Nt/File/Option/Non/Directory, &handle)
+    Nt/Path/free(&old/name)
+    if !Nt/Succeeded(opened) {
+        Nt/Path/free(&new/name)
+        return opened
+    }
+    let status: UInt32 = Nt/File/Set/Name(handle, &new/name, false, Nt/File/Info/Link)
+    let closed: Bool = Nt/Runtime/close(handle)
+    Nt/Path/free(&new/name)
+    if Nt/Succeeded(status) && !closed {
+        return Nt/Status/Invalid/Handle
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Whole-file convenience operations.
+// ---------------------------------------------------------------------------
+
+// Read a whole file into `buffer`.  Reports BUFFER_OVERFLOW (after filling
+// `capacity` bytes) when the file is larger than the buffer, so a short read is
+// never mistaken for a complete one.
+func Nt/File/Read/All(path: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64, bytes/out: ptr<UInt64>) : UInt32 {
+    if bytes/out != nil {
+        bytes/out[0] = 0
+    }
+    if capacity != 0 {
+        if buffer == nil {
+            return Nt/Status/Invalid/Parameter
+        }
+    }
+    var handle: UInt64 = 0
+    let opened: UInt32 = Nt/File/Open/Read(path, &handle)
+    if !Nt/Succeeded(opened) {
+        return opened
+    }
+    var standard: Nt/FileStandardInformation
+    let queried: UInt32 = Nt/File/Query/Info(handle, cast<ptr<Void>>(&standard), Nt/File/Standard/Size, Nt/File/Info/Standard, nil)
+    if !Nt/Succeeded(queried) {
+        Nt/Runtime/close(handle)
+        return queried
+    }
+    let total/disk: UInt64 = standard\end/of/file as UInt64
+    var limit: UInt64 = capacity
+    var overflow: Bool = false
+    if total/disk > capacity {
+        limit = capacity
+        overflow = true
+    }
+    var total: UInt64 = 0
+    var status: UInt32 = Nt/Status/Success
+    while total < limit {
+        var room: UInt64 = limit - total
+        if room > 0x7FFFFFFF {
+            room = 0x7FFFFFFF
+        }
+        var got: UInt64 = 0
+        status = Nt/File/Read/At(handle, Nt/File/Bytes/at(buffer, total), room as UInt32, total as Int64, &got)
+        if status == Nt/Status/End/Of/File {
+            status = Nt/Status/Success
+            break
+        }
+        if !Nt/Succeeded(status) {
+            break
+        }
+        if got == 0 {
+            break
+        }
+        total = total + got
+    }
+    let closed: Bool = Nt/Runtime/close(handle)
+    if bytes/out != nil {
+        bytes/out[0] = total
+    }
+    if !Nt/Succeeded(status) {
+        return status
+    }
+    if !closed {
+        return Nt/Status/Invalid/Handle
+    }
+    if overflow {
+        return Nt/Status/Buffer/Overflow
+    }
+    return Nt/Status/Success
+}
+
+// Truncate/create `path` and write `length` bytes to it, flushing at the end.
+func Nt/File/Write/All(path: ptr<UInt8>, buffer: ptr<UInt8>, length: UInt64, bytes/out: ptr<UInt64>) : UInt32 {
+    if bytes/out != nil {
+        bytes/out[0] = 0
+    }
+    if length != 0 {
+        if buffer == nil {
+            return Nt/Status/Invalid/Parameter
+        }
+    }
+    var handle: UInt64 = 0
+    let opened: UInt32 = Nt/File/Create/Write(path, &handle)
+    if !Nt/Succeeded(opened) {
+        return opened
+    }
+    var total: UInt64 = 0
+    var status: UInt32 = Nt/Status/Success
+    while total < length {
+        var room: UInt64 = length - total
+        if room > 0x7FFFFFFF {
+            room = 0x7FFFFFFF
+        }
+        var written: UInt64 = 0
+        status = Nt/File/Write/At(handle, Nt/File/Bytes/at(buffer, total), room as UInt32, total as Int64, &written)
+        if !Nt/Succeeded(status) {
+            break
+        }
+        if written == 0 {
+            status = Nt/Status/Invalid/Parameter
+            break
+        }
+        total = total + written
+    }
+    if Nt/Succeeded(status) {
+        status = Nt/File/Flush(handle)
+    }
+    let closed: Bool = Nt/Runtime/close(handle)
+    if bytes/out != nil {
+        bytes/out[0] = total
+    }
+    if !Nt/Succeeded(status) {
+        return status
+    }
+    if !closed {
+        return Nt/Status/Invalid/Handle
+    }
+    return status
+}

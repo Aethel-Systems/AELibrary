@@ -1,0 +1,456 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/System - machine, time and process-table information.
+//
+// NtQuerySystemInformation is the single entry point for almost everything the
+// kernel knows about the machine; the classes used here are:
+//
+//   SystemBasicInformation            0   page size, processors, granularity
+//   SystemPerformanceInformation      2   available pages, I/O counters
+//   SystemTimeOfDayInformation        3   boot time and current time
+//   SystemProcessInformation          5   the process/thread table
+//   SystemHandleInformation          16   the global handle table
+//
+// Only the leading, stable part of each variable-length record is modelled
+// here; a caller that needs the trailing counters can walk the raw buffer from
+// the documented prefix.  The routine returns the required size in
+// `result/length` even when the buffer was too small (STATUS_INFO_LENGTH_MISMATCH
+// / STATUS_BUFFER_TOO_SMALL), so the usual pattern is: call once with a small
+// buffer to learn the size, allocate, call again.
+//
+// Times are FILETIME-style 100 ns ticks since 1601-01-01; Nt/System/uptime
+// converts the boot delta to milliseconds.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+
+use "../ABI/ntdll.aecb"
+
+// SYSTEM_INFORMATION_CLASS values used here.
+let Nt/System/Class/Basic: UInt32 = 0
+let Nt/System/Class/Performance: UInt32 = 2
+let Nt/System/Class/Time/Of/Day: UInt32 = 3
+let Nt/System/Class/Process: UInt32 = 5
+let Nt/System/Class/Handle: UInt32 = 16
+let Nt/System/Class/Processor/Count: UInt32 = 11
+
+// POWER_INFORMATION_LEVEL.SystemPowerInformation.
+let Nt/System/Power/Info: UInt32 = 12
+
+// SYSTEM_BASIC_INFORMATION (64 bytes on x64).
+struct Nt/System/BasicInformation {
+    reserved: UInt32
+    timer/resolution: UInt32
+    page/size: UInt32
+    physical/pages: UInt32
+    lowest/page: UInt32
+    highest/page: UInt32
+    allocation/granularity: UInt32
+    pad: UInt32
+    minimum/address: UInt64
+    maximum/address: UInt64
+    affinity: UInt64
+    processors: UInt8
+    pad2: [7]UInt8
+}
+
+// SYSTEM_TIMEOFDAY_INFORMATION (48 bytes).
+struct Nt/System/TimeOfDay {
+    boot/time: Int64
+    current/time: Int64
+    zone/bias: Int64
+    zone/id: UInt32
+    reserved: UInt32
+    boot/bias: UInt64
+    sleep/bias: UInt64
+}
+
+// The stable prefix of SYSTEM_PROCESS_INFORMATION (104 bytes).  The thread
+// array follows it; ImageName.Buffer points into the same buffer.
+struct Nt/System/ProcessEntry {
+    next/entry: UInt32
+    thread/count: UInt32
+    working/set/private: Int64
+    hard/faults: UInt32
+    thread/high/water: UInt32
+    cycle/time: UInt64
+    create/time: Int64
+    user/time: Int64
+    kernel/time: Int64
+    image/name/length: UInt16
+    image/name/maximum: UInt16
+    pad: UInt32
+    image/name/buffer: UInt64
+    base/priority: Int32
+    pad2: UInt32
+    process/id: UInt64
+    parent/id: UInt64
+    handle/count: UInt32
+    session/id: UInt32
+}
+
+// SYSTEM_HANDLE_TABLE_ENTRY_INFO prefix (16 bytes on x64) followed by an
+// optional object name, which the caller may ignore.
+struct Nt/System/HandleEntry {
+    process/id: UInt16
+    creator/backtrace: UInt16
+    handle/value: UInt16
+    granted/access: UInt32
+    object/kind: UInt8
+    handle/attributes: UInt8
+    pad: UInt16
+}
+
+// Aggregated memory picture (derived from classes 0 and 2).
+struct Nt/System/MemoryBasic {
+    total: UInt64
+    available: UInt64
+    page/size: UInt32
+    allocation/granularity: UInt32
+    physical/pages: UInt32
+    available/pages: UInt32
+}
+
+// SYSTEM_PROCESSOR_COUNT_INFORMATION.
+struct Nt/System/ProcessorCount {
+    count: UInt32
+    maximum: UInt32
+}
+
+// SYSTEM_POWER_INFORMATION (the kernel writes at least 32 bytes, so the buffer
+// reserved by Nt/System/power/basic is 32 bytes even though the fields end at 13).
+struct Nt/System/PowerInformation {
+    max/idleness: UInt32
+    idleness: UInt32
+    time/remaining: UInt32
+    cooling/mode: UInt8
+    pad: [19]UInt8
+}
+
+@link(dll: \ntdll, symbol: "NtQuerySystemInformation")
+extern func Nt/System/ex/Query(info/class: UInt32, info: ptr<Void>, length: UInt32,
+                               result/length: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSetSystemTime")
+extern func Nt/System/ex/SetTime(now: ptr<Int64>, previous: ptr<Int64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueryTimerResolution")
+extern func Nt/System/ex/QueryTimer(min/out: ptr<UInt32>, max/out: ptr<UInt32>,
+                                    current/out: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSetTimerResolution")
+extern func Nt/System/ex/SetTimer(desired: UInt32, apply: UInt8, actual/out: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtPowerInformation")
+extern func Nt/System/ex/Power(info/level: UInt32, in/buffer: ptr<Void>, in/length: UInt32,
+                               out/buffer: ptr<Void>, out/length: UInt32) : UInt32
+
+// ---------------------------------------------------------------------------
+// Generic query.
+// ---------------------------------------------------------------------------
+
+func Nt/System/info/class(info/class: UInt32, buffer: ptr<Void>, length: UInt32,
+                          result/length: ptr<UInt32>) : UInt32 {
+    var result: UInt32 = 0
+    let status: UInt32 = Nt/System/ex/Query(info/class, buffer, length, &result)
+    if result/length != nil {
+        result/length[0] = result
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Machine.
+// ---------------------------------------------------------------------------
+
+func Nt/System/basic(out: ptr<Nt/System/BasicInformation>) : UInt32 {
+    var info: Nt/System/BasicInformation
+    var result: UInt32 = 0
+    var index: UInt64 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    out\reserved = 0
+    out\timer/resolution = 0
+    out\page/size = 0
+    out\physical/pages = 0
+    out\lowest/page = 0
+    out\highest/page = 0
+    out\allocation/granularity = 0
+    out\pad = 0
+    out\minimum/address = 0
+    out\maximum/address = 0
+    out\affinity = 0
+    out\processors = 0
+    while index < 7 {
+        out\pad2[index] = 0
+        index = index + 1
+    }
+    let status: UInt32 = Nt/System/info/class(Nt/System/Class/Basic, &info as ptr<Void>,
+                                               64, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    out\reserved = info\reserved
+    out\timer/resolution = info\timer/resolution
+    out\page/size = info\page/size
+    out\physical/pages = info\physical/pages
+    out\lowest/page = info\lowest/page
+    out\highest/page = info\highest/page
+    out\allocation/granularity = info\allocation/granularity
+    out\pad = info\pad
+    out\minimum/address = info\minimum/address
+    out\maximum/address = info\maximum/address
+    out\affinity = info\affinity
+    out\processors = info\processors
+    index = 0
+    while index < 7 {
+        out\pad2[index] = info\pad2[index]
+        index = index + 1
+    }
+    return status
+}
+
+func Nt/System/processor/count() : UInt32 {
+    var info: Nt/System/BasicInformation
+    let status: UInt32 = Nt/System/basic(&info)
+    if Nt/Failed(status) {
+        return 0
+    }
+    return info\processors as UInt32
+}
+
+// Total and available physical memory, derived from SystemBasicInformation and
+// the AvailablePages counter of SystemPerformanceInformation.
+func Nt/System/memory/basic(out: ptr<Nt/System/MemoryBasic>) : UInt32 {
+    var info: Nt/System/BasicInformation
+    var performance: [768]UInt8
+    var result: UInt32 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    out\total = 0
+    out\available = 0
+    out\page/size = 0
+    out\allocation/granularity = 0
+    out\physical/pages = 0
+    out\available/pages = 0
+    let basic/status: UInt32 = Nt/System/basic(&info)
+    if Nt/Failed(basic/status) {
+        return basic/status
+    }
+    var fill: UInt64 = 0
+    while fill < 768 {
+        performance[fill] = 0
+        fill = fill + 1
+    }
+    let status: UInt32 = Nt/System/info/class(Nt/System/Class/Performance,
+                                               &performance[0] as ptr<Void>, 768, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    // SYSTEM_PERFORMANCE_INFORMATION.AvailablePages is at offset 44.
+    let available: ptr<UInt32> = &performance[0] as ptr<UInt32>
+    out\page/size = info\page/size
+    out\allocation/granularity = info\allocation/granularity
+    out\physical/pages = info\physical/pages
+    out\available/pages = available[11]
+    out\total = (info\physical/pages as UInt64) * (info\page/size as UInt64)
+    out\available = (available[11] as UInt64) * (info\page/size as UInt64)
+    return status
+}
+
+func Nt/System/timer/resolution(min/out: ptr<UInt32>, max/out: ptr<UInt32>,
+                                current/out: ptr<UInt32>) : UInt32 {
+    var minimum: UInt32 = 0
+    var maximum: UInt32 = 0
+    var current: UInt32 = 0
+    let status: UInt32 = Nt/System/ex/QueryTimer(&minimum, &maximum, &current)
+    if Nt/Succeeded(status) {
+        if min/out != nil {
+            min/out[0] = minimum
+        }
+        if max/out != nil {
+            max/out[0] = maximum
+        }
+        if current/out != nil {
+            current/out[0] = current
+        }
+    }
+    return status
+}
+
+// Request a timer resolution (100 ns units).  The kernel rounds to a supported
+// value and reports it through `actual/out`.
+func Nt/System/timer/resolution/set(desired: UInt32, actual/out: ptr<UInt32>) : UInt32 {
+    var actual: UInt32 = 0
+    let status: UInt32 = Nt/System/ex/SetTimer(desired, 1, &actual)
+    if actual/out != nil {
+        actual/out[0] = actual
+    }
+    return status
+}
+
+func Nt/System/power/basic(out: ptr<Nt/System/PowerInformation>) : UInt32 {
+    var info: Nt/System/PowerInformation
+    var index: UInt64 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    info\max/idleness = 0
+    info\idleness = 0
+    info\time/remaining = 0
+    info\cooling/mode = 0
+    var pad/index: UInt64 = 0
+    while pad/index < 19 {
+        info\pad[pad/index] = 0
+        pad/index = pad/index + 1
+    }
+    let status: UInt32 = Nt/System/ex/Power(Nt/System/Power/Info, nil, 0,
+                                            &info as ptr<Void>, 32)
+    if Nt/Succeeded(status) {
+        out\max/idleness = info\max/idleness
+        out\idleness = info\idleness
+        out\time/remaining = info\time/remaining
+        out\cooling/mode = info\cooling/mode
+        pad/index = 0
+        while pad/index < 19 {
+            out\pad[pad/index] = info\pad[pad/index]
+            pad/index = pad/index + 1
+        }
+    }
+    return status
+}
+
+func Nt/System/version(out: ptr<Nt/OsVersionInfo>) : Bool {
+    return Nt/Runtime/version(out)
+}
+
+// ---------------------------------------------------------------------------
+// Time.
+// ---------------------------------------------------------------------------
+
+// Current wall clock, 100 ns ticks since 1601-01-01 UTC.
+func Nt/System/time() : Int64 {
+    var now: Int64 = 0
+    Nt/QuerySystemTime(&now)
+    return now
+}
+
+// Set the wall clock.  Requires SeSystemtimePrivilege; without it the call
+// returns STATUS_PRIVILEGE_NOT_HELD and the clock is untouched.
+func Nt/System/time/set(now: Int64) : UInt32 {
+    var value: Int64 = now
+    var previous: Int64 = 0
+    if now <= 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/System/ex/SetTime(&value, &previous)
+}
+
+func Nt/System/uptime/ticks() : UInt64 {
+    var info: Nt/System/TimeOfDay
+    var result: UInt32 = 0
+    info\boot/time = 0
+    info\current/time = 0
+    info\zone/bias = 0
+    info\zone/id = 0
+    info\reserved = 0
+    info\boot/bias = 0
+    info\sleep/bias = 0
+    let status: UInt32 = Nt/System/info/class(Nt/System/Class/Time/Of/Day,
+                                               &info as ptr<Void>, 48, &result)
+    if Nt/Failed(status) {
+        return 0
+    }
+    if info\current/time <= info\boot/time {
+        return 0
+    }
+    return (info\current/time - info\boot/time) as UInt64
+}
+
+// Milliseconds since the machine booted.
+func Nt/System/uptime() : UInt64 {
+    return Nt/System/uptime/ticks() ÷ 10000
+}
+
+func Nt/System/time/of/day(out: ptr<Nt/System/TimeOfDay>) : UInt32 {
+    var info: Nt/System/TimeOfDay
+    var result: UInt32 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    info\boot/time = 0
+    info\current/time = 0
+    info\zone/bias = 0
+    info\zone/id = 0
+    info\reserved = 0
+    info\boot/bias = 0
+    info\sleep/bias = 0
+    let status: UInt32 = Nt/System/info/class(Nt/System/Class/Time/Of/Day,
+                                               &info as ptr<Void>, 48, &result)
+    if Nt/Succeeded(status) {
+        out\boot/time = info\boot/time
+        out\current/time = info\current/time
+        out\zone/bias = info\zone/bias
+        out\zone/id = info\zone/id
+        out\reserved = info\reserved
+        out\boot/bias = info\boot/bias
+        out\sleep/bias = info\sleep/bias
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Tables.
+// ---------------------------------------------------------------------------
+
+// The process table (SystemProcessInformation).  `needed/out` receives the
+// required byte count when the buffer is too small.
+func Nt/System/process/list(buffer: ptr<UInt8>, length: UInt32, needed/out: ptr<UInt32>) : UInt32 {
+    var result: UInt32 = 0
+    if buffer == nil || length == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    let status: UInt32 = Nt/System/info/class(Nt/System/Class/Process, buffer as ptr<Void>,
+                                               length, &result)
+    if needed/out != nil {
+        needed/out[0] = result
+    }
+    return status
+}
+
+// Count the records in a process table buffer filled by Nt/System/process/list.
+func Nt/System/process/count(buffer: ptr<UInt8>, length: UInt32, count/out: ptr<UInt32>) : UInt32 {
+    var index: UInt64 = 0
+    var total: UInt32 = 0
+    if buffer == nil || count/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    count/out[0] = 0
+    while index + 104 <= length as UInt64 {
+        let entry: ptr<Nt/System/ProcessEntry> = (buffer as UInt64 + index) as ptr<Nt/System/ProcessEntry>
+        total = total + 1
+        if entry\next/entry == 0 {
+            count/out[0] = total
+            return Nt/Status/Success
+        }
+        index = index + (entry\next/entry as UInt64)
+    }
+    count/out[0] = total
+    return Nt/Status/Success
+}
+
+// The global handle table (SystemHandleInformation).
+func Nt/System/handle/list(buffer: ptr<UInt8>, length: UInt32, needed/out: ptr<UInt32>) : UInt32 {
+    var result: UInt32 = 0
+    if buffer == nil || length == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    let status: UInt32 = Nt/System/info/class(Nt/System/Class/Handle, buffer as ptr<Void>,
+                                               length, &result)
+    if needed/out != nil {
+        needed/out[0] = result
+    }
+    return status
+}

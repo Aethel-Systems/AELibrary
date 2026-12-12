@@ -1,0 +1,35 @@
+ok volume size readable
+ok volume total is positive
+ok free space fits in the total
+ok volume directory opened
+ok volume directory handle returned
+ok volume size through the handle
+ok handle and path agree on the total
+ok volume device opened
+ok drive geometry readable
+ok sector size is 512 or 4096
+ok tracks per cylinder is positive
+ok sectors per track is positive
+ok media type is known
+ok geometry query on a directory handle is refused
+ok volume label readable
+ok volume label fits the buffer
+ok file system name readable
+ok file system name has at least three bytes
+ok file system is NTFS or ReFS
+ok FSCTL_GET_NTFS_VOLUME_DATA succeeds
+ok FSCTL returned volume data
+ok temp directory created
+ok file created
+ok file written
+ok file reopened
+ok file read back
+ok file contents match
+ok file deleted
+ok temp directory removed
+ok opening a missing object fails
+ok opening an empty name is rejected
+ok deleting a missing file fails
+ok geometry of a null handle is refused
+ok an unknown IOCTL on the volume fails
+RESULT: PASS

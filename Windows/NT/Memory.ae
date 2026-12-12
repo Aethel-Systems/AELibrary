@@ -1,0 +1,371 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Memory - native virtual-memory management.
+//
+// Every routine here is the real Nt* entry point: there is no heap, no CRT and
+// no Win32 VirtualAlloc wrapper in between.  Addresses are ULONG_PTR values
+// (UInt64) and sizes are SIZE_T; the NTSTATUS of every call is returned
+// unchanged so a caller can distinguish the exact failure.
+//
+// Pagefile-backed memory: Nt/Mem/alloc reserves *and* commits.  A reservation
+// that is committed later must go through Nt/Mem/commit (which needs
+// Nt/Mem/Commit against an address inside a Nt/Mem/Reserve region).
+//
+// Reading and writing here target the *current* process (pseudo handle -1).
+// Cross-process access lives in NT/Process and reuses the same syscalls through
+// Nt/Mem/read/from and Nt/Mem/write/to.
+//
+// None of these calls creates a kernel handle: they only take the process
+// pseudo-handle, so there is nothing to close and nothing here can leak.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+
+use "../ABI/ntdll.aecb"
+
+// HANDLE value that names the current process (NtCurrentProcess).
+let Nt/Mem/Current/Process: UInt64 = 0xFFFFFFFFFFFFFFFF
+
+// MEMORY_INFORMATION_CLASS.MemoryBasicInformation.
+let Nt/Mem/Info/Basic: UInt32 = 0
+
+// MapType argument of NtLockVirtualMemory / NtUnlockVirtualMemory must be 1.
+let Nt/Mem/Lock/Map: UInt32 = 1
+
+// MEMORY_BASIC_INFORMATION, x64 layout (48 bytes).
+//
+//   +0  BaseAddress             +8  AllocationBase
+//   +16 AllocationProtect       +20 PartitionId (USHORT)
+//   +24 RegionSize              +32 State
+//   +36 Protect                 +40 Type
+//
+// The natural alignment of UInt64/ptr fields reproduces the ABI exactly, so
+// this struct is deliberately NOT @packed: a packed layout would move
+// RegionSize to offset 22 and every query would report garbage.
+struct Nt/MemoryBasicInformation {
+    base/address: UInt64
+    allocation/base: UInt64
+    allocation/protect: UInt32
+    partition/id: UInt16
+    pad: UInt16
+    region/size: UInt64
+    state: UInt32
+    protect: UInt32
+    kind: UInt32
+    pad2: UInt32
+}
+
+@link(dll: \ntdll, symbol: "NtAllocateVirtualMemory")
+extern func Nt/Mem/ex/Allocate(process: UInt64, base: ptr<UInt64>, zero/bits: UInt64, size: ptr<UInt64>, allocation/type: UInt32, protect: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtFreeVirtualMemory")
+extern func Nt/Mem/ex/Free(process: UInt64, base: ptr<UInt64>, size: ptr<UInt64>, free/type: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtProtectVirtualMemory")
+extern func Nt/Mem/ex/Protect(process: UInt64, base: ptr<UInt64>, size: ptr<UInt64>, new/protect: UInt32, old/protect: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueryVirtualMemory")
+extern func Nt/Mem/ex/Query(process: UInt64, base: UInt64, info/class: UInt32, info: ptr<Void>, length: UInt64, out/length: ptr<UInt64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtLockVirtualMemory")
+extern func Nt/Mem/ex/Lock(process: UInt64, base: ptr<UInt64>, size: ptr<UInt64>, map/type: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtUnlockVirtualMemory")
+extern func Nt/Mem/ex/Unlock(process: UInt64, base: ptr<UInt64>, size: ptr<UInt64>, map/type: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtReadVirtualMemory")
+extern func Nt/Mem/ex/Read(process: UInt64, base: UInt64, buffer: ptr<Void>, length: UInt64, read/out: ptr<UInt64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtWriteVirtualMemory")
+extern func Nt/Mem/ex/Write(process: UInt64, base: UInt64, buffer: ptr<Void>, length: UInt64, written/out: ptr<UInt64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtFlushInstructionCache")
+extern func Nt/Mem/ex/Flush(process: UInt64, base: UInt64, length: UInt64) : UInt32
+
+// ---------------------------------------------------------------------------
+// Allocation.
+// ---------------------------------------------------------------------------
+
+// Reserve and commit one private region.  `base/out` receives the address even
+// when the call fails (it is zeroed first, so a failed call never returns an
+// address that was not handed out by the kernel).
+func Nt/Mem/alloc/ex(size: UInt64, protect: UInt32, base/out: ptr<UInt64>, size/out: ptr<UInt64>) : UInt32 {
+    var address: UInt64 = 0
+    var region: UInt64 = size
+    if size == 0 {
+        base/out[0] = 0
+        size/out[0] = 0
+        return Nt/Status/Invalid/Parameter
+    }
+    let status: UInt32 = Nt/Mem/ex/Allocate(Nt/Mem/Current/Process, &address, 0, &region,
+                                            Nt/Mem/Commit | Nt/Mem/Reserve, protect)
+    base/out[0] = address
+    size/out[0] = region
+    return status
+}
+
+func Nt/Mem/alloc(size: UInt64, protect: UInt32, base/out: ptr<UInt64>) : UInt32 {
+    var region: UInt64 = 0
+    return Nt/Mem/alloc/ex(size, protect, base/out, &region)
+}
+
+// Reserve address space without committing it.
+func Nt/Mem/reserve(size: UInt64, protect: UInt32, base/out: ptr<UInt64>) : UInt32 {
+    var address: UInt64 = 0
+    var region: UInt64 = size
+    base/out[0] = 0
+    if size == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    let status: UInt32 = Nt/Mem/ex/Allocate(Nt/Mem/Current/Process, &address, 0, &region,
+                                            Nt/Mem/Reserve, protect)
+    if Nt/Succeeded(status) {
+        base/out[0] = address
+    }
+    return status
+}
+
+// Commit pages inside a reservation (or extend an existing commit).
+func Nt/Mem/commit(address: UInt64, size: UInt64, protect: UInt32) : UInt32 {
+    var base: UInt64 = address
+    var region: UInt64 = size
+    if address == 0 || size == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/Mem/ex/Allocate(Nt/Mem/Current/Process, &base, 0, &region, Nt/Mem/Commit, protect)
+}
+
+// Drop the commit of a region but keep the reservation.
+func Nt/Mem/decommit(address: UInt64, size: UInt64) : UInt32 {
+    var base: UInt64 = address
+    var region: UInt64 = size
+    if address == 0 || size == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/Mem/ex/Free(Nt/Mem/Current/Process, &base, &region, Nt/Mem/Decommit)
+}
+
+// Release a reservation (and every committed page inside it).  NT ignores the
+// size for MEM_RELEASE but requires it to be zero, which is what we pass.
+func Nt/Mem/free(address: UInt64, size: UInt64) : UInt32 {
+    var base: UInt64 = address
+    var region: UInt64 = 0
+    if address == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/Mem/ex/Free(Nt/Mem/Current/Process, &base, &region, Nt/Mem/Release)
+}
+
+// Discard the contents of a committed region but keep it committed.
+func Nt/Mem/reset(address: UInt64, size: UInt64) : UInt32 {
+    var base: UInt64 = address
+    var region: UInt64 = size
+    if address == 0 || size == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/Mem/ex/Free(Nt/Mem/Current/Process, &base, &region, Nt/Mem/Reset)
+}
+
+// ---------------------------------------------------------------------------
+// Protection.
+// ---------------------------------------------------------------------------
+
+// Change the protection of a committed region.  `old/out` may be nil when the
+// caller does not care about the previous protection.
+func Nt/Mem/protect(address: UInt64, size: UInt64, new/protect: UInt32, old/out: ptr<UInt32>) : UInt32 {
+    var base: UInt64 = address
+    var region: UInt64 = size
+    var previous: UInt32 = 0
+    if address == 0 || size == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    let status: UInt32 = Nt/Mem/ex/Protect(Nt/Mem/Current/Process, &base, &region,
+                                           new/protect, &previous)
+    if old/out != nil {
+        old/out[0] = previous
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Information.
+// ---------------------------------------------------------------------------
+
+// Fill `info` with the MEMORY_BASIC_INFORMATION of the region that contains
+// `address`.  `out/length` receives the byte count written (48 on success).
+func Nt/Mem/query(address: UInt64, info: ptr<Nt/MemoryBasicInformation>, out/length: ptr<UInt64>) : UInt32 {
+    var written: UInt64 = 0
+    if info == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    info\base/address = 0
+    info\allocation/base = 0
+    info\allocation/protect = 0
+    info\partition/id = 0
+    info\pad = 0
+    info\region/size = 0
+    info\state = 0
+    info\protect = 0
+    info\kind = 0
+    info\pad2 = 0
+    let status: UInt32 = Nt/Mem/ex/Query(Nt/Mem/Current/Process, address, Nt/Mem/Info/Basic,
+                                         info as ptr<Void>, 48, &written)
+    if out/length != nil {
+        out/length[0] = written
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Locking (resident pages).
+// ---------------------------------------------------------------------------
+
+// NtLockVirtualMemory requires SeLockMemoryPrivilege; an unprivileged caller
+// gets STATUS_PRIVILEGE_NOT_HELD and must treat that as a normal failure.
+func Nt/Mem/lock(address: UInt64, size: UInt64) : UInt32 {
+    var base: UInt64 = address
+    var region: UInt64 = size
+    if address == 0 || size == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/Mem/ex/Lock(Nt/Mem/Current/Process, &base, &region, Nt/Mem/Lock/Map)
+}
+
+func Nt/Mem/unlock(address: UInt64, size: UInt64) : UInt32 {
+    var base: UInt64 = address
+    var region: UInt64 = size
+    if address == 0 || size == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/Mem/ex/Unlock(Nt/Mem/Current/Process, &base, &region, Nt/Mem/Lock/Map)
+}
+
+// ---------------------------------------------------------------------------
+// Raw access inside the current process.
+//
+// These bypass protection checks only in the sense that the kernel still
+// enforces them: reading an unreadable page fails and nothing is written to
+// the destination buffer.  `read/out` / `written/out` may be nil.
+// ---------------------------------------------------------------------------
+
+func Nt/Mem/read/ex(address: UInt64, buffer: ptr<Void>, size: UInt64, read/out: ptr<UInt64>) : UInt32 {
+    var moved: UInt64 = 0
+    if buffer == nil || size == 0 {
+        if read/out != nil {
+            read/out[0] = 0
+        }
+        return Nt/Status/Invalid/Parameter
+    }
+    let status: UInt32 = Nt/Mem/ex/Read(Nt/Mem/Current/Process, address, buffer, size, &moved)
+    if read/out != nil {
+        read/out[0] = moved
+    }
+    return status
+}
+
+func Nt/Mem/read(address: UInt64, buffer: ptr<Void>, size: UInt64) : UInt32 {
+    return Nt/Mem/read/ex(address, buffer, size, nil)
+}
+
+func Nt/Mem/write/ex(address: UInt64, buffer: ptr<Void>, size: UInt64, written/out: ptr<UInt64>) : UInt32 {
+    var moved: UInt64 = 0
+    if buffer == nil || size == 0 {
+        if written/out != nil {
+            written/out[0] = 0
+        }
+        return Nt/Status/Invalid/Parameter
+    }
+    let status: UInt32 = Nt/Mem/ex/Write(Nt/Mem/Current/Process, address, buffer, size, &moved)
+    if written/out != nil {
+        written/out[0] = moved
+    }
+    return status
+}
+
+func Nt/Mem/write(address: UInt64, buffer: ptr<Void>, size: UInt64) : UInt32 {
+    return Nt/Mem/write/ex(address, buffer, size, nil)
+}
+
+// Cross-process variants.  `process` is an opened handle with PROCESS_VM_READ /
+// PROCESS_VM_WRITE; NT/Process wraps these for callers that already have one.
+func Nt/Mem/read/from(process: UInt64, address: UInt64, buffer: ptr<Void>, size: UInt64,
+                      read/out: ptr<UInt64>) : UInt32 {
+    var moved: UInt64 = 0
+    if process == 0 || buffer == nil || size == 0 {
+        if read/out != nil {
+            read/out[0] = 0
+        }
+        return Nt/Status/Invalid/Parameter
+    }
+    let status: UInt32 = Nt/Mem/ex/Read(process, address, buffer, size, &moved)
+    if read/out != nil {
+        read/out[0] = moved
+    }
+    return status
+}
+
+func Nt/Mem/write/to(process: UInt64, address: UInt64, buffer: ptr<Void>, size: UInt64,
+                     written/out: ptr<UInt64>) : UInt32 {
+    var moved: UInt64 = 0
+    if process == 0 || buffer == nil || size == 0 {
+        if written/out != nil {
+            written/out[0] = 0
+        }
+        return Nt/Status/Invalid/Parameter
+    }
+    let status: UInt32 = Nt/Mem/ex/Write(process, address, buffer, size, &moved)
+    if written/out != nil {
+        written/out[0] = moved
+    }
+    return status
+}
+
+// Copy between two addresses of the current process through the kernel.  True
+// only when *every* byte was transferred.
+func Nt/Mem/copy(from/address: UInt64, to/address: UInt64, size: UInt64) : Bool {
+    var staged: [256]UInt8
+    var done: UInt64 = 0
+    while done < size {
+        var slice: UInt64 = size - done
+        if slice > 256 {
+            slice = 256
+        }
+        var moved: UInt64 = 0
+        let read/status: UInt32 = Nt/Mem/read/ex(from/address + done, &staged[0], slice, &moved)
+        if Nt/Failed(read/status) || moved != slice {
+            return false
+        }
+        let write/status: UInt32 = Nt/Mem/write/ex(to/address + done, &staged[0], slice, &moved)
+        if Nt/Failed(write/status) || moved != slice {
+            return false
+        }
+        done = done + slice
+    }
+    return true
+}
+
+// Make freshly written code visible to the instruction fetcher.
+func Nt/Mem/flush/instructions(address: UInt64, size: UInt64) : UInt32 {
+    return Nt/Mem/ex/Flush(Nt/Mem/Current/Process, address, size)
+}
+
+// ---------------------------------------------------------------------------
+// Page-alignment helpers (the allocator rounds internally, but a caller that
+// manages its own reservations needs the same rule).
+// ---------------------------------------------------------------------------
+
+func Nt/Mem/page/size() : UInt64 {
+    return 4096
+}
+
+func Nt/Mem/align/up(value: UInt64) : UInt64 {
+    return (value + 4095) & 0xFFFFFFFFFFFFF000
+}
+
+func Nt/Mem/align/down(value: UInt64) : UInt64 {
+    return value & 0xFFFFFFFFFFFFF000
+}
+
+func Nt/Mem/aligned(value: UInt64) : Bool {
+    return (value & 4095) == 0
+}

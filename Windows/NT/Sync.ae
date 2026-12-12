@@ -1,0 +1,290 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Sync - kernel dispatcher objects and waits.
+//
+// Events, mutants, semaphores and timers are created directly with the native
+// Nt* calls, never through kernel32 wrappers.  Named objects accept a full NT
+// object name (for example `\BaseNamedObjects\AethelEvent`) as a wide string and
+// pass it straight to the object manager; no prefix is added here.  A nil name
+// creates an unnamed object.  Named creates carry OBJ_CASE_INSENSITIVE and
+// OBJ_OPEN_IF, so repeating a create opens the existing object instead of
+// failing with a name collision.
+//
+// Wait conventions:
+//   * milliseconds < 0 waits forever, 0 polls, anything else is a relative
+//     timeout converted to the NT 100 ns interval.
+//   * `Nt/Sync/Wait` returns STATUS_SUCCESS, STATUS_TIMEOUT (0x102),
+//     STATUS_ABANDONED (0x80) or an error status.
+//   * `Nt/Sync/Wait/Multiple` returns STATUS_SUCCESS for a wait-all, the zero
+//     based index of the signalled handle for a wait-any (STATUS_WAIT_0..63),
+//     or STATUS_TIMEOUT / an error status.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\Path
+
+use "../ABI/ntdll.aecb"
+
+// Wait results that NT/Status does not already declare.
+let Nt/Sync/Status/Abandoned: UInt32 = 0x00000080
+let Nt/Sync/Status/Abandoned/Wait/63: UInt32 = 0x000000BF
+let Nt/Sync/Status/User/Apc: UInt32 = 0x000000C0
+let Nt/Sync/Status/Alerted: UInt32 = 0x00000101
+
+// Longest object name (in UTF-16 units) accepted with a UnicodeString on the
+// stack; UNICODE_STRING lengths are 16 bit, so anything longer is rejected.
+let Nt/Sync/Name/Units: UInt64 = 16383
+
+@link(dll: \ntdll, symbol: "NtCreateEvent")
+extern func Nt/Sync/Io/CreateEvent(handle: ptr<UInt64>, desired/access: UInt32, oa: ptr<Nt/ObjectAttributes>, kind: UInt32, initial: UInt8) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSetEvent")
+extern func Nt/Sync/Io/SetEvent(handle: UInt64, previous: ptr<Int32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtResetEvent")
+extern func Nt/Sync/Io/ResetEvent(handle: UInt64, previous: ptr<Int32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtPulseEvent")
+extern func Nt/Sync/Io/PulseEvent(handle: UInt64, previous: ptr<Int32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtCreateMutant")
+extern func Nt/Sync/Io/CreateMutant(handle: ptr<UInt64>, desired/access: UInt32, oa: ptr<Nt/ObjectAttributes>, initial: UInt8) : UInt32
+
+@link(dll: \ntdll, symbol: "NtReleaseMutant")
+extern func Nt/Sync/Io/ReleaseMutant(handle: UInt64, previous: ptr<Int32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtCreateSemaphore")
+extern func Nt/Sync/Io/CreateSemaphore(handle: ptr<UInt64>, desired/access: UInt32, oa: ptr<Nt/ObjectAttributes>, initial: Int32, maximum: Int32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtReleaseSemaphore")
+extern func Nt/Sync/Io/ReleaseSemaphore(handle: UInt64, count: Int32, previous: ptr<Int32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtCreateTimer")
+extern func Nt/Sync/Io/CreateTimer(handle: ptr<UInt64>, desired/access: UInt32, oa: ptr<Nt/ObjectAttributes>, kind: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSetTimer")
+extern func Nt/Sync/Io/SetTimer(handle: UInt64, due: ptr<Int64>, apc: ptr<Void>, apc/context: ptr<Void>, resume: UInt8, period: Int32, previous: ptr<UInt8>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtCancelTimer")
+extern func Nt/Sync/Io/CancelTimer(handle: UInt64, state: ptr<UInt8>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtWaitForSingleObject")
+extern func Nt/Sync/Io/WaitOne(handle: UInt64, alertable: UInt8, timeout: ptr<Int64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtWaitForMultipleObjects")
+extern func Nt/Sync/Io/WaitMany(count: UInt32, handles: ptr<UInt64>, kind: UInt32, alertable: UInt8, timeout: ptr<Int64>) : UInt32
+
+// ---------------------------------------------------------------------------
+// Object name -> OBJECT_ATTRIBUTES.  `text` is the caller's UNICODE_STRING
+// storage and must outlive the create call.
+// ---------------------------------------------------------------------------
+
+func Nt/Sync/Object/Attributes(name: ptr<UInt16>, oa: ptr<Nt/ObjectAttributes>, text: ptr<Nt/UnicodeString>) : Bool {
+    if oa == nil || text == nil {
+        return false
+    }
+    Nt/UnicodeString/clear(text)
+    var units: UInt64 = 0
+    if name != nil {
+        while name[units] != 0 {
+            units = units + 1
+        }
+    }
+    if units == 0 {
+        Nt/ObjectAttributes/init(oa, nil, Nt/Object/Case/Insensitive, 0)
+        return true
+    }
+    if units == 0 || units > Nt/Sync/Name/Units {
+        return false
+    }
+    Nt/UnicodeString/set(text, name, units as UInt32)
+    Nt/ObjectAttributes/init(oa, text, Nt/Object/Case/Insensitive | Nt/Object/Open/If, 0)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Events.
+// ---------------------------------------------------------------------------
+
+// type: Nt/Wait/Type/Notification (manual reset) or Nt/Wait/Type/Synchronization
+// (auto reset).  `name` is a full NT name, or nil for an unnamed event.
+func Nt/Sync/Event/Create(event/out: ptr<UInt64>, name: ptr<UInt16>, type: UInt32, initial: Bool) : UInt32 {
+    if event/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    event/out[0] = 0
+    var oa: Nt/ObjectAttributes
+    var text: Nt/UnicodeString
+    if !Nt/Sync/Object/Attributes(name, &oa, &text) {
+        return Nt/Status/Object/Name/Invalid
+    }
+    var flag: UInt8 = 0
+    if initial {
+        flag = 1
+    }
+    return Nt/Sync/Io/CreateEvent(event/out, Nt/Event/All/Access, &oa, type, flag)
+}
+
+func Nt/Sync/Event/Set(handle: UInt64, previous/out: ptr<Int32>) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    return Nt/Sync/Io/SetEvent(handle, previous/out)
+}
+
+func Nt/Sync/Event/Reset(handle: UInt64, previous/out: ptr<Int32>) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    return Nt/Sync/Io/ResetEvent(handle, previous/out)
+}
+
+func Nt/Sync/Event/Pulse(handle: UInt64, previous/out: ptr<Int32>) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    return Nt/Sync/Io/PulseEvent(handle, previous/out)
+}
+
+// ---------------------------------------------------------------------------
+// Mutants.
+// ---------------------------------------------------------------------------
+
+func Nt/Sync/Mutant/Create(handle/out: ptr<UInt64>, name: ptr<UInt16>, initial: Bool) : UInt32 {
+    if handle/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    handle/out[0] = 0
+    var oa: Nt/ObjectAttributes
+    var text: Nt/UnicodeString
+    if !Nt/Sync/Object/Attributes(name, &oa, &text) {
+        return Nt/Status/Object/Name/Invalid
+    }
+    var flag: UInt8 = 0
+    if initial {
+        flag = 1
+    }
+    return Nt/Sync/Io/CreateMutant(handle/out, Nt/Mutant/All/Access, &oa, flag)
+}
+
+func Nt/Sync/Mutant/Release(handle: UInt64, previous/out: ptr<Int32>) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    return Nt/Sync/Io/ReleaseMutant(handle, previous/out)
+}
+
+// ---------------------------------------------------------------------------
+// Semaphores.
+// ---------------------------------------------------------------------------
+
+func Nt/Sync/Semaphore/Create(handle/out: ptr<UInt64>, name: ptr<UInt16>, initial: UInt32, maximum: UInt32) : UInt32 {
+    if handle/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    handle/out[0] = 0
+    if maximum == 0 || initial > maximum {
+        return Nt/Status/Invalid/Parameter
+    }
+    var oa: Nt/ObjectAttributes
+    var text: Nt/UnicodeString
+    if !Nt/Sync/Object/Attributes(name, &oa, &text) {
+        return Nt/Status/Object/Name/Invalid
+    }
+    return Nt/Sync/Io/CreateSemaphore(handle/out, Nt/Semaphore/All/Access, &oa, initial as Int32, maximum as Int32)
+}
+
+func Nt/Sync/Semaphore/Release(handle: UInt64, count: UInt32, previous/out: ptr<Int32>) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    if count == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/Sync/Io/ReleaseSemaphore(handle, count as Int32, previous/out)
+}
+
+// ---------------------------------------------------------------------------
+// Timers.
+// ---------------------------------------------------------------------------
+
+// kind: Nt/Wait/Type/Notification or Nt/Wait/Type/Synchronization.
+func Nt/Sync/Timer/Create(handle/out: ptr<UInt64>, name: ptr<UInt16>, type: UInt32) : UInt32 {
+    if handle/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    handle/out[0] = 0
+    var oa: Nt/ObjectAttributes
+    var text: Nt/UnicodeString
+    if !Nt/Sync/Object/Attributes(name, &oa, &text) {
+        return Nt/Status/Object/Name/Invalid
+    }
+    return Nt/Sync/Io/CreateTimer(handle/out, Nt/Timer/All/Access, &oa, type)
+}
+
+// `due` is an absolute time in 100 ns ticks when positive and a relative
+// interval (negative, also in 100 ns) otherwise.  `period` is the reload period
+// in milliseconds; 0 makes the timer one-shot.
+func Nt/Sync/Timer/Set(handle: UInt64, due: Int64, period: Int64, resume: Bool) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    var due/value: Int64 = due
+    var previous: UInt8 = 0
+    var flag: UInt8 = 0
+    if resume {
+        flag = 1
+    }
+    return Nt/Sync/Io/SetTimer(handle, &due/value, nil, nil, flag, period as Int32, &previous)
+}
+
+func Nt/Sync/Timer/Cancel(handle: UInt64, state/out: ptr<UInt8>) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    if state/out != nil {
+        state/out[0] = 0
+    }
+    return Nt/Sync/Io/CancelTimer(handle, state/out)
+}
+
+func Nt/Sync/Timer/Wait(handle: UInt64, timeout/ms: Int64) : UInt32 {
+    return Nt/Sync/Wait(handle, timeout/ms)
+}
+
+// ---------------------------------------------------------------------------
+// Waits.
+// ---------------------------------------------------------------------------
+
+// Wait for one object.  milliseconds < 0 waits indefinitely.
+func Nt/Sync/Wait(handle: UInt64, milliseconds: Int64) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    var timeout: Int64 = 0
+    var reference: ptr<Int64> = nil
+    if milliseconds >= 0 {
+        timeout = 0 - (milliseconds * 10000)
+        reference = &timeout
+    }
+    return Nt/Sync/Io/WaitOne(handle, 0, reference)
+}
+
+// Wait for one or all of up to 64 objects.
+func Nt/Sync/Wait/Multiple(handles: ptr<UInt64>, count: UInt32, wait/all: Bool, milliseconds: Int64) : UInt32 {
+    if handles == nil || count == 0 || count > 64 {
+        return Nt/Status/Invalid/Parameter
+    }
+    var kind: UInt32 = Nt/Wait/Any
+    if wait/all {
+        kind = Nt/Wait/All
+    }
+    var timeout: Int64 = 0
+    var reference: ptr<Int64> = nil
+    if milliseconds >= 0 {
+        timeout = 0 - (milliseconds * 10000)
+        reference = &timeout
+    }
+    return Nt/Sync/Io/WaitMany(count, handles, kind, 0, reference)
+}

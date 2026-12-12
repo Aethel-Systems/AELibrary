@@ -1,0 +1,232 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/NtRegTest - NT/Registry on a real Windows host.
+//
+// The test owns two keys below HKLM\Software and removes them again:
+//   \Registry\Machine\Software\AELibrary
+//   \Registry\Machine\Software\AELibrary\NtReg
+//
+// It covers typed writes and reads (string / dword / qword / binary),
+// enumeration of subkeys and values, key statistics, flushing, deletion and the
+// failure paths (missing key, missing value, wrong type, short buffer).
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\Registry
+
+func Test/check(failures: ptr<UInt32>, label: ptr<UInt8>, condition: Bool) : Void {
+    if condition {
+        print("ok", label)
+    } else {
+        print("FAIL", label)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func Test/finish(failures: UInt32) : Int32 {
+    if failures != 0 {
+        print("RESULT: FAIL", failures)
+        return 1
+    }
+    print("RESULT: PASS")
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    let parent/path: ptr<UInt8> = cast<ptr<UInt8>>("\Registry\Machine\Software\AELibrary")
+    let key/path: ptr<UInt8> = cast<ptr<UInt8>>("\Registry\Machine\Software\AELibrary\NtReg")
+    let child/path: ptr<UInt8> = cast<ptr<UInt8>>("\Registry\Machine\Software\AELibrary\NtReg\Child")
+
+    // --- clean any leftovers from an interrupted run -----------------------
+    var leftover: UInt64 = 0
+    if Nt/Succeeded(Nt/Reg/open(0, child/path, Nt/Reg/Key/All, &leftover)) {
+        Nt/Reg/delete/key(leftover)
+        Nt/Reg/close(leftover)
+    }
+    if Nt/Succeeded(Nt/Reg/open(0, key/path, Nt/Reg/Key/All, &leftover)) {
+        Nt/Reg/delete/key(leftover)
+        Nt/Reg/close(leftover)
+    }
+    if Nt/Succeeded(Nt/Reg/open(0, parent/path, Nt/Reg/Key/All, &leftover)) {
+        Nt/Reg/delete/key(leftover)
+        Nt/Reg/close(leftover)
+    }
+
+    // --- create -----------------------------------------------------------------
+    var parent: UInt64 = 0
+    var parent/created: UInt32 = 0
+    let parent/status: UInt32 = Nt/Reg/create(0, parent/path, Nt/Reg/Key/All, &parent, &parent/created)
+    Test/check(&failures, cast<ptr<UInt8>>("parent key created"), Nt/Succeeded(parent/status))
+    Test/check(&failures, cast<ptr<UInt8>>("parent key reports its disposition"),
+               parent/created == 1 || parent/created == 2)
+    Nt/Reg/close(parent)
+
+    var key: UInt64 = 0
+    var created: UInt32 = 0
+    let create/status: UInt32 = Nt/Reg/create(0, key/path, Nt/Reg/Key/All, &key, &created)
+    Test/check(&failures, cast<ptr<UInt8>>("test key created"), Nt/Succeeded(create/status))
+    Test/check(&failures, cast<ptr<UInt8>>("test key reports creation"), created == 1)
+    if Nt/Failed(create/status) {
+        return Test/finish(failures)
+    }
+
+    // --- typed writes ------------------------------------------------------
+    let string/status: UInt32 = Nt/Reg/set/string(key, cast<ptr<UInt8>>("Greeting"),
+                                                  cast<ptr<UInt8>>("hello registry"))
+    Test/check(&failures, cast<ptr<UInt8>>("string value written"), Nt/Succeeded(string/status))
+    let dword/status: UInt32 = Nt/Reg/set/dword(key, cast<ptr<UInt8>>("Count"), 4242)
+    Test/check(&failures, cast<ptr<UInt8>>("dword value written"), Nt/Succeeded(dword/status))
+    let qword/status: UInt32 = Nt/Reg/set/qword(key, cast<ptr<UInt8>>("Wide"), 0x1122334455667788)
+    Test/check(&failures, cast<ptr<UInt8>>("qword value written"), Nt/Succeeded(qword/status))
+    var blob: [4]UInt8
+    blob[0] = 1
+    blob[1] = 2
+    blob[2] = 3
+    blob[3] = 4
+    let binary/status: UInt32 = Nt/Reg/set/binary(key, cast<ptr<UInt8>>("Blob"), &blob[0], 4)
+    Test/check(&failures, cast<ptr<UInt8>>("binary value written"), Nt/Succeeded(binary/status))
+
+    // --- typed reads -------------------------------------------------------
+    var text: [128]UInt8
+    var needed: UInt64 = 0
+    let get/string: UInt32 = Nt/Reg/get/string(key, cast<ptr<UInt8>>("Greeting"), &text[0], 128, &needed)
+    Test/check(&failures, cast<ptr<UInt8>>("string value read"), Nt/Succeeded(get/string))
+    Test/check(&failures, cast<ptr<UInt8>>("string value has 15 bytes"), needed == 15)
+    Test/check(&failures, cast<ptr<UInt8>>("string value matches"),
+               text[0] == 104 && text[4] == 111 && text[12] == 114 && text[13] == 121)
+
+    var dword: UInt32 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("dword value read"),
+               Nt/Succeeded(Nt/Reg/get/dword(key, cast<ptr<UInt8>>("Count"), &dword)) && dword == 4242)
+
+    var qword: UInt64 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("qword value read"),
+               Nt/Succeeded(Nt/Reg/get/qword(key, cast<ptr<UInt8>>("Wide"), &qword)) && qword == 0x1122334455667788)
+
+    var read/blob: [16]UInt8
+    var blob/needed: UInt64 = 0
+    let blob/status: UInt32 = Nt/Reg/get/binary(key, cast<ptr<UInt8>>("Blob"), &read/blob[0], 16, &blob/needed)
+    Test/check(&failures, cast<ptr<UInt8>>("binary value read"), Nt/Succeeded(blob/status) && blob/needed == 4)
+    Test/check(&failures, cast<ptr<UInt8>>("binary value matches"),
+               read/blob[0] == 1 && read/blob[3] == 4)
+
+    // --- type and size failures --------------------------------------------
+    var wrong: UInt32 = 0
+    let wrong/type: UInt32 = Nt/Reg/get/dword(key, cast<ptr<UInt8>>("Greeting"), &wrong)
+    Test/check(&failures, cast<ptr<UInt8>>("reading a string as a dword is rejected"),
+               wrong/type == Nt/Status/Object/Type/Mismatch)
+
+    var short: [4]UInt8
+    var short/needed: UInt64 = 0
+    let short/status: UInt32 = Nt/Reg/get/string(key, cast<ptr<UInt8>>("Greeting"), &short[0], 4, &short/needed)
+    Test/check(&failures, cast<ptr<UInt8>>("short string buffer is rejected"),
+               short/status == Nt/Status/Buffer/Too/Small)
+    Test/check(&failures, cast<ptr<UInt8>>("short string buffer reports the need"), short/needed == 15)
+
+    let missing/value: UInt32 = Nt/Reg/get/dword(key, cast<ptr<UInt8>>("NoSuchValue"), &wrong)
+    Test/check(&failures, cast<ptr<UInt8>>("missing value is rejected"),
+               missing/value == Nt/Status/Object/Name/Not/Found)
+
+    // --- statistics and enumeration ---------------------------------------
+    var subkeys: UInt32 = 0
+    var values: UInt32 = 0
+    let counts/status: UInt32 = Nt/Reg/counts(key, &subkeys, &values)
+    Test/check(&failures, cast<ptr<UInt8>>("key statistics readable"), Nt/Succeeded(counts/status))
+    Test/check(&failures, cast<ptr<UInt8>>("key has four values"), values == 4)
+    Test/check(&failures, cast<ptr<UInt8>>("key has no subkeys yet"), subkeys == 0)
+
+    var child: UInt64 = 0
+    var child/created: UInt32 = 0
+    let child/status: UInt32 = Nt/Reg/create(key, cast<ptr<UInt8>>("Child"), Nt/Reg/Key/All,
+                                              &child, &child/created)
+    Test/check(&failures, cast<ptr<UInt8>>("child key created"), Nt/Succeeded(child/status))
+    Test/check(&failures, cast<ptr<UInt8>>("child key is new"), child/created == 1)
+    if Nt/Succeeded(child/status) {
+        Nt/Reg/close(child)
+    }
+    Nt/Reg/counts(key, &subkeys, &values)
+    Test/check(&failures, cast<ptr<UInt8>>("key now has one subkey"), subkeys == 1)
+
+    var sub/name: [128]UInt8
+    var sub/written: UInt64 = 0
+    let enum/key: UInt32 = Nt/Reg/enum/key/sub(key, 0, &sub/name[0], 128, &sub/written)
+    Test/check(&failures, cast<ptr<UInt8>>("subkey enumerated"), Nt/Succeeded(enum/key))
+    Test/check(&failures, cast<ptr<UInt8>>("subkey name is Child"), sub/written == 5 && sub/name[0] == 67)
+    let past/end: UInt32 = Nt/Reg/enum/key/sub(key, 1, &sub/name[0], 128, &sub/written)
+    Test/check(&failures, cast<ptr<UInt8>>("enumerating past the last subkey fails"),
+               past/end == Nt/Reg/Status/No/More/Entries)
+
+    // Enumerate every value name and check that the four written names appear.
+    var seen/greeting: Bool = false
+    var seen/count: Bool = false
+    var seen/wide: Bool = false
+    var seen/blob: Bool = false
+    var index: UInt32 = 0
+    var kind: UInt32 = 0
+    var value/name: [128]UInt8
+    var value/written: UInt64 = 0
+    while index < 8 {
+        let enum/value: UInt32 = Nt/Reg/enum/value(key, index, &value/name[0], 128,
+                                                    &value/written, &kind)
+        if Nt/Failed(enum/value) {
+            index = 8
+        } else {
+            if value/name[0] == 71 && value/name[1] == 114 {
+                seen/greeting = true
+                Test/check(&failures, cast<ptr<UInt8>>("string value is REG_SZ"),
+                           kind == Nt/Reg/Type/String)
+            } else if value/name[0] == 67 && value/name[1] == 111 {
+                seen/count = true
+                Test/check(&failures, cast<ptr<UInt8>>("dword value is REG_DWORD"),
+                           kind == Nt/Reg/Type/Dword)
+            } else if value/name[0] == 87 && value/name[1] == 105 {
+                seen/wide = true
+                Test/check(&failures, cast<ptr<UInt8>>("qword value is REG_QWORD"),
+                           kind == Nt/Reg/Type/Qword)
+            } else if value/name[0] == 66 && value/name[1] == 108 {
+                seen/blob = true
+                Test/check(&failures, cast<ptr<UInt8>>("binary value is REG_BINARY"),
+                           kind == Nt/Reg/Type/Binary)
+            }
+            index = index + 1
+        }
+    }
+    Test/check(&failures, cast<ptr<UInt8>>("all four value names enumerated"),
+               seen/greeting && seen/count && seen/wide && seen/blob)
+
+    // --- flush, delete, close ----------------------------------------------
+    Test/check(&failures, cast<ptr<UInt8>>("flush succeeds"),
+               Nt/Succeeded(Nt/Reg/flush(key)))
+    let delete/value: UInt32 = Nt/Reg/delete/value(key, cast<ptr<UInt8>>("Blob"))
+    Test/check(&failures, cast<ptr<UInt8>>("value deleted"), Nt/Succeeded(delete/value))
+    Nt/Reg/counts(key, &subkeys, &values)
+    Test/check(&failures, cast<ptr<UInt8>>("three values remain"), values == 3)
+
+    Test/check(&failures, cast<ptr<UInt8>>("key closed"), Nt/Reg/close(key))
+
+    // --- failure paths on a closed/absent key -------------------------------
+    // Deleting a key needs DELETE access, which KEY_READ does not include.
+    var absent: UInt64 = 0
+    let absent/status: UInt32 = Nt/Reg/open(0, key/path, Nt/Reg/Key/All, &absent)
+    Test/check(&failures, cast<ptr<UInt8>>("reopening the key succeeds"), Nt/Succeeded(absent/status))
+    var child/handle: UInt64 = 0
+    if Nt/Succeeded(Nt/Reg/open(0, child/path, Nt/Reg/Key/All, &child/handle)) {
+        Nt/Reg/delete/key(child/handle)
+        Nt/Reg/close(child/handle)
+    }
+    let delete/status: UInt32 = Nt/Reg/delete/key(absent)
+    Test/check(&failures, cast<ptr<UInt8>>("deleting the key succeeds"), Nt/Succeeded(delete/status))
+    Nt/Reg/close(absent)
+
+    var parent/handle: UInt64 = 0
+    if Nt/Succeeded(Nt/Reg/open(0, parent/path, Nt/Reg/Key/All, &parent/handle)) {
+        Nt/Reg/delete/key(parent/handle)
+        Nt/Reg/close(parent/handle)
+    }
+    let gone: UInt32 = Nt/Reg/open(0, key/path, Nt/Reg/Key/Read, &absent)
+    Test/check(&failures, cast<ptr<UInt8>>("deleted key cannot be opened"), Nt/Failed(gone))
+
+    return Test/finish(failures)
+}

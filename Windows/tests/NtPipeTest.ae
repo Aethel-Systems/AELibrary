@@ -1,0 +1,175 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/NtPipeTest - NT/Pipe on a real Windows x64 host.
+//
+// Creates one named pipe instance, opens three clients through the three
+// accepted spellings of the same object name (`\\.\pipe\`, `\??\pipe\`,
+// `\Device\NamedPipe\`), exchanges data in both directions, then exercises
+// LISTEN/DISCONNECT and the failure paths.
+//
+// Nothing is left behind: the pipe object disappears when the last handle is
+// closed, and no file is created.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\Pipe
+
+func Test/check(failures: ptr<UInt32>, label: ptr<UInt8>, condition: Bool) : Void {
+    if condition {
+        print("ok", label)
+    } else {
+        print("FAIL", label)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func Test/finish(failures: UInt32) : Int32 {
+    if failures != 0 {
+        print("RESULT: FAIL", failures)
+        return 1
+    }
+    print("RESULT: PASS")
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    let win32/name: ptr<UInt8> = cast<ptr<UInt8>>("\\.\pipe\AelPipeTest")
+    let nt/name: ptr<UInt8> = cast<ptr<UInt8>>("\??\pipe\AelPipeTest")
+    let device/name: ptr<UInt8> = cast<ptr<UInt8>>("\Device\NamedPipe\AelPipeTest")
+
+    // --- name synthesis -----------------------------------------------------
+    var generated: [64]UInt8
+    let units: UInt64 = Nt/Pipe/name(4242, &generated[0], 64)
+    Test/check(&failures, cast<ptr<UInt8>>("generated name has 16 characters"), units == 16)
+    Test/check(&failures, cast<ptr<UInt8>>("generated name carries the prefix"),
+               generated[0] == 92 && generated[1] == 63 && generated[6] == 112)
+    Test/check(&failures, cast<ptr<UInt8>>("generated name carries the id"),
+               generated[12] == 52 && generated[15] == 50)
+
+    // --- server -------------------------------------------------------------
+    var server: UInt64 = 0
+    let create/status: UInt32 = Nt/Pipe/create/name(&server, win32/name, Nt/Pipe/Access/Duplex,
+                                                     Nt/Pipe/Type/Byte/Stream, 4, 4096, 4096, 1000)
+    Test/check(&failures, cast<ptr<UInt8>>("pipe created"), Nt/Succeeded(create/status))
+    Test/check(&failures, cast<ptr<UInt8>>("pipe handle returned"), server != 0)
+    if Nt/Failed(create/status) {
+        return Test/finish(failures)
+    }
+
+    // --- three spellings of the client name --------------------------------
+    var client: UInt64 = 0
+    let open/status: UInt32 = Nt/Pipe/client/open(win32/name, Nt/Pipe/Access/Duplex, &client)
+    Test/check(&failures, cast<ptr<UInt8>>("client opened through the Win32 spelling"),
+               Nt/Succeeded(open/status) && client != 0)
+
+    // --- client -> server ---------------------------------------------------
+    var ping: [8]UInt8
+    ping[0] = 80
+    ping[1] = 73
+    ping[2] = 78
+    ping[3] = 71
+    var written: UInt64 = 0
+    let write/status: UInt32 = Nt/Pipe/write(client, &ping[0] as ptr<Void>, 4, &written)
+    Test/check(&failures, cast<ptr<UInt8>>("client write succeeds"), Nt/Succeeded(write/status))
+    Test/check(&failures, cast<ptr<UInt8>>("client wrote four bytes"), written == 4)
+
+    var inbound: [8]UInt8
+    var got: UInt64 = 0
+    let read/status: UInt32 = Nt/Pipe/read(server, &inbound[0] as ptr<Void>, 4, &got)
+    Test/check(&failures, cast<ptr<UInt8>>("server read succeeds"), Nt/Succeeded(read/status))
+    Test/check(&failures, cast<ptr<UInt8>>("server read four bytes"), got == 4)
+    Test/check(&failures, cast<ptr<UInt8>>("server received PING"),
+               inbound[0] == 80 && inbound[1] == 73 && inbound[2] == 78 && inbound[3] == 71)
+
+    // --- server -> client ---------------------------------------------------
+    var pong: [8]UInt8
+    pong[0] = 80
+    pong[1] = 79
+    pong[2] = 78
+    pong[3] = 71
+    let reply/status: UInt32 = Nt/Pipe/write(server, &pong[0] as ptr<Void>, 4, &written)
+    Test/check(&failures, cast<ptr<UInt8>>("server write succeeds"),
+               Nt/Succeeded(reply/status) && written == 4)
+    var outbound: [8]UInt8
+    let receive/status: UInt32 = Nt/Pipe/read(client, &outbound[0] as ptr<Void>, 4, &got)
+    Test/check(&failures, cast<ptr<UInt8>>("client read succeeds"),
+               Nt/Succeeded(receive/status) && got == 4)
+    Test/check(&failures, cast<ptr<UInt8>>("client received PONG"),
+               outbound[0] == 80 && outbound[1] == 79 && outbound[2] == 78 && outbound[3] == 71)
+
+    // --- LISTEN on an already connected instance ---------------------------
+    var accepted: UInt64 = 0
+    let accept/status: UInt32 = Nt/Pipe/accept(server, &accepted)
+    Test/check(&failures, cast<ptr<UInt8>>("accept on a connected instance reports that"),
+               accept/status == Nt/Pipe/Status/Connected)
+    Test/check(&failures, cast<ptr<UInt8>>("accept returns no client handle when it fails"),
+               accepted == 0)
+
+    // --- disconnect ---------------------------------------------------------
+    let disconnect/status: UInt32 = Nt/Pipe/disconnect(server)
+    Test/check(&failures, cast<ptr<UInt8>>("server disconnect succeeds"),
+               Nt/Succeeded(disconnect/status))
+    let client/disconnect: UInt32 = Nt/Pipe/disconnect(client)
+    Test/check(&failures, cast<ptr<UInt8>>("client cannot disconnect a served pipe"),
+               Nt/Failed(client/disconnect))
+
+    Test/check(&failures, cast<ptr<UInt8>>("client closed"), Nt/Pipe/close(client))
+    Test/check(&failures, cast<ptr<UInt8>>("server closed"), Nt/Pipe/close(server))
+    Test/check(&failures, cast<ptr<UInt8>>("second close is refused"), !Nt/Pipe/close(server))
+
+    // --- the other two spellings, each on its own instance -----------------
+    // A client can only connect to an existing server instance, so every
+    // spelling needs its own pipe.
+    var nt/server: UInt64 = 0
+    let nt/create: UInt32 = Nt/Pipe/create/name(&nt/server, nt/name, Nt/Pipe/Access/Duplex,
+                                                 Nt/Pipe/Type/Byte/Stream, 1, 4096, 4096, 1000)
+    Test/check(&failures, cast<ptr<UInt8>>("pipe created through the NT spelling"),
+               Nt/Succeeded(nt/create))
+    if Nt/Succeeded(nt/create) {
+        var nt/client: UInt64 = 0
+        Test/check(&failures, cast<ptr<UInt8>>("client opened through the NT spelling"),
+                   Nt/Succeeded(Nt/Pipe/client/open(nt/name, Nt/Pipe/Access/Duplex, &nt/client)))
+        if nt/client != 0 {
+            Nt/Pipe/close(nt/client)
+        }
+        Nt/Pipe/close(nt/server)
+    }
+
+    var dev/server: UInt64 = 0
+    let dev/create: UInt32 = Nt/Pipe/create/name(&dev/server, device/name, Nt/Pipe/Access/Duplex,
+                                                  Nt/Pipe/Type/Byte/Stream, 1, 4096, 4096, 1000)
+    Test/check(&failures, cast<ptr<UInt8>>("pipe created through the device spelling"),
+               Nt/Succeeded(dev/create))
+    if Nt/Succeeded(dev/create) {
+        var dev/client: UInt64 = 0
+        Test/check(&failures, cast<ptr<UInt8>>("client opened through the device spelling"),
+                   Nt/Succeeded(Nt/Pipe/client/open(device/name, Nt/Pipe/Access/Duplex, &dev/client)))
+        if dev/client != 0 {
+            Nt/Pipe/close(dev/client)
+        }
+        Nt/Pipe/close(dev/server)
+    }
+
+    // --- failure paths ------------------------------------------------------
+    var bad: UInt64 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("an empty name is rejected"),
+               Nt/Pipe/create/name(&bad, cast<ptr<UInt8>>(""), Nt/Pipe/Access/Duplex,
+                                   Nt/Pipe/Type/Byte/Stream, 1, 4096, 4096, 0) == Nt/Status/Invalid/Parameter)
+    Test/check(&failures, cast<ptr<UInt8>>("zero instances is rejected"),
+               Nt/Pipe/create/name(&bad, win32/name, Nt/Pipe/Access/Duplex,
+                                   Nt/Pipe/Type/Byte/Stream, 0, 4096, 4096, 0) == Nt/Status/Invalid/Parameter)
+    Test/check(&failures, cast<ptr<UInt8>>("zero buffers are rejected"),
+               Nt/Pipe/create/name(&bad, win32/name, Nt/Pipe/Access/Duplex,
+                                   Nt/Pipe/Type/Byte/Stream, 1, 0, 0, 0) == Nt/Status/Invalid/Parameter)
+    Test/check(&failures, cast<ptr<UInt8>>("opening a missing pipe fails"),
+               Nt/Failed(Nt/Pipe/client/open(cast<ptr<UInt8>>("\\.\pipe\AelPipeAbsent"),
+                                             Nt/Pipe/Access/Duplex, &bad)))
+    Test/check(&failures, cast<ptr<UInt8>>("reading zero bytes is rejected"),
+               Nt/Pipe/read(0, &inbound[0] as ptr<Void>, 0, &got) == Nt/Status/Invalid/Parameter)
+    Test/check(&failures, cast<ptr<UInt8>>("writing to a closed pipe fails"),
+               Nt/Failed(Nt/Pipe/write(server, &pong[0] as ptr<Void>, 4, &written)))
+
+    return Test/finish(failures)
+}

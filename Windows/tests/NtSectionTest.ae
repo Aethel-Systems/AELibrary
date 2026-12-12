@@ -1,0 +1,164 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/NtSectionTest - NT/Section on a real Windows host.
+//
+// Covers pagefile-backed sections (create/map/write/query/unmap/close),
+// file-backed sections and the failure paths (zero size, bad handle, missing
+// file).  The temporary file lives in C:\Users\jyld\aetheltest\Nt-Section and is
+// removed again.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\Memory
+import CORE\NT\Device
+import CORE\NT\Section
+
+let Test/Dir: UInt64 = 0
+
+func Test/check(failures: ptr<UInt32>, label: ptr<UInt8>, condition: Bool) : Void {
+    if condition {
+        print("ok", label)
+    } else {
+        print("FAIL", label)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func Test/finish(failures: UInt32) : Int32 {
+    if failures != 0 {
+        print("RESULT: FAIL", failures)
+        return 1
+    }
+    print("RESULT: PASS")
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    let dir: ptr<UInt8> = cast<ptr<UInt8>>("C:\Users\jyld\aetheltest\Nt-Section")
+    let file: ptr<UInt8> = cast<ptr<UInt8>>("C:\Users\jyld\aetheltest\Nt-Section\data.bin")
+
+    // --- pagefile-backed section ------------------------------------------
+    var section: UInt64 = 0
+    let create/status: UInt32 = Nt/Section/create(65536, Nt/Page/Read/Write, &section)
+    Test/check(&failures, cast<ptr<UInt8>>("create succeeds"), Nt/Succeeded(create/status))
+    if Nt/Failed(create/status) {
+        return Test/finish(failures)
+    }
+
+    var base: UInt64 = 0
+    var view: UInt64 = 0
+    let map/status: UInt32 = Nt/Section/map(section, Nt/Section/Current/Process, &base, &view,
+                                             Nt/Page/Read/Write, 0)
+    Test/check(&failures, cast<ptr<UInt8>>("map succeeds"), Nt/Succeeded(map/status))
+    Test/check(&failures, cast<ptr<UInt8>>("view is page aligned"), Nt/Mem/aligned(base))
+    Test/check(&failures, cast<ptr<UInt8>>("view is 64 KiB"), view == 65536)
+    if Nt/Succeeded(map/status) {
+        let cell: ptr<UInt64> = base as ptr<UInt64>
+        cell[0] = 0x1122334455667788
+        Test/check(&failures, cast<ptr<UInt8>>("view is writable"),
+                   cell[0] == 0x1122334455667788)
+        var probe: Nt/MemoryBasicInformation
+        var length: UInt64 = 0
+        Nt/Mem/query(base, &probe, &length)
+        Test/check(&failures, cast<ptr<UInt8>>("view is mapped memory"),
+                   probe\kind == Nt/Mem/Mapped)
+        let unmap/status: UInt32 = Nt/Section/unmap/current(base)
+        Test/check(&failures, cast<ptr<UInt8>>("unmap succeeds"), Nt/Succeeded(unmap/status))
+    }
+
+    var info: Nt/Section/BasicInformation
+    var length: UInt64 = 0
+    let query/status: UInt32 = Nt/Section/query(section, &info, &length)
+    Test/check(&failures, cast<ptr<UInt8>>("query succeeds"), Nt/Succeeded(query/status))
+    Test/check(&failures, cast<ptr<UInt8>>("query reports 24 bytes"), length == 24)
+    Test/check(&failures, cast<ptr<UInt8>>("section size is 64 KiB"), info\size == 65536)
+
+    // NtExtendSection only grows a *file-backed* section; on a pagefile section
+    // it answers STATUS_NOT_MAPPED_DATA, so the success path is exercised below.
+    let bad/extend: UInt32 = Nt/Section/extend(0, 131072)
+    Test/check(&failures, cast<ptr<UInt8>>("extend of a null section is rejected"),
+               bad/extend == Nt/Status/Invalid/Parameter)
+    Test/check(&failures, cast<ptr<UInt8>>("close succeeds"), Nt/Section/close(section))
+
+    // --- file-backed section ------------------------------------------------
+    let dir/status: UInt32 = Nt/Device/directory/create(dir)
+    Test/check(&failures, cast<ptr<UInt8>>("temp directory created"), Nt/Succeeded(dir/status))
+
+    var file/handle: UInt64 = 0
+    let file/status: UInt32 = Nt/Device/create(file,
+                                                Nt/Access/File/Generic/Write | Nt/Access/Delete,
+                                                Nt/Share/All, &file/handle)
+    Test/check(&failures, cast<ptr<UInt8>>("data file created"), Nt/Succeeded(file/status))
+    if Nt/Succeeded(file/status) {
+        var payload: [16]UInt8
+        payload[0] = 65
+        payload[1] = 69
+        payload[2] = 76
+        payload[3] = 83
+        payload[4] = 69
+        payload[5] = 67
+        payload[6] = 84
+        payload[7] = 73
+        payload[8] = 79
+        payload[9] = 78
+        payload[10] = 0
+        var written: UInt64 = 0
+        let write/status: UInt32 = Nt/Device/write(file/handle, &payload[0] as ptr<Void>, 16, &written)
+        Test/check(&failures, cast<ptr<UInt8>>("data file written"), Nt/Succeeded(write/status) && written == 16)
+        Nt/Runtime/close(file/handle)
+    }
+
+    var file/section: UInt64 = 0
+    let file/create/status: UInt32 = Nt/Section/file/create(file,
+                                                             Nt/Access/File/Generic/Read | Nt/Access/File/Generic/Write,
+                                                             0, &file/section)
+    Test/check(&failures, cast<ptr<UInt8>>("file section created"), Nt/Succeeded(file/create/status))
+    if Nt/Succeeded(file/create/status) {
+        var file/base: UInt64 = 0
+        var file/view: UInt64 = 0
+        let file/map: UInt32 = Nt/Section/map(file/section, Nt/Section/Current/Process,
+                                               &file/base, &file/view, Nt/Page/Read/Write, 0)
+        Test/check(&failures, cast<ptr<UInt8>>("file section mapped"), Nt/Succeeded(file/map))
+        Test/check(&failures, cast<ptr<UInt8>>("file view covers 4096 bytes"), file/view == 4096)
+        if Nt/Succeeded(file/map) {
+            let text: ptr<UInt8> = file/base as ptr<UInt8>
+            Test/check(&failures, cast<ptr<UInt8>>("mapped file contains the payload"),
+                       text[0] == 65 && text[1] == 69 && text[9] == 78)
+            Nt/Section/unmap/current(file/base)
+        }
+        let extend/status: UInt32 = Nt/Section/extend(file/section, 8192)
+        Test/check(&failures, cast<ptr<UInt8>>("extend of a file section succeeds"),
+                   Nt/Succeeded(extend/status))
+        var file/info: Nt/Section/BasicInformation
+        var file/length: UInt64 = 0
+        Nt/Section/query(file/section, &file/info, &file/length)
+        Test/check(&failures, cast<ptr<UInt8>>("file section grew to 8 KiB"),
+                   file/info\size == 8192)
+        Nt/Section/close(file/section)
+    }
+    Nt/Device/delete(file)
+    Nt/Device/directory/remove(dir)
+
+    // --- failure paths ------------------------------------------------------
+    var bad: UInt64 = 0
+    let zero/size: UInt32 = Nt/Section/create(0, Nt/Page/Read/Write, &bad)
+    Test/check(&failures, cast<ptr<UInt8>>("zero-size section is rejected"),
+               zero/size == Nt/Status/Invalid/Parameter)
+    var bad/base: UInt64 = 0
+    var bad/view: UInt64 = 0
+    let bad/map: UInt32 = Nt/Section/map(0, Nt/Section/Current/Process, &bad/base, &bad/view,
+                                          Nt/Page/Read/Write, 0)
+    Test/check(&failures, cast<ptr<UInt8>>("map of a null handle is rejected"),
+               bad/map == Nt/Status/Invalid/Handle)
+    let missing: UInt32 = Nt/Section/file/create(
+        cast<ptr<UInt8>>("C:\Users\jyld\aetheltest\Nt-Section\absent.bin"),
+        Nt/Access/File/Generic/Read, 0, &bad)
+    Test/check(&failures, cast<ptr<UInt8>>("missing file is rejected"), Nt/Failed(missing))
+    let bad/unmap: UInt32 = Nt/Section/unmap(Nt/Section/Current/Process, 0)
+    Test/check(&failures, cast<ptr<UInt8>>("unmap of zero is rejected"),
+               bad/unmap == Nt/Status/Invalid/Parameter)
+
+    return Test/finish(failures)
+}

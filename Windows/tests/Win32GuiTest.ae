@@ -1,0 +1,317 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32GuiTest - headless user32 + GDI gate.
+//
+// Runs without a visible desktop: it registers a class, creates a
+// HWND_MESSAGE window, sets/reads its text, arms a WM_TIMER, pumps the queue
+// with PeekMessage (never GetMessage, so it cannot hang), checks DPI and
+// monitor queries, and draws into an off-screen GDI memory DC (text extent,
+// BitBlt and the msimg32 AlphaBlend import).
+//
+// The window procedure is an ordinary Aethelium function: taking its address
+// makes the compiler emit the Microsoft x64 ABI thunk Windows calls.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Gui
+import CORE\Win32\Gdi
+
+use "../ABI/kernel32.aecb"
+
+@link(dll: "kernel32", symbol: "Sleep")
+extern func Kernel/Time/Sleep(milliseconds: UInt32) : Void
+
+var Test/wndproc/calls: UInt64 = 0
+var Test/create/count: UInt64 = 0
+var Test/timer/count: UInt64 = 0
+var Test/paint/count: UInt64 = 0
+var Test/text/equal: UInt64 = 0
+
+func Test/window/proc(hwnd: UInt64, msg: UInt32, wp: UInt64, lp: Int64) : Int64 {
+    Test/wndproc/calls = Test/wndproc/calls + 1
+    if msg == Win32/Gui/WM/CREATE {
+        Test/create/count = Test/create/count + 1
+        return 0
+    }
+    if msg == Win32/Gui/WM/TIMER {
+        Test/timer/count = Test/timer/count + 1
+        return 0
+    }
+    if msg == Win32/Gui/WM/PAINT {
+        Test/paint/count = Test/paint/count + 1
+        return 0
+    }
+    if msg == Win32/Gui/WM/DESTROY {
+        Win32/Gui/message/quit(0)
+        return 0
+    }
+    return Win32/Gui/default/window/proc(hwnd, msg, wp, lp)
+}
+
+func Test/utf8/equal(actual: ptr<UInt8>, expected: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while actual[i] != 0 || expected[i] != 0 {
+        if actual[i] != expected[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    if Win32/Gui/module/handle() == 0 {
+        print("FAIL gui module handle")
+        return 1
+    }
+    print("gui module handle ok")
+
+    // Optional: a manifest may already own DPI awareness, so a refusal is fine.
+    let aware: Bool = Win32/Gui/dpi/set/awareness(Win32/Gui/DPI/PER/MONITOR/V2)
+    print("gui dpi awareness requested ok", aware)
+
+    var class/name: [64]UInt16
+    var title: [64]UInt16
+    if !Win32/Gui/text/wide(cast<ptr<UInt8>>(cast<UInt64>("AelWin32GuiTest")), &class/name[0], 64) {
+        print("FAIL gui class name")
+        return 2
+    }
+    if !Win32/Gui/text/wide(cast<ptr<UInt8>>(cast<UInt64>("AELibrary Win32 GUI Test")), &title[0], 64) {
+        print("FAIL gui title")
+        return 3
+    }
+
+    var desc: Win32/Gui/WndClassEx
+    Win32/Gui/class/init/full(&desc, &class/name[0], cast<UInt64>(&Test/window/proc),
+                              Win32/Gui/cursor/load(Win32/Gui/CURSOR/ARROW), 0)
+    if desc\size != 80 {
+        print("FAIL gui wndclassex size", desc\size as UInt64)
+        failures = failures + 1
+    }
+    if !Win32/Gui/register/class(&desc) {
+        print("FAIL gui register class", Win32/Gui/last/error() as UInt64)
+        return 4
+    }
+    print("gui class ok")
+
+    let hwnd: UInt64 = Win32/Gui/window/create/message(&class/name[0], &title[0],
+                                                       Win32/Gui/module/handle())
+    if hwnd == 0 {
+        print("FAIL gui create message window", Win32/Gui/last/error() as UInt64)
+        return 5
+    }
+    print("gui window created ok")
+    if !Win32/Gui/window/valid(hwnd) {
+        print("FAIL gui is window")
+        failures = failures + 1
+    }
+    if !Win32/Gui/window/text/set(hwnd, cast<ptr<UInt8>>(cast<UInt64>("Aethel Window"))) {
+        print("FAIL gui set window text")
+        failures = failures + 1
+    }
+    var text: [64]UInt8
+    let got: UInt64 = Win32/Gui/window/text/get(hwnd, &text[0], 64)
+    if got == 0 || !Test/utf8/equal(&text[0], cast<ptr<UInt8>>(cast<UInt64>("Aethel Window"))) {
+        print("FAIL gui window text round trip")
+        failures = failures + 1
+    } else {
+        print("gui window text ok")
+    }
+
+    var client: Win32/Gui/Rect
+    if !Win32/Gui/window/client/rect(hwnd, &client) {
+        print("FAIL gui client rect")
+        failures = failures + 1
+    } else {
+        print("gui client rect ok")
+    }
+
+    let dpi: UInt32 = Win32/Gui/dpi/window(hwnd)
+    if dpi < 48 {
+        print("FAIL gui dpi", dpi as UInt64)
+        failures = failures + 1
+    } else {
+        print("gui dpi ok")
+    }
+
+    let monitor: UInt64 = Win32/Gui/monitor/from/window(hwnd, Win32/Gui/MONITOR/DEFAULT/TO/NEAREST)
+    var info: Win32/Gui/MonitorInfo
+    if monitor == 0 || !Win32/Gui/monitor/info(monitor, &info) {
+        print("FAIL gui monitor")
+        failures = failures + 1
+    } else if info\monitor\right <= info\monitor\left || info\monitor\bottom <= info\monitor\top {
+        print("FAIL gui monitor geometry")
+        failures = failures + 1
+    } else {
+        print("gui monitor ok")
+    }
+
+    let timer: UInt64 = Win32/Gui/timer/set(hwnd, 7, 10, 0)
+    if timer == 0 {
+        print("FAIL gui set timer", Win32/Gui/last/error() as UInt64)
+        failures = failures + 1
+    }
+    var msg: Win32/Gui/Msg
+    var spins: UInt64 = 0
+    while spins < 400 {
+        if Win32/Gui/message/peek(&msg, 0) {
+            if msg\message == Win32/Gui/WM/QUIT {
+                break
+            }
+            Win32/Gui/message/translate(&msg)
+            Win32/Gui/message/dispatch(&msg)
+        } else {
+            Kernel/Time/Sleep(2)
+        }
+        spins = spins + 1
+    }
+    if timer != 0 {
+        Win32/Gui/timer/kill(hwnd, 7)
+    }
+    if Test/timer/count == 0 {
+        print("FAIL gui timer messages")
+        failures = failures + 1
+    } else {
+        print("gui timer messages ok")
+    }
+    if Test/create/count == 0 {
+        print("FAIL gui wm create")
+        failures = failures + 1
+    }
+
+    // Paint plumbing: invalidating a message-only window may be a no-op, so
+    // failure to receive WM_PAINT is tolerated; the GDI section below is the
+    // real drawing gate.
+    Win32/Gui/window/invalidate(hwnd, true)
+    Win32/Gui/window/update(hwnd)
+    var paint/spins: UInt64 = 0
+    while paint/spins < 20 {
+        if Win32/Gui/message/peek(&msg, 0) {
+            if msg\message == Win32/Gui/WM/QUIT {
+                break
+            }
+            Win32/Gui/message/translate(&msg)
+            Win32/Gui/message/dispatch(&msg)
+        } else {
+            Kernel/Time/Sleep(1)
+        }
+        paint/spins = paint/spins + 1
+    }
+    print("gui paint plumbing ok", Test/paint/count as UInt64)
+
+    // Hotkeys may be unavailable in a non-interactive window station; the call
+    // must still fail cleanly rather than crash.
+    let hotkey: Bool = Win32/Gui/hotkey/register(hwnd, 1,
+                                                 Win32/Gui/MOD/CONTROL | Win32/Gui/MOD/ALT, 65)
+    if hotkey {
+        Win32/Gui/hotkey/unregister(hwnd, 1)
+    }
+    print("gui hotkey path ok", hotkey)
+
+    // --- GDI memory DC ------------------------------------------------------
+    var dc: UInt64 = 0
+    var bitmap: UInt64 = 0
+    if !Win32/Gdi/create/surface(0, 64, 64, &dc, &bitmap) {
+        print("FAIL gdi create surface", Win32/Gui/last/error() as UInt64)
+        Win32/Gui/window/destroy(hwnd)
+        Win32/Gui/unregister/class(&class/name[0], Win32/Gui/module/handle())
+        return 6
+    }
+    var rect: Win32/Gdi/Rect
+    Win32/Gdi/rect/set(&rect, 0, 0, 64, 64)
+    if !Win32/Gdi/fill/color(dc, &rect, 0x000000FF) {
+        print("FAIL gdi fill")
+        failures = failures + 1
+    }
+    let pixel: UInt32 = Win32/Gdi/pixel/get(dc, 4, 4)
+    if pixel != 0x000000FF {
+        print("FAIL gdi pixel", pixel as UInt64)
+        failures = failures + 1
+    }
+    let font: UInt64 = Win32/Gdi/font/create(16, Win32/Gdi/FW/NORMAL, false, false,
+                                            Win32/Gdi/QUALITY/CLEARTYPE,
+                                            cast<ptr<UInt8>>(cast<UInt64>("Segoe UI")))
+    if font != 0 {
+        Win32/Gdi/select(dc, font)
+    }
+    Win32/Gdi/SetTextColor(dc, 0x00FFFFFF)
+    Win32/Gdi/SetBkMode(dc, Win32/Gdi/BK/TRANSPARENT)
+    var size: Win32/Gdi/Size
+    if !Win32/Gdi/text/extent(dc, cast<ptr<UInt8>>(cast<UInt64>("Hello")), &size) {
+        print("FAIL gdi text extent")
+        failures = failures + 1
+    } else if size\cx <= 0 || size\cy <= 0 {
+        print("FAIL gdi text extent empty")
+        failures = failures + 1
+    } else {
+        print("gdi text extent ok")
+    }
+    if !Win32/Gdi/text/out(dc, 2, 2, cast<ptr<UInt8>>(cast<UInt64>("Hello"))) {
+        print("FAIL gdi text out")
+        failures = failures + 1
+    }
+    let caps: Int32 = Win32/Gdi/caps(dc, Win32/Gdi/DEVICE/BITSPIXEL)
+    if caps < 8 {
+        print("FAIL gdi device caps", caps as UInt64)
+        failures = failures + 1
+    } else {
+        print("gdi device caps ok")
+    }
+
+    // BitBlt copy within the memory surface.
+    if !Win32/Gdi/copy(dc, 0, 40, 8, 8, dc, 0, 0, Win32/Gdi/ROP/SRCCOPY) {
+        print("FAIL gdi bitblt")
+        failures = failures + 1
+    } else if Win32/Gdi/pixel/get(dc, 2, 42) != 0x000000FF {
+        print("FAIL gdi bitblt pixel")
+        failures = failures + 1
+    } else {
+        print("gdi bitblt ok")
+    }
+
+    // AlphaBlend through the msimg32 import (constant alpha, opaque copy).
+    var dst/dc: UInt64 = 0
+    var dst/bitmap: UInt64 = 0
+    if !Win32/Gdi/create/surface(0, 8, 8, &dst/dc, &dst/bitmap) {
+        print("FAIL gdi alpha surface")
+        failures = failures + 1
+    } else {
+        if Win32/Gdi/alpha/blend/constant(dst/dc, 0, 0, 8, 8, dc, 0, 0, 8, 8, 255) {
+            if Win32/Gdi/pixel/get(dst/dc, 1, 1) == 0x000000FF {
+                print("gdi alpha blend ok")
+            } else {
+                print("FAIL gdi alpha blend pixel")
+                failures = failures + 1
+            }
+        } else {
+            print("FAIL gdi alpha blend")
+            failures = failures + 1
+        }
+        Win32/Gdi/release/surface(dst/dc, dst/bitmap)
+    }
+
+    if font != 0 {
+        Win32/Gdi/delete(font)
+    }
+    Win32/Gdi/release/surface(dc, bitmap)
+
+    if !Win32/Gui/window/destroy(hwnd) {
+        print("FAIL gui destroy window")
+        failures = failures + 1
+    } else {
+        print("gui destroy ok")
+    }
+    if !Win32/Gui/unregister/class(&class/name[0], Win32/Gui/module/handle()) {
+        print("FAIL gui unregister class")
+        failures = failures + 1
+    } else {
+        print("gui unregister ok")
+    }
+
+    if failures != 0 {
+        print("RESULT FAIL")
+        return 7
+    }
+    print("RESULT PASS")
+    return 0
+}

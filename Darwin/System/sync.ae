@@ -1,0 +1,302 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/System/Sync - pthread and os_unfair_lock synchronization.
+//
+// The opaque pthread objects are modelled as their exact Darwin arm64 sizes:
+//   pthread_mutex_t   64 bytes (8 x UInt64)
+//   pthread_cond_t    48 bytes (6 x UInt64)
+//   pthread_rwlock_t 200 bytes (25 x UInt64)
+//   pthread_once_t    16 bytes (2 x UInt64)
+//   sem_t              4 bytes (Int32)
+//   os_unfair_lock     4 bytes (Int32)
+// Arrays of UInt64 give the natural 8-byte alignment libSystem expects.
+//
+// Darwin note: sem_init/sem_destroy are exported but the kernel returns ENOSYS
+// (78); POSIX unnamed semaphores are not implemented on macOS.  The bindings
+// are kept for ABI completeness -- use Darwin/Mutex + Darwin/Cond instead.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+
+const Darwin/Mutex/Kind/Normal:     Int32 = 0
+const Darwin/Mutex/Kind/Error/Check: Int32 = 1
+const Darwin/Mutex/Kind/Recursive:  Int32 = 2
+
+struct Darwin/Mutex {
+    words: [8]UInt64
+}
+
+struct Darwin/Mutex/Attributes {
+    words: [2]UInt64
+}
+
+struct Darwin/Cond {
+    words: [6]UInt64
+}
+
+struct Darwin/Cond/Attributes {
+    words: [2]UInt64
+}
+
+struct Darwin/RwLock {
+    words: [25]UInt64
+}
+
+struct Darwin/Once {
+    words: [2]UInt64
+}
+
+@packed
+struct Darwin/Semaphore {
+    value: Int32
+}
+
+@packed
+struct Darwin/Unfair/Lock {
+    value: Int32
+}
+
+// ---------------------------------------------------------------------------
+// Mutex
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: "pthread_mutex_init")
+extern func Darwin/Mutex/Init(mutex: ptr<Darwin/Mutex>,
+                              attributes: ptr<Darwin/Mutex/Attributes>) : Int32
+
+@link(dylib: \System, symbol: "pthread_mutex_lock")
+extern func Darwin/Mutex/Lock(mutex: ptr<Darwin/Mutex>) : Int32
+
+@link(dylib: \System, symbol: "pthread_mutex_trylock")
+extern func Darwin/Mutex/Try/Lock(mutex: ptr<Darwin/Mutex>) : Int32
+
+@link(dylib: \System, symbol: "pthread_mutex_unlock")
+extern func Darwin/Mutex/Unlock(mutex: ptr<Darwin/Mutex>) : Int32
+
+@link(dylib: \System, symbol: "pthread_mutex_destroy")
+extern func Darwin/Mutex/Destroy(mutex: ptr<Darwin/Mutex>) : Int32
+
+@link(dylib: \System, symbol: "pthread_mutexattr_init")
+extern func Darwin/Mutex/Attributes/Init(attributes: ptr<Darwin/Mutex/Attributes>) : Int32
+
+@link(dylib: \System, symbol: "pthread_mutexattr_settype")
+extern func Darwin/Mutex/Attributes/Set/Kind(attributes: ptr<Darwin/Mutex/Attributes>,
+                                             kind: Int32) : Int32
+
+@link(dylib: \System, symbol: "pthread_mutexattr_destroy")
+extern func Darwin/Mutex/Attributes/Destroy(attributes: ptr<Darwin/Mutex/Attributes>) : Int32
+
+// ---------------------------------------------------------------------------
+// Condition variable
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: "pthread_cond_init")
+extern func Darwin/Cond/Init(condition: ptr<Darwin/Cond>,
+                             attributes: ptr<Darwin/Cond/Attributes>) : Int32
+
+@link(dylib: \System, symbol: "pthread_cond_wait")
+extern func Darwin/Cond/Wait(condition: ptr<Darwin/Cond>,
+                             mutex: ptr<Darwin/Mutex>) : Int32
+
+@link(dylib: \System, symbol: "pthread_cond_timedwait")
+extern func Darwin/Cond/Timed/Wait(condition: ptr<Darwin/Cond>,
+                                   mutex: ptr<Darwin/Mutex>,
+                                   deadline: ptr<Darwin/Timespec>) : Int32
+
+@link(dylib: \System, symbol: "pthread_cond_signal")
+extern func Darwin/Cond/Signal(condition: ptr<Darwin/Cond>) : Int32
+
+@link(dylib: \System, symbol: "pthread_cond_broadcast")
+extern func Darwin/Cond/Broadcast(condition: ptr<Darwin/Cond>) : Int32
+
+@link(dylib: \System, symbol: "pthread_cond_destroy")
+extern func Darwin/Cond/Destroy(condition: ptr<Darwin/Cond>) : Int32
+
+// ---------------------------------------------------------------------------
+// Reader/writer lock
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: "pthread_rwlock_init")
+extern func Darwin/RwLock/Init(lock: ptr<Darwin/RwLock>,
+                               attributes: ptr<UInt8>) : Int32
+
+@link(dylib: \System, symbol: "pthread_rwlock_rdlock")
+extern func Darwin/RwLock/Read/Lock(lock: ptr<Darwin/RwLock>) : Int32
+
+@link(dylib: \System, symbol: "pthread_rwlock_tryrdlock")
+extern func Darwin/RwLock/Try/Read/Lock(lock: ptr<Darwin/RwLock>) : Int32
+
+@link(dylib: \System, symbol: "pthread_rwlock_wrlock")
+extern func Darwin/RwLock/Write/Lock(lock: ptr<Darwin/RwLock>) : Int32
+
+@link(dylib: \System, symbol: "pthread_rwlock_trywrlock")
+extern func Darwin/RwLock/Try/Write/Lock(lock: ptr<Darwin/RwLock>) : Int32
+
+@link(dylib: \System, symbol: "pthread_rwlock_unlock")
+extern func Darwin/RwLock/Unlock(lock: ptr<Darwin/RwLock>) : Int32
+
+@link(dylib: \System, symbol: "pthread_rwlock_destroy")
+extern func Darwin/RwLock/Destroy(lock: ptr<Darwin/RwLock>) : Int32
+
+// ---------------------------------------------------------------------------
+// Once (zero the Darwin/Once object before its first use)
+//
+// The routine is a UInt64 machine address: use cast<UInt64>(Module/Function)
+// (an Aethelium function), or Darwin/Module/symbol for a libSystem export.
+// `&function` is not the address on arm64 and lowers to 0.
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: "pthread_once")
+extern func Darwin/Once/Perform(once: ptr<Darwin/Once>,
+                                routine: UInt64) : Int32
+
+// ---------------------------------------------------------------------------
+// os_unfair_lock (the modern Darwin replacement for the spinlock)
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: "os_unfair_lock_lock")
+extern func Darwin/Unfair/Lock/Lock(lock: ptr<Darwin/Unfair/Lock>) : Void
+
+@link(dylib: \System, symbol: "os_unfair_lock_trylock")
+extern func Darwin/Unfair/Lock/Try/Lock(lock: ptr<Darwin/Unfair/Lock>) : Bool
+
+@link(dylib: \System, symbol: "os_unfair_lock_unlock")
+extern func Darwin/Unfair/Lock/Unlock(lock: ptr<Darwin/Unfair/Lock>) : Void
+
+// ---------------------------------------------------------------------------
+// Semaphore
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: "sem_init")
+extern func Darwin/Semaphore/Init(semaphore: ptr<Darwin/Semaphore>,
+                                  shared: Int32, value: UInt32) : Int32
+
+@link(dylib: \System, symbol: "sem_wait")
+extern func Darwin/Semaphore/Wait(semaphore: ptr<Darwin/Semaphore>) : Int32
+
+@link(dylib: \System, symbol: "sem_trywait")
+extern func Darwin/Semaphore/Try/Wait(semaphore: ptr<Darwin/Semaphore>) : Int32
+
+@link(dylib: \System, symbol: "sem_post")
+extern func Darwin/Semaphore/Post(semaphore: ptr<Darwin/Semaphore>) : Int32
+
+@link(dylib: \System, symbol: "sem_destroy")
+extern func Darwin/Semaphore/Destroy(semaphore: ptr<Darwin/Semaphore>) : Int32
+
+// ---------------------------------------------------------------------------
+// High-level helpers
+// ---------------------------------------------------------------------------
+
+func Darwin/Mutex/init(mutex: ptr<Darwin/Mutex>, kind: Int32) : Int32 {
+    var attributes: Darwin/Mutex/Attributes
+    if Darwin/Mutex/Attributes/Init(&attributes) != 0 {
+        return -1
+    }
+    let configured: Int32 = Darwin/Mutex/Attributes/Set/Kind(&attributes, kind)
+    if configured != 0 {
+        Darwin/Mutex/Attributes/Destroy(&attributes)
+        return configured
+    }
+    let result: Int32 = Darwin/Mutex/Init(mutex, &attributes)
+    Darwin/Mutex/Attributes/Destroy(&attributes)
+    return result
+}
+
+func Darwin/Mutex/lock(mutex: ptr<Darwin/Mutex>) : Int32 {
+    return Darwin/Mutex/Lock(mutex)
+}
+
+func Darwin/Mutex/try/lock(mutex: ptr<Darwin/Mutex>) : Int32 {
+    return Darwin/Mutex/Try/Lock(mutex)
+}
+
+func Darwin/Mutex/unlock(mutex: ptr<Darwin/Mutex>) : Int32 {
+    return Darwin/Mutex/Unlock(mutex)
+}
+
+func Darwin/Mutex/destroy(mutex: ptr<Darwin/Mutex>) : Int32 {
+    return Darwin/Mutex/Destroy(mutex)
+}
+
+func Darwin/Cond/init(condition: ptr<Darwin/Cond>) : Int32 {
+    return Darwin/Cond/Init(condition, nil)
+}
+
+func Darwin/Cond/wait(condition: ptr<Darwin/Cond>,
+                      mutex: ptr<Darwin/Mutex>) : Int32 {
+    return Darwin/Cond/Wait(condition, mutex)
+}
+
+func Darwin/Cond/timed/wait(condition: ptr<Darwin/Cond>,
+                            mutex: ptr<Darwin/Mutex>,
+                            deadline: ptr<Darwin/Timespec>) : Int32 {
+    return Darwin/Cond/Timed/Wait(condition, mutex, deadline)
+}
+
+func Darwin/Cond/signal(condition: ptr<Darwin/Cond>) : Int32 {
+    return Darwin/Cond/Signal(condition)
+}
+
+func Darwin/Cond/broadcast(condition: ptr<Darwin/Cond>) : Int32 {
+    return Darwin/Cond/Broadcast(condition)
+}
+
+func Darwin/Cond/destroy(condition: ptr<Darwin/Cond>) : Int32 {
+    return Darwin/Cond/Destroy(condition)
+}
+
+func Darwin/RwLock/init(lock: ptr<Darwin/RwLock>) : Int32 {
+    return Darwin/RwLock/Init(lock, nil)
+}
+
+func Darwin/RwLock/read/lock(lock: ptr<Darwin/RwLock>) : Int32 {
+    return Darwin/RwLock/Read/Lock(lock)
+}
+
+func Darwin/RwLock/write/lock(lock: ptr<Darwin/RwLock>) : Int32 {
+    return Darwin/RwLock/Write/Lock(lock)
+}
+
+func Darwin/RwLock/unlock(lock: ptr<Darwin/RwLock>) : Int32 {
+    return Darwin/RwLock/Unlock(lock)
+}
+
+func Darwin/RwLock/destroy(lock: ptr<Darwin/RwLock>) : Int32 {
+    return Darwin/RwLock/Destroy(lock)
+}
+
+func Darwin/Once/perform(once: ptr<Darwin/Once>, routine: UInt64) : Int32 {
+    return Darwin/Once/Perform(once, routine)
+}
+
+func Darwin/Unfair/lock(lock: ptr<Darwin/Unfair/Lock>) : Void {
+    Darwin/Unfair/Lock/Lock(lock)
+}
+
+func Darwin/Unfair/unlock(lock: ptr<Darwin/Unfair/Lock>) : Void {
+    Darwin/Unfair/Lock/Unlock(lock)
+}
+
+func Darwin/Unfair/try/lock(lock: ptr<Darwin/Unfair/Lock>) : Bool {
+    return Darwin/Unfair/Lock/Try/Lock(lock)
+}
+
+func Darwin/Semaphore/init(semaphore: ptr<Darwin/Semaphore>,
+                           value: UInt32) : Int32 {
+    return Darwin/Semaphore/Init(semaphore, 0, value)
+}
+
+func Darwin/Semaphore/wait(semaphore: ptr<Darwin/Semaphore>) : Int32 {
+    return Darwin/Semaphore/Wait(semaphore)
+}
+
+func Darwin/Semaphore/try/wait(semaphore: ptr<Darwin/Semaphore>) : Int32 {
+    return Darwin/Semaphore/Try/Wait(semaphore)
+}
+
+func Darwin/Semaphore/post(semaphore: ptr<Darwin/Semaphore>) : Int32 {
+    return Darwin/Semaphore/Post(semaphore)
+}
+
+func Darwin/Semaphore/destroy(semaphore: ptr<Darwin/Semaphore>) : Int32 {
+    return Darwin/Semaphore/Destroy(semaphore)
+}

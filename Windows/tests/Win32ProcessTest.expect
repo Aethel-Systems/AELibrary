@@ -1,0 +1,14 @@
+ok spawn
+ok exit code
+ok close child
+ok echo
+ok terminate
+ok wait all
+ok process id
+ok process times
+ok thread id
+ok thread priority
+ok duplicate handle
+ok job create
+ok job assign
+RESULT: PASS

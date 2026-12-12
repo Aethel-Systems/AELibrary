@@ -1,0 +1,36 @@
+ok open process token succeeds
+ok open returns a handle
+ok user SID readable
+ok SID has revision 1
+ok SID has sub-authorities
+ok SID size matches its header
+ok SID length helper agrees
+ok user name readable
+ok user name is DOMAIN/user
+ok user name is printable
+ok groups readable
+ok token belongs to at least one group
+ok privileges readable
+ok token holds at least one privilege
+ok privilege array fits the buffer
+ok integrity level readable
+ok integrity level is a known RID
+ok elevation agrees with the integrity level
+ok elevation type is defined
+ok SeDebugPrivilege has a LUID
+ok SeDebugPrivilege LUID has no high part
+ok SeShutdownPrivilege has a LUID
+ok SeShutdownPrivilege and SeDebugPrivilege differ
+ok unknown privilege maps to a null LUID
+ok privilege can be enabled
+ok privilege can be disabled
+ok duplicate succeeds
+ok duplicate returns a handle
+ok duplicate carries the same SID
+ok duplicate closed
+ok a short SID buffer is rejected
+ok the short SID buffer reports the need
+ok open on a null process handle is rejected
+ok a non-impersonating thread has no token
+ok token closed
+RESULT: PASS

@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: winmm.dll
+// `use "../ABI/winmm.aecb"` + @link(dll: \winmm, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\winmm
+[Dll/winmm]: [winmm.dll]

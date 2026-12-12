@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: psapi.dll
+// `use "../ABI/psapi.aecb"` + @link(dll: \psapi, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\psapi
+[Dll/psapi]: [psapi.dll]

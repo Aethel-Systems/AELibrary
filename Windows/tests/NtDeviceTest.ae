@@ -1,0 +1,180 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/NtDeviceTest - NT/Device on a real Windows x64 host.
+//
+// Opens the system volume, reads its free/total size, its geometry, its label
+// and its file-system name, sends an IOCTL and an FSCTL, then creates, reads
+// back, reopens and deletes a file under C:\Users\jyld\aetheltest\Nt-Device.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\Device
+
+func Test/check(failures: ptr<UInt32>, label: ptr<UInt8>, condition: Bool) : Void {
+    if condition {
+        print("ok", label)
+    } else {
+        print("FAIL", label)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func Test/finish(failures: UInt32) : Int32 {
+    if failures != 0 {
+        print("RESULT: FAIL", failures)
+        return 1
+    }
+    print("RESULT: PASS")
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    let volume: ptr<UInt8> = cast<ptr<UInt8>>("\\.\C:")
+    let drive/root: ptr<UInt8> = cast<ptr<UInt8>>("C:\")
+
+    // --- volume size through a directory handle ----------------------------
+    var avail: UInt64 = 0
+    var total: UInt64 = 0
+    let size/status: UInt32 = Nt/Device/volume/size(drive/root, &avail, &total)
+    Test/check(&failures, cast<ptr<UInt8>>("volume size readable"), Nt/Succeeded(size/status))
+    Test/check(&failures, cast<ptr<UInt8>>("volume total is positive"), total > 0)
+    Test/check(&failures, cast<ptr<UInt8>>("free space fits in the total"), avail <= total)
+
+    // --- a directory handle on the volume ----------------------------------
+    // Volume information and volume FSCTLs are served for a *directory* handle
+    // (this is what GetDiskFreeSpaceEx opens); the bare volume device refuses
+    // them with STATUS_INVALID_DEVICE_REQUEST but accepts IOCTLs.
+    var handle: UInt64 = 0
+    let open/status: UInt32 = Nt/Device/open(drive/root,
+                                              Nt/Access/File/Read/Attributes | Nt/Access/Synchronize,
+                                              Nt/Share/All, &handle)
+    Test/check(&failures, cast<ptr<UInt8>>("volume directory opened"), Nt/Succeeded(open/status))
+    Test/check(&failures, cast<ptr<UInt8>>("volume directory handle returned"), handle != 0)
+    if Nt/Failed(open/status) {
+        return Test/finish(failures)
+    }
+
+    var device/avail: UInt64 = 0
+    var device/total: UInt64 = 0
+    let full/status: UInt32 = Nt/Device/volume/size/full(handle, &device/avail, &device/total)
+    Test/check(&failures, cast<ptr<UInt8>>("volume size through the handle"), Nt/Succeeded(full/status))
+    Test/check(&failures, cast<ptr<UInt8>>("handle and path agree on the total"),
+               device/total == total)
+
+    // --- geometry (IOCTL_DISK_GET_DRIVE_GEOMETRY) ---------------------------
+    // The geometry IOCTL needs the volume device, not a directory handle.
+    var device: UInt64 = 0
+    let device/status: UInt32 = Nt/Device/open(volume,
+                                                Nt/Access/File/Read/Attributes | Nt/Access/Synchronize,
+                                                Nt/Share/All, &device)
+    Test/check(&failures, cast<ptr<UInt8>>("volume device opened"), Nt/Succeeded(device/status))
+    var geometry: Nt/Device/Geometry
+    let geometry/status: UInt32 = Nt/Device/geometry(device, &geometry)
+    Test/check(&failures, cast<ptr<UInt8>>("drive geometry readable"),
+               Nt/Succeeded(geometry/status))
+    Test/check(&failures, cast<ptr<UInt8>>("sector size is 512 or 4096"),
+               geometry\bytes/per/sector == 512 || geometry\bytes/per/sector == 4096)
+    Test/check(&failures, cast<ptr<UInt8>>("tracks per cylinder is positive"),
+               geometry\tracks/per/cylinder > 0)
+    Test/check(&failures, cast<ptr<UInt8>>("sectors per track is positive"),
+               geometry\sectors/per/track > 0)
+    Test/check(&failures, cast<ptr<UInt8>>("media type is known"),
+               geometry\media/kind > 0)
+    Test/check(&failures, cast<ptr<UInt8>>("geometry query on a directory handle is refused"),
+               Nt/Failed(Nt/Device/geometry(handle, &geometry)))
+    Nt/Runtime/close(device)
+
+    // --- label and file system ---------------------------------------------
+    var label: [128]UInt16
+    var label/units: UInt64 = 0
+    let label/status: UInt32 = Nt/Device/volume/label(handle, &label[0], 128, &label/units)
+    Test/check(&failures, cast<ptr<UInt8>>("volume label readable"), Nt/Succeeded(label/status))
+    Test/check(&failures, cast<ptr<UInt8>>("volume label fits the buffer"), label/units < 128)
+
+    var fs/name: [64]UInt8
+    var fs/bytes: UInt64 = 0
+    let fs/status: UInt32 = Nt/Device/volume/file/system(handle, &fs/name[0], 64, &fs/bytes)
+    Test/check(&failures, cast<ptr<UInt8>>("file system name readable"), Nt/Succeeded(fs/status))
+    Test/check(&failures, cast<ptr<UInt8>>("file system name has at least three bytes"),
+               fs/bytes >= 3)
+    Test/check(&failures, cast<ptr<UInt8>>("file system is NTFS or ReFS"),
+               (fs/name[0] == 78 && fs/name[1] == 84) || (fs/name[0] == 82 && fs/name[1] == 101))
+
+    // --- FSCTL --------------------------------------------------------------
+    var fs/volume/data: [1024]UInt8
+    var fs/moved: UInt64 = 0
+    let fsctl/status: UInt32 = Nt/Device/fsctl(handle, Nt/Device/Fsctl/Ntfs/Volume/Data,
+                                                nil, 0, &fs/volume/data[0] as ptr<Void>,
+                                                1024, &fs/moved)
+    Test/check(&failures, cast<ptr<UInt8>>("FSCTL_GET_NTFS_VOLUME_DATA succeeds"),
+               Nt/Succeeded(fsctl/status))
+    Test/check(&failures, cast<ptr<UInt8>>("FSCTL returned volume data"), fs/moved >= 96)
+
+    // --- a file through the device layer -----------------------------------
+    let dir: ptr<UInt8> = cast<ptr<UInt8>>("C:\Users\jyld\aetheltest\Nt-Device")
+    let path: ptr<UInt8> = cast<ptr<UInt8>>("C:\Users\jyld\aetheltest\Nt-Device\probe.bin")
+    Test/check(&failures, cast<ptr<UInt8>>("temp directory created"),
+               Nt/Succeeded(Nt/Device/directory/create(dir)))
+
+    var file: UInt64 = 0
+    let create/status: UInt32 = Nt/Device/create(path,
+                                                  Nt/Access/File/Generic/Write | Nt/Access/Delete,
+                                                  Nt/Share/All, &file)
+    Test/check(&failures, cast<ptr<UInt8>>("file created"), Nt/Succeeded(create/status))
+    if Nt/Succeeded(create/status) {
+        var payload: [8]UInt8
+        payload[0] = 68
+        payload[1] = 69
+        payload[2] = 86
+        payload[3] = 73
+        payload[4] = 67
+        payload[5] = 69
+        payload[6] = 0
+        var written: UInt64 = 0
+        let write/status: UInt32 = Nt/Device/write(file, &payload[0] as ptr<Void>, 6, &written)
+        Test/check(&failures, cast<ptr<UInt8>>("file written"),
+                   Nt/Succeeded(write/status) && written == 6)
+        Nt/Runtime/close(file)
+    }
+
+    var reopened: UInt64 = 0
+    let reopen/status: UInt32 = Nt/Device/open(path, Nt/Access/File/Generic/Read | Nt/Access/Delete,
+                                                Nt/Share/All, &reopened)
+    Test/check(&failures, cast<ptr<UInt8>>("file reopened"), Nt/Succeeded(reopen/status))
+    if Nt/Succeeded(reopen/status) {
+        var inbound: [8]UInt8
+        var got: UInt64 = 0
+        let read/status: UInt32 = Nt/Device/read(reopened, &inbound[0] as ptr<Void>, 6, &got)
+        Test/check(&failures, cast<ptr<UInt8>>("file read back"),
+                   Nt/Succeeded(read/status) && got == 6)
+        Test/check(&failures, cast<ptr<UInt8>>("file contents match"),
+                   inbound[0] == 68 && inbound[3] == 73 && inbound[5] == 69)
+        Nt/Runtime/close(reopened)
+    }
+    Test/check(&failures, cast<ptr<UInt8>>("file deleted"),
+               Nt/Succeeded(Nt/Device/delete(path)))
+    Test/check(&failures, cast<ptr<UInt8>>("temp directory removed"),
+               Nt/Succeeded(Nt/Device/directory/remove(dir)))
+
+    // --- failure paths ------------------------------------------------------
+    var bad: UInt64 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("opening a missing object fails"),
+               Nt/Failed(Nt/Device/open(cast<ptr<UInt8>>("\Device\NoSuchDevice"),
+                                        Nt/Access/File/Read/Attributes, Nt/Share/All, &bad)))
+    Test/check(&failures, cast<ptr<UInt8>>("opening an empty name is rejected"),
+               Nt/Device/open(cast<ptr<UInt8>>(""), Nt/Access/File/Read/Attributes,
+                              Nt/Share/All, &bad) == Nt/Status/Object/Name/Invalid)
+    Test/check(&failures, cast<ptr<UInt8>>("deleting a missing file fails"),
+               Nt/Failed(Nt/Device/delete(cast<ptr<UInt8>>("C:\Users\jyld\aetheltest\Nt-Device\absent.bin"))))
+    Test/check(&failures, cast<ptr<UInt8>>("geometry of a null handle is refused"),
+               Nt/Failed(Nt/Device/geometry(0, &geometry)))
+    var empty: [16]UInt8
+    Test/check(&failures, cast<ptr<UInt8>>("an unknown IOCTL on the volume fails"),
+               Nt/Failed(Nt/Device/ioctl(handle, 0x0007FFFF, nil, 0, &empty[0] as ptr<Void>,
+                                          16, &fs/moved)))
+
+    Nt/Runtime/close(handle)
+    return Test/finish(failures)
+}

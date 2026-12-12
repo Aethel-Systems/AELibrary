@@ -1,0 +1,243 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/System/Memory - libSystem and Mach virtual memory.
+//
+// malloc/free/realloc are the process heap; mmap/mprotect is the POSIX view of
+// the same Mach VM; mach_vm_allocate/mach_vm_deallocate/mach_vm_protect are the
+// native Mach entries (the Mach traps live in libSystem, so they share the
+// chained-fixup import path).  The task port comes from `task_self_trap()`,
+// because `mach_task_self` is a C macro over the `mach_task_self_` data symbol
+// and this layer imports functions only.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+
+const Darwin/Mem/Protect/Read:      Int32 = 0x1
+const Darwin/Mem/Protect/Write:     Int32 = 0x2
+const Darwin/Mem/Protect/Execute:   Int32 = 0x4
+const Darwin/Mem/Protect/None:      Int32 = 0x0
+
+const Darwin/Mem/Map/Shared:        Int32 = 0x0001
+const Darwin/Mem/Map/Private:       Int32 = 0x0002
+const Darwin/Mem/Map/Anonymous:     Int32 = 0x1000
+const Darwin/Mem/Map/Failed:        UInt64 = 0xFFFFFFFFFFFFFFFF
+
+const Darwin/Mem/Advice/Normal:     Int32 = 0
+const Darwin/Mem/Advice/Random:     Int32 = 1
+const Darwin/Mem/Advice/Sequential: Int32 = 2
+const Darwin/Mem/Advice/Will/Need:  Int32 = 3
+const Darwin/Mem/Advice/Dont/Need:  Int32 = 4
+
+const Darwin/Mem/Sync/Async:        Int32 = 0x0001
+const Darwin/Mem/Sync/Sync:         Int32 = 0x0010
+const Darwin/Mem/Sync/Invalidate:   Int32 = 0x0002
+
+const Darwin/Mem/Vm/Flags/Anywhere: Int32 = 1
+const Darwin/Mem/Vm/Success:        Int32 = 0
+
+// ---------------------------------------------------------------------------
+// Heap
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: \malloc)
+extern func Darwin/Mem/Heap/Allocate(size: UInt64) : ptr<UInt8>
+
+@link(dylib: \System, symbol: \free)
+extern func Darwin/Mem/Heap/Release(pointer: ptr<UInt8>) : Void
+
+@link(dylib: \System, symbol: \realloc)
+extern func Darwin/Mem/Heap/Resize(pointer: ptr<UInt8>,
+                                   size: UInt64) : ptr<UInt8>
+
+@link(dylib: \System, symbol: \calloc)
+extern func Darwin/Mem/Heap/Zeroed(count: UInt64,
+                                   width: UInt64) : ptr<UInt8>
+
+@link(dylib: \System, symbol: "posix_memalign")
+extern func Darwin/Mem/Heap/Aligned(out/pointer: ptr<ptr<UInt8>>,
+                                    alignment: UInt64,
+                                    size: UInt64) : Int32
+
+// Darwin names the usable-size query `malloc_size`; this layer exposes the
+// semantic `Darwin/Mem/usable/size` name and binds the real symbol.
+@link(dylib: \System, symbol: "malloc_size")
+extern func Darwin/Mem/Heap/Usable(pointer: ptr<UInt8>) : UInt64
+
+@link(dylib: \System, symbol: \memset)
+extern func Darwin/Mem/Heap/Clear(pointer: ptr<UInt8>, value: Int32,
+                                  count: UInt64) : ptr<UInt8>
+
+// ---------------------------------------------------------------------------
+// Virtual memory (POSIX view)
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: \mmap)
+extern func Darwin/Mem/Map/Create(address: ptr<UInt8>, length: UInt64,
+                                  protection: Int32, flags: Int32,
+                                  descriptor: Int32,
+                                  offset: Int64) : ptr<UInt8>
+
+@link(dylib: \System, symbol: \munmap)
+extern func Darwin/Mem/Map/Release(address: ptr<UInt8>,
+                                   length: UInt64) : Int32
+
+@link(dylib: \System, symbol: \mprotect)
+extern func Darwin/Mem/Map/Protect(address: ptr<UInt8>, length: UInt64,
+                                   protection: Int32) : Int32
+
+@link(dylib: \System, symbol: \madvise)
+extern func Darwin/Mem/Map/Advise(address: ptr<UInt8>, length: UInt64,
+                                  advice: Int32) : Int32
+
+@link(dylib: \System, symbol: \mlock)
+extern func Darwin/Mem/Map/Lock(address: ptr<UInt8>,
+                                length: UInt64) : Int32
+
+@link(dylib: \System, symbol: \munlock)
+extern func Darwin/Mem/Map/Unlock(address: ptr<UInt8>,
+                                  length: UInt64) : Int32
+
+@link(dylib: \System, symbol: \msync)
+extern func Darwin/Mem/Map/Sync(address: ptr<UInt8>, length: UInt64,
+                                flags: Int32) : Int32
+
+// ---------------------------------------------------------------------------
+// Virtual memory (Mach view)
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: "task_self_trap")
+extern func Darwin/Mem/Task/Self() : UInt32
+
+@link(dylib: \System, symbol: "mach_vm_allocate")
+extern func Darwin/Mem/Vm/Allocate(task: UInt32, address: ptr<UInt64>,
+                                   size: UInt64, flags: Int32) : Int32
+
+@link(dylib: \System, symbol: "mach_vm_deallocate")
+extern func Darwin/Mem/Vm/Deallocate(task: UInt32, address: UInt64,
+                                     size: UInt64) : Int32
+
+@link(dylib: \System, symbol: "mach_vm_protect")
+extern func Darwin/Mem/Vm/Protect(task: UInt32, address: UInt64,
+                                  size: UInt64, maximum: Int32,
+                                  protection: Int32) : Int32
+
+@link(dylib: \System, symbol: "mach_host_self")
+extern func Darwin/Mem/Host/Self() : UInt32
+
+@link(dylib: \System, symbol: "host_page_size")
+extern func Darwin/Mem/Host/Page/Size(host: UInt32,
+                                      size: ptr<UInt64>) : Int32
+
+// ---------------------------------------------------------------------------
+// High-level helpers
+// ---------------------------------------------------------------------------
+
+func Darwin/Mem/alloc(size: UInt64) : ptr<UInt8> {
+    return Darwin/Mem/Heap/Allocate(size)
+}
+
+func Darwin/Mem/free(pointer: ptr<UInt8>) : Void {
+    Darwin/Mem/Heap/Release(pointer)
+}
+
+func Darwin/Mem/realloc(pointer: ptr<UInt8>, size: UInt64) : ptr<UInt8> {
+    return Darwin/Mem/Heap/Resize(pointer, size)
+}
+
+func Darwin/Mem/zeroed(count: UInt64, width: UInt64) : ptr<UInt8> {
+    return Darwin/Mem/Heap/Zeroed(count, width)
+}
+
+func Darwin/Mem/zero(pointer: ptr<UInt8>, count: UInt64) : Void {
+    Darwin/Mem/Heap/Clear(pointer, 0, count)
+}
+
+func Darwin/Mem/aligned(size: UInt64, alignment: UInt64,
+                        out/pointer: ptr<ptr<UInt8>>) : Int32 {
+    return Darwin/Mem/Heap/Aligned(out/pointer, alignment, size)
+}
+
+func Darwin/Mem/usable/size(pointer: ptr<UInt8>) : UInt64 {
+    return Darwin/Mem/Heap/Usable(pointer)
+}
+
+func Darwin/Mem/map(length: UInt64, protection: Int32) : ptr<UInt8> {
+    return Darwin/Mem/Map/Create(nil, length, protection,
+                                 Darwin/Mem/Map/Private | Darwin/Mem/Map/Anonymous,
+                                 -1, 0)
+}
+
+func Darwin/Mem/map/file(length: UInt64, protection: Int32,
+                         descriptor: Int32, offset: Int64) : ptr<UInt8> {
+    return Darwin/Mem/Map/Create(nil, length, protection,
+                                 Darwin/Mem/Map/Private, descriptor, offset)
+}
+
+func Darwin/Mem/unmap(address: ptr<UInt8>, length: UInt64) : Int32 {
+    return Darwin/Mem/Map/Release(address, length)
+}
+
+func Darwin/Mem/protect(address: ptr<UInt8>, length: UInt64,
+                        protection: Int32) : Int32 {
+    return Darwin/Mem/Map/Protect(address, length, protection)
+}
+
+func Darwin/Mem/advise(address: ptr<UInt8>, length: UInt64,
+                       advice: Int32) : Int32 {
+    return Darwin/Mem/Map/Advise(address, length, advice)
+}
+
+func Darwin/Mem/lock(address: ptr<UInt8>, length: UInt64) : Int32 {
+    return Darwin/Mem/Map/Lock(address, length)
+}
+
+func Darwin/Mem/unlock(address: ptr<UInt8>, length: UInt64) : Int32 {
+    return Darwin/Mem/Map/Unlock(address, length)
+}
+
+func Darwin/Mem/sync(address: ptr<UInt8>, length: UInt64, flags: Int32) : Int32 {
+    return Darwin/Mem/Map/Sync(address, length, flags)
+}
+
+// mach_vm_* wants a page-aligned length; this helper rounds up.
+func Darwin/Mem/page/rounded(size: UInt64) : UInt64 {
+    let page: UInt64 = Darwin/Mem/page/size()
+    if page == 0 {
+        return size
+    }
+    let remainder: UInt64 = size & (page - 1)
+    if remainder == 0 {
+        return size
+    }
+    return size + (page - remainder)
+}
+
+func Darwin/Mem/page/size() : UInt64 {
+    var size: UInt64 = 0
+    if Darwin/Mem/Host/Page/Size(Darwin/Mem/Host/Self(), &size) != 0 {
+        return 0
+    }
+    return size
+}
+
+func Darwin/Mem/vm/allocate(size: UInt64, out/address: ptr<UInt64>) : Int32 {
+    var address: UInt64 = 0
+    let result: Int32 = Darwin/Mem/Vm/Allocate(Darwin/Mem/Task/Self(), &address,
+                                               Darwin/Mem/page/rounded(size),
+                                               Darwin/Mem/Vm/Flags/Anywhere)
+    if result != Darwin/Mem/Vm/Success {
+        return result
+    }
+    out/address[0] = address
+    return Darwin/Mem/Vm/Success
+}
+
+func Darwin/Mem/vm/deallocate(address: UInt64, size: UInt64) : Int32 {
+    return Darwin/Mem/Vm/Deallocate(Darwin/Mem/Task/Self(), address,
+                                    Darwin/Mem/page/rounded(size))
+}
+
+func Darwin/Mem/vm/protect(address: UInt64, size: UInt64,
+                           protection: Int32) : Int32 {
+    return Darwin/Mem/Vm/Protect(Darwin/Mem/Task/Self(), address,
+                                 Darwin/Mem/page/rounded(size), 0, protection)
+}

@@ -1,0 +1,39 @@
+ok create succeeds
+ok create returns a handle
+ok resume succeeds
+ok resume reports suspend count 1
+ok join succeeds
+ok worker ran
+ok thread times readable
+ok thread create time is set
+ok thread exit time is set
+ok start address readable
+ok basic information readable
+ok basic reports a thread id
+ok basic reports our process
+ok priority readable
+ok priority is in range
+ok priority can be raised
+ok current id is not zero
+ok current handle is the pseudo handle
+ok current thread has a TEB
+ok context readable
+ok context has an instruction pointer
+ok context has a stack pointer
+ok second thread created
+ok suspend of a suspended thread succeeds
+ok resume clears one suspend
+ok second resume starts the thread
+ok short join times out
+ok timed join is not a completion
+ok join after release succeeds
+ok terminate of an exited thread reports success
+ok second thread closed
+ok first thread closed
+ok alert of a closed thread fails
+ok test alert reports no queued APCs
+ok open of thread id 0 is rejected
+ok create without a start routine is rejected
+ok join of a null handle is rejected
+ok terminate of a null handle is rejected
+RESULT: PASS

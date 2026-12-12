@@ -1,0 +1,244 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Text - UTF-8 <-> UTF-16 and UTF-16 primitives.
+//
+// Strict decoding: overlong forms, lone surrogates and values above U+10FFFF
+// are replaced with U+FFFD (never silently truncated).  A conversion that does
+// not fit the caller's buffer returns Nt/Text/Failed and writes an empty
+// string, so callers cannot observe a half-written path.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+
+let Nt/Text/Failed: UInt64 = 0xFFFFFFFFFFFFFFFF
+let Nt/Text/Replacement: UInt32 = 0xFFFD
+
+func Nt/Text/ascii/length(src: ptr<UInt8>) : UInt64 {
+    var n: UInt64 = 0
+    while src[n] != 0 {
+        n = n + 1
+    }
+    return n
+}
+
+func Nt/Text/utf16/length(src: ptr<UInt16>) : UInt64 {
+    var n: UInt64 = 0
+    while src[n] != 0 {
+        n = n + 1
+    }
+    return n
+}
+
+func Nt/Text/ascii/to/utf16(src: ptr<UInt8>, dst: ptr<UInt16>, capacity: UInt64) : UInt64 {
+    var i: UInt64 = 0
+    while src[i] != 0 {
+        if i + 1 >= capacity {
+            dst[0] = 0
+            return Nt/Text/Failed
+        }
+        dst[i] = src[i] as UInt16
+        i = i + 1
+    }
+    dst[i] = 0
+    return i
+}
+
+// Decode one UTF-8 scalar.  `units` returns the number of UTF-16 code units.
+func Nt/Text/utf8/next(src: ptr<UInt8>, offset: UInt64, value: ptr<UInt32>, length: ptr<UInt64>) : Void {
+    let b0: UInt8 = src[offset]
+    value[0] = Nt/Text/Replacement
+    length[0] = 1
+    if b0 < 128 {
+        value[0] = b0 as UInt32
+        return
+    }
+    if (b0 & 224) == 192 {
+        let b1: UInt8 = src[offset + 1]
+        if (b1 & 192) != 128 {
+            return
+        }
+        let cp: UInt32 = ((b0 as UInt32 & 31) << 6) | (b1 as UInt32 & 63)
+        if cp < 128 {
+            return
+        }
+        value[0] = cp
+        length[0] = 2
+        return
+    }
+    if (b0 & 240) == 224 {
+        let b1: UInt8 = src[offset + 1]
+        let b2: UInt8 = src[offset + 2]
+        if (b1 & 192) != 128 {
+            return
+        }
+        if (b2 & 192) != 128 {
+            return
+        }
+        let cp: UInt32 = ((b0 as UInt32 & 15) << 12) | ((b1 as UInt32 & 63) << 6) | (b2 as UInt32 & 63)
+        if cp < 2048 {
+            return
+        }
+        if cp >= 55296 && cp <= 57343 {
+            return
+        }
+        value[0] = cp
+        length[0] = 3
+        return
+    }
+    if (b0 & 248) == 240 {
+        let b1: UInt8 = src[offset + 1]
+        let b2: UInt8 = src[offset + 2]
+        let b3: UInt8 = src[offset + 3]
+        if (b1 & 192) != 128 {
+            return
+        }
+        if (b2 & 192) != 128 {
+            return
+        }
+        if (b3 & 192) != 128 {
+            return
+        }
+        let cp: UInt32 = ((b0 as UInt32 & 7) << 18) | ((b1 as UInt32 & 63) << 12) | ((b2 as UInt32 & 63) << 6) | (b3 as UInt32 & 63)
+        if cp < 65536 {
+            return
+        }
+        if cp > 1114111 {
+            return
+        }
+        value[0] = cp
+        length[0] = 4
+        return
+    }
+}
+
+func Nt/Text/utf8/to/utf16(src: ptr<UInt8>, dst: ptr<UInt16>, capacity: UInt64) : UInt64 {
+    var i: UInt64 = 0
+    var j: UInt64 = 0
+    var scalar: UInt32 = 0
+    var consumed: UInt64 = 0
+    while src[i] != 0 {
+        Nt/Text/utf8/next(src, i, &scalar, &consumed)
+        if scalar < 65536 {
+            if j + 2 > capacity {
+                dst[0] = 0
+                return Nt/Text/Failed
+            }
+            dst[j] = scalar as UInt16
+            j = j + 1
+        } else {
+            if j + 3 > capacity {
+                dst[0] = 0
+                return Nt/Text/Failed
+            }
+            let shifted: UInt32 = scalar - 65536
+            dst[j] = (55296 + (shifted >> 10)) as UInt16
+            dst[j + 1] = (56320 + (shifted & 1023)) as UInt16
+            j = j + 2
+        }
+        i = i + consumed
+    }
+    dst[j] = 0
+    return j
+}
+
+func Nt/Text/utf16/to/utf8(src: ptr<UInt16>, dst: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    var i: UInt64 = 0
+    var j: UInt64 = 0
+    while src[i] != 0 {
+        var scalar: UInt32 = src[i] as UInt32
+        i = i + 1
+        if scalar >= 55296 && scalar <= 56319 {
+            let low: UInt16 = src[i]
+            if low >= 56320 && low <= 57343 {
+                scalar = 65536 + ((scalar - 55296) << 10) + ((low as UInt32) - 56320)
+                i = i + 1
+            } else {
+                scalar = Nt/Text/Replacement
+            }
+        } else if scalar >= 56320 && scalar <= 57343 {
+            scalar = Nt/Text/Replacement
+        }
+        var need: UInt64 = 1
+        if scalar >= 2048 {
+            need = 3
+        } else if scalar >= 128 {
+            need = 2
+        }
+        if scalar >= 65536 {
+            need = 4
+        }
+        if j + need + 1 > capacity {
+            dst[0] = 0
+            return Nt/Text/Failed
+        }
+        if scalar < 128 {
+            dst[j] = scalar as UInt8
+            j = j + 1
+        } else if scalar < 2048 {
+            dst[j] = (192 | ((scalar >> 6) as UInt8)) as UInt8
+            dst[j + 1] = (128 | ((scalar & 63) as UInt8)) as UInt8
+            j = j + 2
+        } else if scalar < 65536 {
+            dst[j] = (224 | ((scalar >> 12) as UInt8)) as UInt8
+            dst[j + 1] = (128 | (((scalar >> 6) & 63) as UInt8)) as UInt8
+            dst[j + 2] = (128 | ((scalar & 63) as UInt8)) as UInt8
+            j = j + 3
+        } else {
+            dst[j] = (240 | ((scalar >> 18) as UInt8)) as UInt8
+            dst[j + 1] = (128 | (((scalar >> 12) & 63) as UInt8)) as UInt8
+            dst[j + 2] = (128 | (((scalar >> 6) & 63) as UInt8)) as UInt8
+            dst[j + 3] = (128 | ((scalar & 63) as UInt8)) as UInt8
+            j = j + 4
+        }
+    }
+    dst[j] = 0
+    return j
+}
+
+func Nt/Text/utf16/copy(dst: ptr<UInt16>, src: ptr<UInt16>, capacity: UInt64) : UInt64 {
+    var i: UInt64 = 0
+    while src[i] != 0 {
+        if i + 1 >= capacity {
+            dst[0] = 0
+            return Nt/Text/Failed
+        }
+        dst[i] = src[i]
+        i = i + 1
+    }
+    dst[i] = 0
+    return i
+}
+
+func Nt/Text/utf16/equal(a: ptr<UInt16>, b: ptr<UInt16>) : Bool {
+    var i: UInt64 = 0
+    while a[i] == b[i] {
+        if a[i] == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Case-insensitive comparison restricted to ASCII, which is what NT path
+// matching needs (OBJ_CASE_INSENSITIVE).
+func Nt/Text/utf16/equal/ascii/case(a: ptr<UInt16>, b: ptr<UInt16>) : Bool {
+    var i: UInt64 = 0
+    while true {
+        var ca: UInt16 = a[i]
+        var cb: UInt16 = b[i]
+        if ca >= 65 && ca <= 90 {
+            ca = ca + 32
+        }
+        if cb >= 65 && cb <= 90 {
+            cb = cb + 32
+        }
+        if ca != cb {
+            return false
+        }
+        if ca == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}

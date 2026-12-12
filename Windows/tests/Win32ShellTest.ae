@@ -1,0 +1,123 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32ShellTest - shell32 gate.
+//
+// SHGetFolderPathW(CSIDL_PROFILE) and SHGetKnownFolderPath(FOLDERID_Profile)
+// must both return the signed-in profile directory; CommandLineToArgvW must
+// split a command line into exactly three arguments with the expected text;
+// SHGetFileInfoW must describe an existing directory.  Output avoids the user
+// name and other machine-specific text so the run is deterministic.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Shell
+import CORE\Win32\Com
+
+func Test/equal(actual: ptr<UInt8>, expected: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while actual[i] != 0 || expected[i] != 0 {
+        if actual[i] != expected[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+func Test/length(text: ptr<UInt8>) : UInt64 {
+    var n: UInt64 = 0
+    while text[n] != 0 {
+        n = n + 1
+    }
+    return n
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    // SHGetFileInfoW requires COM to be initialised on the calling thread.
+    let com/status: Int32 = Win32/Com/initialize(Win32/Com/INIT/APARTMENT/THREADED)
+    if !Win32/Com/initialize/ok(com/status) {
+        print("FAIL shell com initialize", com/status as UInt64)
+        return 5
+    }
+
+    // --- CSIDL profile ------------------------------------------------------
+    var profile: [260]UInt8
+    if !Win32/Shell/folder/path(Win32/Shell/CSIDL/PROFILE, &profile[0], 260) {
+        print("FAIL shell csidl profile", Win32/Shell/last/status() as UInt64)
+        return 1
+    }
+    let profile/length: UInt64 = Test/length(&profile[0])
+    if profile/length < 3 || profile[1] != 58 {
+        print("FAIL shell profile path shape")
+        return 2
+    }
+    print("shell csidl profile ok")
+
+    // --- known folder profile ----------------------------------------------
+    var folder: Win32/Shell/Guid
+    Win32/Shell/folder/profile(&folder)
+    var known: [260]UInt8
+    if !Win32/Shell/known/folder(&folder, &known[0], 260) {
+        print("FAIL shell known folder", Win32/Shell/last/status() as UInt64)
+        failures = failures + 1
+    } else {
+        print("shell known folder ok")
+    }
+
+    // --- CommandLineToArgvW -------------------------------------------------
+    var args: ptr<ptr<UInt16>> = nil
+    var count: Int32 = 0
+    if !Win32/Shell/command/line/args(
+            cast<ptr<UInt8>>(cast<UInt64>("app.exe alpha beta")), &args, &count) {
+        print("FAIL shell command line")
+        return 3
+    }
+    if count != 3 {
+        print("FAIL shell argv count", count as UInt64)
+        failures = failures + 1
+    }
+    var first: [64]UInt8
+    var last: [64]UInt8
+    if !Win32/Shell/args/text(args, 0, &first[0], 64) ||
+       !Win32/Shell/args/text(args, 2, &last[0], 64) {
+        print("FAIL shell argv text")
+        failures = failures + 1
+    } else if !Test/equal(&first[0], cast<ptr<UInt8>>(cast<UInt64>("app.exe"))) ||
+              !Test/equal(&last[0], cast<ptr<UInt8>>(cast<UInt64>("beta"))) {
+        print("FAIL shell argv values")
+        failures = failures + 1
+    } else {
+        print("shell argv ok")
+    }
+    Win32/Shell/args/free(args)
+
+    // --- SHGetFileInfoW -----------------------------------------------------
+    var info: Win32/Shell/FileInfo
+    if !Win32/Shell/file/info(cast<ptr<UInt8>>(cast<UInt64>("C:\Windows")),
+                              Win32/Shell/FILE/ATTRIBUTE/DIRECTORY,
+                              Win32/Shell/SHGFI/USE/FILE/ATTRIBUTES |
+                              Win32/Shell/SHGFI/DISPLAY/NAME,
+                              &info) {
+        print("FAIL shell file info")
+        failures = failures + 1
+    } else if info\display/name[0] == 0 {
+        print("FAIL shell file info name")
+        failures = failures + 1
+    } else {
+        print("shell file info ok")
+    }
+
+    // --- admin / icon path (environment dependent, reported not asserted) ---
+    print("shell is admin", Win32/Shell/admin())
+    let icons: UInt32 = Win32/Shell/icon/count(
+        cast<ptr<UInt8>>(cast<UInt64>("C:\Windows\System32\shell32.dll")))
+    print("shell icon count nonzero", icons != 0)
+
+    Win32/Com/uninitialize()
+    if failures != 0 {
+        print("RESULT FAIL")
+        return 4
+    }
+    print("RESULT PASS")
+    return 0
+}

@@ -1,0 +1,477 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/System - machine and OS information (kernel32).
+//
+// Scope: System owns *machine information* only - processor topology, memory,
+// OS version, computer/user names, WOW64 state, system times and environment
+// string expansion.  The well-known directories, environment variables, ticks
+// and the last-error state are owned by Win32/Base (one owner per fact), so this
+// module imports Base instead of redeclaring those imports.
+//
+// Structures (byte-exact for the Windows x64 ABI):
+//   Win32/System/SystemInfo                  <-> SYSTEM_INFO (48 bytes)
+//   Win32/System/MemoryStatusEx              <-> MEMORYSTATUSEX (64 bytes)
+//   Win32/System/OsVersionInfoW              <-> OSVERSIONINFOW (276 bytes)
+//   Win32/System/LogicalProcessorInformation <-> SYSTEM_LOGICAL_PROCESSOR_INFORMATION (32 bytes)
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\Win32\Base
+
+use "../ABI/kernel32.aecb"
+use "../ABI/advapi32.aecb"
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+let Win32/System/Architecture/Intel: UInt16 = 0
+let Win32/System/Architecture/Arm: UInt16 = 5
+let Win32/System/Architecture/Ia64: UInt16 = 6
+let Win32/System/Architecture/Amd64: UInt16 = 9
+let Win32/System/Architecture/Arm64: UInt16 = 12
+let Win32/System/Architecture/Unknown: UInt16 = 0xFFFF
+
+let Win32/System/Machine/Unknown: UInt16 = 0x0000
+let Win32/System/Machine/I386: UInt16 = 0x014C
+let Win32/System/Machine/Amd64: UInt16 = 0x8664
+let Win32/System/Machine/Arm64: UInt16 = 0xAA64
+
+let Win32/System/Platform/Win32s: UInt32 = 0
+let Win32/System/Platform/Windows: UInt32 = 1
+let Win32/System/Platform/Nt: UInt32 = 2
+
+let Win32/System/Relation/Processor/Core: UInt32 = 0
+let Win32/System/Relation/Numa/Node: UInt32 = 1
+let Win32/System/Relation/Cache: UInt32 = 2
+let Win32/System/Relation/Processor/Package: UInt32 = 3
+let Win32/System/Relation/Group: UInt32 = 4
+let Win32/System/Relation/Processor/Die: UInt32 = 5
+
+let Win32/System/Error/Insufficient/Buffer: UInt32 = 122
+let Win32/System/Error/Buffer/Overflow: UInt32 = 111
+
+let Win32/System/Computer/Name/Max: UInt64 = 15
+let Win32/System/User/Name/Max: UInt64 = 256
+
+// ---------------------------------------------------------------------------
+// Structures
+// ---------------------------------------------------------------------------
+
+@packed
+struct Win32/System/SystemInfo {
+    architecture: UInt16
+    reserved: UInt16
+    page/size: UInt32
+    minimum/address: UInt64
+    maximum/address: UInt64
+    active/processor/mask: UInt64
+    processor/count: UInt32
+    processor/type: UInt32
+    allocation/granularity: UInt32
+    processor/level: UInt16
+    processor/revision: UInt16
+}
+
+@packed
+struct Win32/System/MemoryStatusEx {
+    length: UInt32
+    memory/load: UInt32
+    total/phys: UInt64
+    available/phys: UInt64
+    total/page/file: UInt64
+    available/page/file: UInt64
+    total/virtual: UInt64
+    available/virtual: UInt64
+    available/extended/virtual: UInt64
+}
+
+@packed
+struct Win32/System/OsVersionInfoW {
+    size: UInt32
+    major: UInt32
+    minor: UInt32
+    build: UInt32
+    platform: UInt32
+    service/pack: [128]UInt16
+}
+
+@packed
+struct Win32/System/LogicalProcessorInformation {
+    processor/mask: UInt64
+    relationship: UInt32
+    pad: UInt32
+    data: [2]UInt64
+}
+
+func Win32/System/SystemInfo/size() : UInt64 {
+    return 48
+}
+
+func Win32/System/MemoryStatusEx/size() : UInt64 {
+    return 64
+}
+
+func Win32/System/OsVersionInfoW/size() : UInt64 {
+    return 276
+}
+
+func Win32/System/LogicalProcessorInformation/size() : UInt64 {
+    return 32
+}
+
+// ---------------------------------------------------------------------------
+// kernel32 externs (real PE IAT imports).
+// ---------------------------------------------------------------------------
+
+@link(dll: \kernel32, symbol: "GetSystemInfo")
+extern func Win32/System/GetSystemInfo(info: ptr<Win32/System/SystemInfo>) : Void
+
+@link(dll: \kernel32, symbol: "GetNativeSystemInfo")
+extern func Win32/System/GetNativeSystemInfo(info: ptr<Win32/System/SystemInfo>) : Void
+
+@link(dll: \kernel32, symbol: "GlobalMemoryStatusEx")
+extern func Win32/System/GlobalMemoryStatusEx(buffer: ptr<Win32/System/MemoryStatusEx>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetComputerNameW")
+extern func Win32/System/GetComputerNameW(buffer: ptr<UInt16>, size: ptr<UInt32>) : UInt32
+
+@link(dll: \kernel32, symbol: "SetComputerNameW")
+extern func Win32/System/SetComputerNameW(name: ptr<UInt16>) : UInt32
+
+@link(dll: \advapi32, symbol: "GetUserNameW")
+extern func Win32/System/GetUserNameW(buffer: ptr<UInt16>, size: ptr<UInt32>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetVersionExW")
+extern func Win32/System/GetVersionExW(info: ptr<Win32/System/OsVersionInfoW>) : UInt32
+
+@link(dll: \kernel32, symbol: "IsWow64Process2")
+extern func Win32/System/IsWow64Process2(process: UInt64, process/machine: ptr<UInt16>, native/machine: ptr<UInt16>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetLogicalProcessorInformation")
+extern func Win32/System/GetLogicalProcessorInformation(buffer: ptr<Win32/System/LogicalProcessorInformation>, length: ptr<UInt32>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetSystemTimes")
+extern func Win32/System/GetSystemTimes(idle: ptr<Int64>, kernel: ptr<Int64>, user: ptr<Int64>) : UInt32
+
+@link(dll: \kernel32, symbol: "ExpandEnvironmentStringsW")
+extern func Win32/System/ExpandEnvironmentStringsW(source: ptr<UInt16>, target: ptr<UInt16>, capacity: UInt32) : UInt32
+
+// ---------------------------------------------------------------------------
+// Machine information.
+// ---------------------------------------------------------------------------
+
+func Win32/System/info(info: ptr<Win32/System/SystemInfo>) : Bool {
+    if info == nil {
+        return false
+    }
+    Win32/System/GetSystemInfo(info)
+    return info\page/size != 0
+}
+
+func Win32/System/native/info(info: ptr<Win32/System/SystemInfo>) : Bool {
+    if info == nil {
+        return false
+    }
+    Win32/System/GetNativeSystemInfo(info)
+    return info\page/size != 0
+}
+
+func Win32/System/architecture() : UInt16 {
+    var info: Win32/System/SystemInfo
+    Win32/System/GetSystemInfo(&info)
+    return info\architecture
+}
+
+func Win32/System/page/size() : UInt32 {
+    var info: Win32/System/SystemInfo
+    Win32/System/GetSystemInfo(&info)
+    return info\page/size
+}
+
+func Win32/System/processor/count() : UInt32 {
+    var info: Win32/System/SystemInfo
+    Win32/System/GetSystemInfo(&info)
+    return info\processor/count
+}
+
+func Win32/System/allocation/granularity() : UInt32 {
+    var info: Win32/System/SystemInfo
+    Win32/System/GetSystemInfo(&info)
+    return info\allocation/granularity
+}
+
+func Win32/System/memory(status: ptr<Win32/System/MemoryStatusEx>) : Bool {
+    if status == nil {
+        return false
+    }
+    status\length = 64
+    if Win32/System/GlobalMemoryStatusEx(status) == 0 {
+        return false
+    }
+    return status\length == 64
+}
+
+// ---------------------------------------------------------------------------
+// Names, version and WOW64 state.
+// ---------------------------------------------------------------------------
+
+func Win32/System/computer/name/wide(buffer: ptr<UInt16>, units: ptr<UInt32>) : Bool {
+    if buffer == nil || units == nil {
+        return false
+    }
+    return Win32/System/GetComputerNameW(buffer, units) != 0
+}
+
+func Win32/System/computer/name/utf8(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [256]UInt16
+    var units: UInt32 = 256
+    if Win32/System/GetComputerNameW(&wide[0], &units) == 0 {
+        return 0
+    }
+    wide[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// Renaming the host needs administrator rights; the wrapper is provided for
+// completeness and is intentionally not exercised by the test suite.
+func Win32/System/computer/name/set/utf8(name: ptr<UInt8>) : Bool {
+    if name == nil || name[0] == 0 {
+        return false
+    }
+    var wide: [256]UInt16
+    if Win32/Base/wide/from/utf8(name, &wide[0], 256) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/System/SetComputerNameW(&wide[0]) != 0
+}
+
+func Win32/System/user/name/wide(buffer: ptr<UInt16>, units: ptr<UInt32>) : Bool {
+    if buffer == nil || units == nil {
+        return false
+    }
+    return Win32/System/GetUserNameW(buffer, units) != 0
+}
+
+func Win32/System/user/name/utf8(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [256]UInt16
+    var units: UInt32 = 256
+    if Win32/System/GetUserNameW(&wide[0], &units) == 0 {
+        return 0
+    }
+    wide[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+func Win32/System/version(info: ptr<Win32/System/OsVersionInfoW>) : Bool {
+    if info == nil {
+        return false
+    }
+    info\size = 276
+    info\major = 0
+    info\minor = 0
+    info\build = 0
+    info\platform = 0
+    info\service/pack[0] = 0
+    return Win32/System/GetVersionExW(info) != 0
+}
+
+// Version as `major.minor.build` in UTF-8 (no trailing NUL in the count).
+func Win32/System/version/utf8(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var info: Win32/System/OsVersionInfoW
+    if !Win32/System/version(&info) {
+        return 0
+    }
+    var position: UInt64 = 0
+    if !Win32/System/append/number(buffer, capacity, &position, info\major as UInt64) {
+        return 0
+    }
+    if !Win32/System/append/char(buffer, capacity, &position, 46) {
+        return 0
+    }
+    if !Win32/System/append/number(buffer, capacity, &position, info\minor as UInt64) {
+        return 0
+    }
+    if !Win32/System/append/char(buffer, capacity, &position, 46) {
+        return 0
+    }
+    if !Win32/System/append/number(buffer, capacity, &position, info\build as UInt64) {
+        return 0
+    }
+    return position
+}
+
+// IsWow64Process2: a native x64 process reports WOW64 machine 0 and native
+// machine 0x8664.
+func Win32/System/wow64/process(process: UInt64, process/machine: ptr<UInt16>, native/machine: ptr<UInt16>) : Bool {
+    if process/machine == nil || native/machine == nil {
+        return false
+    }
+    process/machine[0] = 0
+    native/machine[0] = 0
+    return Win32/System/IsWow64Process2(process, process/machine, native/machine) != 0
+}
+
+func Win32/System/wow64() : UInt16 {
+    var process/machine: UInt16 = 0
+    var native/machine: UInt16 = 0
+    if !Win32/System/wow64/process(Win32/Base/current/process(), &process/machine, &native/machine) {
+        return Win32/System/Machine/Unknown
+    }
+    return process/machine
+}
+
+func Win32/System/native/machine() : UInt16 {
+    var process/machine: UInt16 = 0
+    var native/machine: UInt16 = 0
+    if !Win32/System/wow64/process(Win32/Base/current/process(), &process/machine, &native/machine) {
+        return Win32/System/Machine/Unknown
+    }
+    return native/machine
+}
+
+// ---------------------------------------------------------------------------
+// Logical processors.
+// ---------------------------------------------------------------------------
+
+// Query the logical processor topology.  `length` is in/out: pass the byte
+// capacity of `buffer` and receive the used (or required) byte count.  A caller
+// that passes a nil buffer gets the required size with
+// Win32/System/Error/Insufficient/Buffer, which is the usual two-call pattern.
+func Win32/System/logical/processors(buffer: ptr<Win32/System/LogicalProcessorInformation>, length: ptr<UInt32>) : Bool {
+    if length == nil {
+        return false
+    }
+    return Win32/System/GetLogicalProcessorInformation(buffer, length) != 0
+}
+
+// Count the processor-core records in a topology buffer.
+func Win32/System/logical/processor/cores(buffer: ptr<Win32/System/LogicalProcessorInformation>, length: UInt32) : UInt32 {
+    if buffer == nil || length == 0 {
+        return 0
+    }
+    let record: UInt64 = 32
+    let address: UInt64 = buffer as UInt64
+    let total: UInt64 = length as UInt64
+    var count: UInt32 = 0
+    var offset: UInt64 = 0
+    while offset + record <= total {
+        let entry: ptr<Win32/System/LogicalProcessorInformation> = cast<ptr<Win32/System/LogicalProcessorInformation>>(address + offset)
+        if entry\relationship == Win32/System/Relation/Processor/Core {
+            count = count + 1
+        }
+        offset = offset + record
+    }
+    return count
+}
+
+// ---------------------------------------------------------------------------
+// System times.
+// ---------------------------------------------------------------------------
+
+// Idle/kernel/user times in 100 ns units.  `kernel` includes the idle time, as
+// the Win32 GetSystemTimes contract specifies.
+func Win32/System/times(idle: ptr<Int64>, kernel: ptr<Int64>, user: ptr<Int64>) : Bool {
+    if idle == nil || kernel == nil || user == nil {
+        return false
+    }
+    idle[0] = 0
+    kernel[0] = 0
+    user[0] = 0
+    return Win32/System/GetSystemTimes(idle, kernel, user) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Environment string expansion.
+// ---------------------------------------------------------------------------
+
+func Win32/System/append/char(buffer: ptr<UInt8>, capacity: UInt64, position: ptr<UInt64>, value: UInt8) : Bool {
+    if position[0] + 2 > capacity {
+        return false
+    }
+    buffer[position[0]] = value
+    position[0] = position[0] + 1
+    buffer[position[0]] = 0
+    return true
+}
+
+func Win32/System/append/number(buffer: ptr<UInt8>, capacity: UInt64, position: ptr<UInt64>, value: UInt64) : Bool {
+    var digits: [24]UInt8
+    var count: UInt64 = 0
+    if value == 0 {
+        digits[0] = 48
+        count = 1
+    } else {
+        var work: UInt64 = value
+        while work > 0 {
+            digits[count] = (48 + (work % 10)) as UInt8
+            work = work ÷ 10
+            count = count + 1
+        }
+    }
+    if position[0] + count + 1 > capacity {
+        return false
+    }
+    var i: UInt64 = 0
+    while i < count {
+        buffer[position[0] + i] = digits[count - 1 - i]
+        i = i + 1
+    }
+    position[0] = position[0] + count
+    buffer[position[0]] = 0
+    return true
+}
+
+func Win32/System/expand/wide(source: ptr<UInt16>, target: ptr<UInt16>, capacity: UInt32) : UInt32 {
+    if source == nil || target == nil || capacity == 0 {
+        return 0
+    }
+    target[0] = 0
+    return Win32/System/ExpandEnvironmentStringsW(source, target, capacity)
+}
+
+// Expand `%NAME%` references in a UTF-8 string.  Returns the byte count, or 0
+// when the result does not fit `capacity` (the required size is not exposed).
+func Win32/System/expand/utf8(source: ptr<UInt8>, target: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if source == nil || source[0] == 0 || target == nil || capacity == 0 {
+        return 0
+    }
+    target[0] = 0
+    var wide/source: [1024]UInt16
+    var wide/target: [2048]UInt16
+    if Win32/Base/wide/from/utf8(source, &wide/source[0], 1024) == Win32/Base/Text/Failed {
+        return 0
+    }
+    let units: UInt32 = Win32/System/ExpandEnvironmentStringsW(&wide/source[0], &wide/target[0], 2048)
+    if units == 0 || (units as UInt64) > 2048 {
+        return 0
+    }
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide/target[0], target, capacity)
+    if written == Win32/Base/Text/Failed {
+        target[0] = 0
+        return 0
+    }
+    return written
+}

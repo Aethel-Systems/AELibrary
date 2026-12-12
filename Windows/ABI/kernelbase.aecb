@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: kernelbase.dll
+// `use "../ABI/kernelbase.aecb"` + @link(dll: \kernelbase, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\kernelbase
+[Dll/kernelbase]: [kernelbase.dll]

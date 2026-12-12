@@ -1,0 +1,9 @@
+ok scm open
+ok service open
+ok service status
+ok service config
+ok interrogate
+ok missing service
+ok create denied
+ok service close
+RESULT: PASS

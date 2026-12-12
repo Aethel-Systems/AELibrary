@@ -1,0 +1,499 @@
+// ---------------------------------------------------------------------------
+// DarwinFileTest - exercises Darwin/System/file.ae on this host.
+//
+// Build:
+//   aethelc Darwin/tests/DarwinFileTest.ae --format macos -o /tmp/DarwinFileTest
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\File
+import CORE\Darwin\Process
+
+var g/base: [256]UInt8
+var g/path: [512]UInt8
+var g/second: [512]UInt8
+var g/buffer: [1024]UInt8
+var g/original: [1024]UInt8
+
+// utimes(2) wants struct timeval[2].  A flat pair avoids nested-struct member
+// assignment (which the current code generator does not lower correctly).
+struct Test/TimePair {
+    access/seconds: Int64
+    access/micros: Int64
+    modify/seconds: Int64
+    modify/micros: Int64
+}
+
+func Test/Length(text: ptr<UInt8>) : Int32 {
+    var index: Int32 = 0
+    loop {
+        if text[index] == 0 {
+            break
+        }
+        index = index + 1
+    }
+    return index
+}
+
+func Test/Append(buffer: ptr<UInt8>, position: Int32,
+                 text: ptr<UInt8>) : Int32 {
+    var index: Int32 = 0
+    loop {
+        let byte: UInt8 = text[index]
+        if byte == 0 {
+            break
+        }
+        buffer[position] = byte
+        position = position + 1
+        index = index + 1
+    }
+    return position
+}
+
+func Test/Append/Unsigned(buffer: ptr<UInt8>, position: Int32,
+                          value: UInt64) : Int32 {
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = value
+    if current == 0 {
+        buffer[position] = 48
+        return position + 1
+    }
+    while current > 0 {
+        let digit: UInt64 = current - (current ÷ 10) * 10
+        digits[count] = cast<UInt8>(48 + digit)
+        count = count + 1
+        current = current ÷ 10
+    }
+    while count > 0 {
+        count = count - 1
+        buffer[position] = digits[count]
+        position = position + 1
+    }
+    return position
+}
+
+func Test/Equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var index: Int32 = 0
+    loop {
+        let left: UInt8 = a[index]
+        let right: UInt8 = b[index]
+        if left != right {
+            return false
+        }
+        if left == 0 {
+            return true
+        }
+        index = index + 1
+    }
+    return false
+}
+
+// Write base + suffix into a caller-owned buffer and NUL-terminate it.
+func Test/Build(buffer: ptr<UInt8>, suffix: ptr<UInt8>) : ptr<UInt8> {
+    var position: Int32 = Test/Append(buffer, 0, &g/base[0])
+    position = Test/Append(buffer, position, suffix)
+    buffer[position] = 0
+    return buffer
+}
+
+func Test/Make/Base() : Void {
+    var position: Int32 = Test/Append(&g/base[0], 0,
+                                      cast<ptr<UInt8>>("/tmp/ael-darwin-test-"))
+    position = Test/Append/Unsigned(&g/base[0], position,
+                                    cast<UInt64>(Darwin/Process/Id()))
+    g/base[position] = 0
+}
+
+func Test/Clean/Entries(base: ptr<UInt8>) : Void {
+    var entries/path: [512]UInt8
+    var entry/path: [512]UInt8
+    let where: ptr<UInt8> = Test/Build(&entries/path[0],
+                                       cast<ptr<UInt8>>("/entries"))
+    var handle: ptr<UInt8> = nil
+    if Darwin/Dir/Open(where, &handle) == 0 {
+        loop {
+            let entry: ptr<Darwin/Dirent> = Darwin/Dir/Next(handle)
+            if entry == nil {
+                break
+            }
+            if entry\name[0] == 46 {
+                continue
+            }
+            let name: ptr<UInt8> = &entry\name[0]
+            var position: Int32 = 0
+            position = Test/Append(&entry/path[0], 0, base)
+            position = Test/Append(&entry/path[0], position,
+                                   cast<ptr<UInt8>>("/entries/"))
+            position = Test/Append(&entry/path[0], position, name)
+            entry/path[position] = 0
+            Darwin/File/delete(&entry/path[0])
+        }
+        Darwin/Dir/Close(handle)
+    }
+    Darwin/File/rmdir(where)
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var text: [16]UInt8
+    let count: Int32 = Test/Append/Unsigned(&text[0], 0, cast<UInt64>(code))
+    text[count] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(count + 1))
+    return code
+}
+
+@entry
+func app/start() : Int32 {
+    Test/Make/Base()
+    let base: ptr<UInt8> = &g/base[0]
+
+    // Path buffers are distinct slots: a single shared buffer would make
+    // `payload` and `renamed` alias and turn rename() into a no-op.
+    var payload/path: [512]UInt8
+    var renamed/path: [512]UInt8
+    var hard/path: [512]UInt8
+    var soft/path: [512]UInt8
+    var entries/path: [512]UInt8
+    var first/path: [512]UInt8
+    var second/path: [512]UInt8
+    var third/path: [512]UInt8
+    var openat/path: [512]UInt8
+    var trunc/path: [1024]UInt8
+
+    // Start from a clean slate for this pid.
+    Test/Clean/Entries(base)
+    Darwin/File/delete(Test/Build(&payload/path[0], cast<ptr<UInt8>>("/payload.txt")))
+    Darwin/File/delete(Test/Build(&renamed/path[0], cast<ptr<UInt8>>("/renamed.txt")))
+    Darwin/File/delete(Test/Build(&hard/path[0], cast<ptr<UInt8>>("/hard.txt")))
+    Darwin/File/delete(Test/Build(&soft/path[0], cast<ptr<UInt8>>("/link.txt")))
+    Darwin/File/delete(Test/Build(&openat/path[0], cast<ptr<UInt8>>("/openat.txt")))
+    Darwin/File/delete(Test/Build(&trunc/path[0], cast<ptr<UInt8>>("/trunc.txt")))
+    Darwin/File/rmdir(Test/Build(&entries/path[0], cast<ptr<UInt8>>("/entries")))
+    Darwin/File/rmdir(base)
+
+    if !Darwin/File/mkdir(base, 0x1C0) {
+        return Test/Fail(1)
+    }
+    if !Darwin/File/exists(base) || !Darwin/File/is/dir(base) {
+        return Test/Fail(2)
+    }
+
+    // Create, write, sync, stat, seek and read.
+    let payload: ptr<UInt8> = Test/Build(&payload/path[0],
+                                        cast<ptr<UInt8>>("/payload.txt"))
+    let descriptor: Int32 = Darwin/File/open(payload,
+                                             Darwin/File/Read/Write | Darwin/File/Create/Flag | Darwin/File/Truncate/Flag,
+                                             0x1A4)
+    if descriptor < 0 {
+        return Test/Fail(3)
+    }
+    if Darwin/File/write(descriptor, cast<ptr<UInt8>>("hello darwin"), 12) != 12 {
+        return Test/Fail(4)
+    }
+    if Darwin/File/Sync(descriptor) != 0 {
+        return Test/Fail(5)
+    }
+    var info: Darwin/Stat
+    if Darwin/File/Descriptor/Stat(descriptor, &info) != 0 || info\size != 12 {
+        return Test/Fail(6)
+    }
+    if (info\mode & 0x1FF) != 0x1A4 {
+        return Test/Fail(64)
+    }
+    if Darwin/File/seek(descriptor, 0, Darwin/File/Seek/Start) != 0 {
+        return Test/Fail(7)
+    }
+    if Darwin/File/read(descriptor, &g/buffer[0], 12) != 12 {
+        return Test/Fail(8)
+    }
+    if !Test/Equal(&g/buffer[0], cast<ptr<UInt8>>("hello darwin")) {
+        return Test/Fail(9)
+    }
+    if Darwin/File/Pre/Write(descriptor, cast<ptr<UInt8>>("AEL"), 3, 6) != 3 {
+        return Test/Fail(10)
+    }
+    if Darwin/File/Pre/Read(descriptor, &g/buffer[0], 3, 6) != 3 {
+        return Test/Fail(11)
+    }
+    g/buffer[3] = 0
+    if !Test/Equal(&g/buffer[0], cast<ptr<UInt8>>("AEL")) {
+        return Test/Fail(12)
+    }
+    if Darwin/File/Set/Length(descriptor, 5) != 0 {
+        return Test/Fail(13)
+    }
+    if Darwin/File/Data/Sync(descriptor) != 0 {
+        return Test/Fail(14)
+    }
+    if Darwin/File/close(descriptor) != 0 {
+        return Test/Fail(15)
+    }
+    if Darwin/File/size(payload) != 5 || !Darwin/File/is/file(payload) {
+        return Test/Fail(16)
+    }
+
+    // Rename and hard/symbolic links.
+    let renamed: ptr<UInt8> = Test/Build(&renamed/path[0],
+                                        cast<ptr<UInt8>>("/renamed.txt"))
+    if !Darwin/File/move(payload, renamed) {
+        return Test/Fail(17)
+    }
+    if Darwin/File/exists(payload) || !Darwin/File/exists(renamed) {
+        return Test/Fail(18)
+    }
+    let hard: ptr<UInt8> = Test/Build(&hard/path[0],
+                                     cast<ptr<UInt8>>("/hard.txt"))
+    if Darwin/File/Hard/Link(renamed, hard) != 0 {
+        return Test/Fail(19)
+    }
+    if Darwin/File/Stat(renamed, &info) != 0 || info\links != 2 {
+        return Test/Fail(20)
+    }
+    let soft: ptr<UInt8> = Test/Build(&soft/path[0],
+                                        cast<ptr<UInt8>>("/link.txt"))
+    if Darwin/File/Sym/Link(cast<ptr<UInt8>>("renamed.txt"), soft) != 0 {
+        return Test/Fail(21)
+    }
+    if !Darwin/File/is/link(soft) {
+        return Test/Fail(22)
+    }
+    let target/length: Int64 = Darwin/File/Read/Link(soft, &g/buffer[0], 256)
+    if target/length != 11 {
+        return Test/Fail(23)
+    }
+    g/buffer[11] = 0
+    if !Test/Equal(&g/buffer[0], cast<ptr<UInt8>>("renamed.txt")) {
+        return Test/Fail(24)
+    }
+
+    // Permissions and timestamps.
+    if Darwin/File/Change/Mode(renamed, 0x180) != 0 {
+        return Test/Fail(25)
+    }
+    if Darwin/File/Stat(renamed, &info) != 0 || (info\mode & 0x1FF) != 0x180 {
+        return Test/Fail(26)
+    }
+    var times: Test/TimePair
+    times\access/seconds = 1000000000
+    times\access/micros = 0
+    times\modify/seconds = 1000000000
+    times\modify/micros = 0
+    if Darwin/File/Set/Times(renamed, cast<ptr<Darwin/Timeval>>(&times)) != 0 {
+        return Test/Fail(27)
+    }
+    if Darwin/File/Stat(renamed, &info) != 0 || info\modify/seconds != 1000000000 {
+        return Test/Fail(28)
+    }
+    let rewrite/fd: Int32 = Darwin/File/open(renamed,
+                                             Darwin/File/Read/Write, 0)
+    if rewrite/fd < 0 {
+        return Test/Fail(34)
+    }
+    if Darwin/File/Descriptor/Change/Mode(rewrite/fd, 0x1A4) != 0 {
+        return Test/Fail(35)
+    }
+    if Darwin/File/Descriptor/Stat(rewrite/fd, &info) != 0 || (info\mode & 0x1FF) != 0x1A4 {
+        return Test/Fail(36)
+    }
+    if Darwin/File/Descriptor/Set/Times(rewrite/fd,
+                                        cast<ptr<Darwin/Timeval>>(&times)) != 0 {
+        return Test/Fail(37)
+    }
+    if Darwin/File/Descriptor/Stat(rewrite/fd, &info) != 0 || info\modify/seconds != 1000000000 {
+        return Test/Fail(38)
+    }
+    Darwin/File/close(rewrite/fd)
+
+    // Descriptor duplication and fcntl.
+    let read/only: Int32 = Darwin/File/open(renamed, Darwin/File/Read/Only, 0)
+    if read/only < 0 {
+        return Test/Fail(34)
+    }
+    let duplicate: Int32 = Darwin/File/Duplicate(read/only)
+    if duplicate < 0 {
+        return Test/Fail(35)
+    }
+    if Darwin/File/Control(duplicate, Darwin/File/Control/Get/Descriptor/Flags, 0) != 0 {
+        return Test/Fail(36)
+    }
+    if Darwin/File/Control(read/only, Darwin/File/Control/Set/Descriptor/Flags, 1) != 0 {
+        return Test/Fail(37)
+    }
+    if Darwin/File/Control(read/only, Darwin/File/Control/Get/Descriptor/Flags, 0) != 1 {
+        return Test/Fail(38)
+    }
+    Darwin/File/close(duplicate)
+    Darwin/File/close(read/only)
+
+    // Working directory and realpath.
+    if Darwin/File/Current/Dir(&g/original[0], 1024) == nil {
+        return Test/Fail(39)
+    }
+    if Darwin/File/Real/Path(base, &g/buffer[0]) == nil {
+        return Test/Fail(40)
+    }
+    if Darwin/File/Change/Dir(base) != 0 {
+        return Test/Fail(41)
+    }
+    if Darwin/File/Current/Dir(&g/second[0], 512) == nil {
+        return Test/Fail(42)
+    }
+    if !Test/Equal(&g/buffer[0], &g/second[0]) {
+        return Test/Fail(43)
+    }
+    if Darwin/File/Change/Dir(&g/original[0]) != 0 {
+        return Test/Fail(44)
+    }
+
+    // statfs / fstatfs.
+    var fs: Darwin/StatFs
+    if Darwin/File/Stat/Fs(base, &fs) != 0 {
+        return Test/Fail(45)
+    }
+    if fs\block/size == 0 || fs\file/system/type[0] == 0 {
+        return Test/Fail(46)
+    }
+    let dir/descriptor: Int32 = Darwin/File/open(base, Darwin/File/Read/Only, 0)
+    if dir/descriptor < 0 {
+        return Test/Fail(47)
+    }
+    var fs2: Darwin/StatFs
+    if Darwin/File/Descriptor/Stat/Fs(dir/descriptor, &fs2) != 0 {
+        return Test/Fail(48)
+    }
+    if Darwin/File/close(dir/descriptor) != 0 {
+        return Test/Fail(49)
+    }
+
+    // Directory iterator and count.
+    let entries: ptr<UInt8> = Test/Build(&entries/path[0],
+                                        cast<ptr<UInt8>>("/entries"))
+    if !Darwin/File/mkdir(entries, 0x1C0) {
+        return Test/Fail(50)
+    }
+    let first: ptr<UInt8> = Test/Build(&first/path[0],
+                                      cast<ptr<UInt8>>("/entries/first"))
+    let second: ptr<UInt8> = Test/Build(&second/path[0],
+                                       cast<ptr<UInt8>>("/entries/second"))
+    let third: ptr<UInt8> = Test/Build(&third/path[0],
+                                      cast<ptr<UInt8>>("/entries/third"))
+    Darwin/File/Create(first, 0x1A4)
+    Darwin/File/Create(second, 0x1A4)
+    Darwin/File/Create(third, 0x1A4)
+    var handle: ptr<UInt8> = nil
+    if Darwin/Dir/Open(entries, &handle) != 0 {
+        return Test/Fail(51)
+    }
+    var seen: Int32 = 0
+    loop {
+        let entry: ptr<Darwin/Dirent> = Darwin/Dir/Next(handle)
+        if entry == nil {
+            break
+        }
+        if entry\name[0] == 46 {
+            continue
+        }
+        seen = seen + 1
+    }
+    Darwin/Dir/Close(handle)
+    if seen != 3 {
+        return Test/Fail(52)
+    }
+    if Darwin/File/count(entries) != 3 {
+        return Test/Fail(53)
+    }
+
+    // poll and select on a regular file descriptor.
+    let ready/fd: Int32 = Darwin/File/open(renamed, Darwin/File/Read/Only, 0)
+    if ready/fd < 0 {
+        return Test/Fail(54)
+    }
+    var polled: Darwin/PollFd
+    polled\descriptor = ready/fd
+    polled\events = Darwin/Poll/Read
+    polled\returned = 0
+    if Darwin/File/Poll(&polled, 1, 0) != 1 {
+        return Test/Fail(55)
+    }
+    if (polled\returned & Darwin/Poll/Read) == 0 {
+        return Test/Fail(56)
+    }
+    var set: Darwin/FdSet
+    Darwin/FdSet/Clear(&set)
+    Darwin/FdSet/Set(&set, ready/fd)
+    var timeout: Darwin/Timeval
+    timeout\seconds = 0
+    timeout\micros = 0
+    if Darwin/File/Select(ready/fd + 1, &set, nil, nil, &timeout) != 1 {
+        return Test/Fail(57)
+    }
+    if !Darwin/FdSet/Is/Set(&set, ready/fd) {
+        return Test/Fail(58)
+    }
+    Darwin/File/close(ready/fd)
+
+    // openat/unlinkat.
+    let parent: Int32 = Darwin/File/open(base, Darwin/File/Read/Only, 0)
+    if parent < 0 {
+        return Test/Fail(59)
+    }
+    let created/at: Int32 = Darwin/File/Open/At(parent,
+                                               cast<ptr<UInt8>>("openat.txt"),
+                                               Darwin/File/Read/Write | Darwin/File/Create/Flag | Darwin/File/Truncate/Flag,
+                                               0x1A4)
+    if created/at < 0 {
+        return Test/Fail(60)
+    }
+    if Darwin/File/write(created/at, cast<ptr<UInt8>>("open"), 4) != 4 {
+        return Test/Fail(61)
+    }
+    Darwin/File/close(created/at)
+    let created/path: ptr<UInt8> = Test/Build(&openat/path[0],
+                                             cast<ptr<UInt8>>("/openat.txt"))
+    if Darwin/File/size(created/path) != 4 {
+        return Test/Fail(62)
+    }
+    if Darwin/File/Stat(created/path, &info) != 0 || (info\mode & 0x1FF) != 0x1A4 {
+        return Test/Fail(64)
+    }
+    if Darwin/File/Unlink/At(parent, cast<ptr<UInt8>>("openat.txt"), 0) != 0 {
+        return Test/Fail(63)
+    }
+    Darwin/File/close(parent)
+
+    // truncate(2) by path.
+    let trunc: ptr<UInt8> = Test/Build(&trunc/path[0],
+                                      cast<ptr<UInt8>>("/trunc.txt"))
+    let trunc/fd: Int32 = Darwin/File/Create(trunc, 0x1A4)
+    if trunc/fd < 0 {
+        return Test/Fail(64)
+    }
+    if Darwin/File/write(trunc/fd, cast<ptr<UInt8>>("01234567890123456789"), 20) != 20 {
+        return Test/Fail(65)
+    }
+    Darwin/File/close(trunc/fd)
+    if Darwin/File/Truncate(trunc, 5) != 0 || Darwin/File/size(trunc) != 5 {
+        return Test/Fail(66)
+    }
+
+    // Cleanup.
+    Darwin/File/delete(trunc)
+    Darwin/File/delete(created/path)
+    Darwin/File/delete(soft)
+    Darwin/File/delete(hard)
+    Darwin/File/delete(renamed)
+    Darwin/File/delete(first)
+    Darwin/File/delete(second)
+    Darwin/File/delete(third)
+    Test/Clean/Entries(base)
+    if !Darwin/File/rmdir(base) {
+        return Test/Fail(67)
+    }
+    if Darwin/File/exists(base) {
+        return Test/Fail(68)
+    }
+
+    Darwin/File/Write(1, cast<ptr<UInt8>>("DarwinFileTest: ok&^n"), 19)
+    return 0
+}

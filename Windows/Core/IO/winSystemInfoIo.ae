@@ -1,3 +1,15 @@
+// ---------------------------------------------------------------------------
+// Core/IO/winSystemInfoIo - Windows system information compatibility layer.
+//
+// Public names, the Win/IO/Sys/OSVersionInfoExW struct and the signatures are
+// unchanged.  Version information uses the RTL version call from NT/Runtime, and
+// the system information / timer resolution queries forward to NT/System.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\System
+
 struct Win/IO/Sys/OSVersionInfoExW {
     size: UInt32
     major: UInt32
@@ -15,20 +27,36 @@ struct Win/IO/Sys/OSVersionInfoExW {
     reserved: UInt8
 }
 
+// NtQuerySystemInformation with the caller's raw buffer and length addresses.
 func Win/IO/Sys/query(info/class: UInt64,
                       buffer: UInt64,
                       buffer/size: UInt64,
                       return/length: UInt64) : UInt64 {
-    return win/sys/info/query(info/class, buffer, buffer/size, return/length)
-}
-
-func Win/IO/Sys/version(info: ptr<Win/IO/Sys/OSVersionInfoExW>) : UInt64 {
-    info\size = 284
-    return win/sys/version(info)
-}
-
-func Win/IO/Sys/timer/resolution(min/out: UInt64, max/out: UInt64, current/out: UInt64) : UInt64 {
-    win {
-        return NtQueryTimerResolution(min/out, max/out, current/out)
+    if buffer == 0 {
+        return Nt/Status/Invalid/Parameter as UInt64
     }
+    return Nt/System/ex/Query(info/class as UInt32,
+                              cast<ptr<Void>>(buffer),
+                              buffer/size as UInt32,
+                              cast<ptr<UInt32>>(return/length)) as UInt64
+}
+
+// RtlGetVersion into the caller's extended version block.  The structure is
+// declared as the 284-byte EX form, which is what the caller asks for.
+func Win/IO/Sys/version(info: ptr<Win/IO/Sys/OSVersionInfoExW>) : UInt64 {
+    if info == nil {
+        return Nt/Status/Invalid/Parameter as UInt64
+    }
+    info\size = 284
+    return Rtl/GetVersion(cast<ptr<Nt/OsVersionInfo>>(info)) as UInt64
+}
+
+// NtQueryTimerResolution with raw UInt64 addresses for the three outputs.
+func Win/IO/Sys/timer/resolution(min/out: UInt64, max/out: UInt64, current/out: UInt64) : UInt64 {
+    if min/out == 0 || max/out == 0 || current/out == 0 {
+        return Nt/Status/Invalid/Parameter as UInt64
+    }
+    return Nt/System/ex/QueryTimer(cast<ptr<UInt32>>(min/out),
+                                   cast<ptr<UInt32>>(max/out),
+                                   cast<ptr<UInt32>>(current/out)) as UInt64
 }

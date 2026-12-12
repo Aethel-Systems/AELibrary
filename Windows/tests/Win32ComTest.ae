@@ -1,0 +1,123 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32ComTest - ole32 / COM gate.
+//
+// Initialises COM in a single-threaded apartment, creates a real ShellLink
+// object through CoCreateInstance(CLSID_ShellLink, IID_IShellLinkW), exercises
+// the typed vtable invokers (IShellLinkW::SetPath / SetArguments / GetPath and
+// IUnknown::QueryInterface / Release), and round-trips the CLSID through
+// StringFromCLSID + IIDFromString.  Every interface pointer is released.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Com
+import CORE\NT\Text
+
+func Test/contains(haystack: ptr<UInt8>, needle: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while haystack[i] != 0 {
+        var j: UInt64 = 0
+        var matched: Bool = true
+        while needle[j] != 0 {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j = j + 1
+        }
+        if matched {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@entry
+func app/start() : Int32 {
+    let status: Int32 = Win32/Com/initialize(Win32/Com/INIT/APARTMENT/THREADED)
+    print("com init ok", Win32/Com/initialize/ok(status))
+    if !Win32/Com/initialize/ok(status) {
+        print("FAIL com initialize", status as UInt64)
+        return 1
+    }
+
+    var clsid: Win32/Com/Guid
+    var iid: Win32/Com/Guid
+    Win32/Com/clsid/shell/link(&clsid)
+    Win32/Com/iid/shell/link/w(&iid)
+    var shell/link: UInt64 = 0
+    let created: Int32 = Win32/Com/create(&clsid, &iid, &shell/link)
+    print("com create shell link status", created as UInt64)
+    if created != 0 || shell/link == 0 {
+        print("FAIL com create shell shell/link")
+        Win32/Com/uninitialize()
+        return 2
+    }
+    print("com shell link created ok")
+
+    let set/path: Int32 = Win32/Com/shell/link/set/path/text(shell/link,
+        cast<ptr<UInt8>>(cast<UInt64>("C:\Windows\System32\NOTEPAD.EXE")))
+    let set/args: Int32 = Win32/Com/shell/link/set/arguments/text(shell/link,
+        cast<ptr<UInt8>>(cast<UInt64>("-notepad")))
+    if set/path != 0 || set/args != 0 {
+        print("FAIL com shell link setters", set/path as UInt64)
+        Win32/Com/release(shell/link)
+        Win32/Com/uninitialize()
+        return 3
+    }
+    print("com shell link setters ok")
+
+    var path: [260]UInt16
+    let got: Int32 = Win32/Com/shell/link/get/path(shell/link, &path[0], 260, nil)
+    var path/utf8: [260]UInt8
+    let converted: UInt64 = Nt/Text/utf16/to/utf8(&path[0], &path/utf8[0], 260)
+    if got != 0 || converted == Nt/Text/Failed ||
+       !Test/contains(&path/utf8[0], cast<ptr<UInt8>>(cast<UInt64>("notepad"))) {
+        print("FAIL com shell link get path")
+        Win32/Com/release(shell/link)
+        Win32/Com/uninitialize()
+        return 4
+    }
+    print("com shell link get path ok")
+
+    var unknown/iid: Win32/Com/Guid
+    Win32/Com/iid/unknown(&unknown/iid)
+    var unknown: UInt64 = 0
+    let queried: Int32 = Win32/Com/query/interface(shell/link, &unknown/iid, &unknown)
+    if queried != 0 || unknown == 0 {
+        print("FAIL com query interface", queried as UInt64)
+        Win32/Com/release(shell/link)
+        Win32/Com/uninitialize()
+        return 5
+    }
+    print("com query interface ok")
+    let unknown/refs: UInt32 = Win32/Com/release(unknown)
+    print("com unknown release", unknown/refs as UInt64)
+
+    let refs: UInt32 = Win32/Com/release(shell/link)
+    print("com link release", refs as UInt64)
+    if refs != 0 {
+        print("FAIL com shell/link still referenced", refs as UInt64)
+        Win32/Com/uninitialize()
+        return 6
+    }
+
+    var text: [80]UInt8
+    if !Win32/Com/guid/text(&clsid, &text[0], 80) {
+        print("FAIL com clsid text")
+        Win32/Com/uninitialize()
+        return 7
+    }
+    let shown: ptr<UInt8> = &text[0]
+    print("com clsid", shown)
+    var parsed: Win32/Com/Guid
+    if !Win32/Com/guid/parse(&text[0], &parsed) || !Win32/Com/guid/equal(&parsed, &clsid) {
+        print("FAIL com clsid round trip")
+        Win32/Com/uninitialize()
+        return 8
+    }
+    print("com clsid round trip ok")
+
+    Win32/Com/uninitialize()
+    print("RESULT PASS")
+    return 0
+}

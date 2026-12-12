@@ -1,0 +1,436 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Version - file version resources (version.dll).
+//
+// version.dll exposes the VS_VERSIONINFO reader.  The pattern is always:
+//   1. GetFileVersionInfoSizeW -> byte size (and a version handle),
+//   2. GetFileVersionInfoW     -> opaque block into caller memory,
+//   3. VerQueryValueW          -> pointer into that block:
+//        "\"                                  -> VS_FIXEDFILEINFO
+//        "\VarFileInfo\Translation"           -> language/codepage pairs
+//        "\StringFileInfo\<lang><cp>\<name>"  -> UTF-16 string
+//
+// The helpers here own the block on the process heap for the duration of one
+// call, so callers never see the opaque pointer:
+//   Win32/Version/fixed/utf8            VS_FIXEDFILEINFO of a file
+//   Win32/Version/file/version/utf8     FILEVERSION   (major/minor words)
+//   Win32/Version/product/version/utf8  PRODUCTVERSION
+//   Win32/Version/string/utf8           any StringFileInfo value (UTF-8 out)
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\Memory
+import CORE\Win32\Base
+
+use "../ABI/version.aecb"
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+let Win32/Version/Fixed/Signature: UInt32 = 0xFEEF04BD
+let Win32/Version/Max/Block: UInt32 = 0x00040000
+
+let Win32/Version/File/Flag/Debug: UInt32 = 0x00000001
+let Win32/Version/File/Flag/Prerelease: UInt32 = 0x00000002
+let Win32/Version/File/Flag/Patched: UInt32 = 0x00000004
+let Win32/Version/File/Flag/Private/Build: UInt32 = 0x00000008
+let Win32/Version/File/Flag/Info/Inferred: UInt32 = 0x00000010
+
+let Win32/Version/File/Os/Dos: UInt32 = 0x00010000
+let Win32/Version/File/Os/Nt: UInt32 = 0x00040000
+let Win32/Version/File/Os/Windows16: UInt32 = 0x00000001
+let Win32/Version/File/Os/Windows32: UInt32 = 0x00000004
+
+let Win32/Version/File/Type/Application: UInt32 = 0x00000001
+let Win32/Version/File/Type/Dll: UInt32 = 0x00000002
+let Win32/Version/File/Type/Driver: UInt32 = 0x00000003
+
+// ---------------------------------------------------------------------------
+// VS_FIXEDFILEINFO (52 bytes).
+// ---------------------------------------------------------------------------
+
+@packed
+struct Win32/Version/FixedFileInfo {
+    signature: UInt32
+    struct/version: UInt32
+    file/version/ms: UInt32
+    file/version/ls: UInt32
+    product/version/ms: UInt32
+    product/version/ls: UInt32
+    file/flags/mask: UInt32
+    file/flags: UInt32
+    file/os: UInt32
+    file/type: UInt32
+    file/subtype: UInt32
+    file/date/ms: UInt32
+    file/date/ls: UInt32
+}
+
+func Win32/Version/FixedFileInfo/size() : UInt64 {
+    return 52
+}
+
+// ---------------------------------------------------------------------------
+// version.dll externs (real PE IAT imports).
+// ---------------------------------------------------------------------------
+
+@link(dll: \version, symbol: "GetFileVersionInfoSizeW")
+extern func Win32/Version/GetFileVersionInfoSizeW(path: ptr<UInt16>, handle: ptr<UInt32>) : UInt32
+
+@link(dll: \version, symbol: "GetFileVersionInfoW")
+extern func Win32/Version/GetFileVersionInfoW(path: ptr<UInt16>, handle: UInt32, length: UInt32, data: ptr<Void>) : UInt32
+
+@link(dll: \version, symbol: "VerQueryValueW")
+extern func Win32/Version/VerQueryValueW(block: ptr<Void>, sub/block: ptr<UInt16>, target: ptr<UInt64>, length: ptr<UInt32>) : UInt32
+
+// ---------------------------------------------------------------------------
+// Block primitives.
+// ---------------------------------------------------------------------------
+
+// Byte size of the version resource of `path` (0 when the file has none).
+func Win32/Version/size/utf8(path: ptr<UInt8>) : UInt32 {
+    if path == nil || path[0] == 0 {
+        return 0
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return 0
+    }
+    var handle: UInt32 = 0
+    return Win32/Version/GetFileVersionInfoSizeW(&wide[0], &handle)
+}
+
+func Win32/Version/size/wide(path: ptr<UInt16>) : UInt32 {
+    if path == nil {
+        return 0
+    }
+    var handle: UInt32 = 0
+    return Win32/Version/GetFileVersionInfoSizeW(path, &handle)
+}
+
+// Read the version block into caller memory.  Returns the byte count copied.
+func Win32/Version/read/utf8(path: ptr<UInt8>, block: ptr<UInt8>, capacity: UInt64) : UInt32 {
+    if path == nil || block == nil || capacity == 0 {
+        return 0
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return 0
+    }
+    var handle: UInt32 = 0
+    let size: UInt32 = Win32/Version/GetFileVersionInfoSizeW(&wide[0], &handle)
+    if size == 0 || (size as UInt64) > capacity {
+        return 0
+    }
+    if Win32/Version/GetFileVersionInfoW(&wide[0], handle, size, cast<ptr<Void>>(block)) == 0 {
+        return 0
+    }
+    return size
+}
+
+// ---------------------------------------------------------------------------
+// Fixed file information.
+// ---------------------------------------------------------------------------
+
+func Win32/Version/fixed/utf8(path: ptr<UInt8>, info: ptr<Win32/Version/FixedFileInfo>) : Bool {
+    if path == nil || info == nil {
+        return false
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    var handle: UInt32 = 0
+    let size: UInt32 = Win32/Version/GetFileVersionInfoSizeW(&wide[0], &handle)
+    if size == 0 || size > Win32/Version/Max/Block {
+        return false
+    }
+    let block: UInt64 = Win32/Base/heap/alloc(size as UInt64)
+    if block == 0 {
+        return false
+    }
+    var ok: Bool = false
+    if Win32/Version/GetFileVersionInfoW(&wide[0], handle, size, cast<ptr<Void>>(block)) != 0 {
+        var block/root: [2]UInt16
+        block/root[0] = 92
+        block/root[1] = 0
+        var target: UInt64 = 0
+        var units: UInt32 = 0
+        if Win32/Version/VerQueryValueW(cast<ptr<Void>>(block), &block/root[0], &target, &units) != 0 && target != 0 && units >= 48 {
+            Mem/Copy(cast<ptr<UInt8>>(info), cast<ptr<UInt8>>(target), 52)
+            ok = info\signature == Win32/Version/Fixed/Signature
+        }
+    }
+    Win32/Base/heap/release(block)
+    return ok
+}
+
+// Fixed file information of the running module (`module` = 0 means the image).
+func Win32/Version/fixed/image(info: ptr<Win32/Version/FixedFileInfo>) : Bool {
+    if info == nil {
+        return false
+    }
+    var path: [1024]UInt8
+    if Win32/Base/image/path/utf8(&path[0], 1024) == 0 {
+        return false
+    }
+    return Win32/Version/fixed/utf8(&path[0], info)
+}
+
+func Win32/Version/file/version/utf8(path: ptr<UInt8>, ms: ptr<UInt32>, ls: ptr<UInt32>) : Bool {
+    if ms == nil || ls == nil {
+        return false
+    }
+    var info: Win32/Version/FixedFileInfo
+    if !Win32/Version/fixed/utf8(path, &info) {
+        return false
+    }
+    ms[0] = info\file/version/ms
+    ls[0] = info\file/version/ls
+    return true
+}
+
+func Win32/Version/product/version/utf8(path: ptr<UInt8>, ms: ptr<UInt32>, ls: ptr<UInt32>) : Bool {
+    if ms == nil || ls == nil {
+        return false
+    }
+    var info: Win32/Version/FixedFileInfo
+    if !Win32/Version/fixed/utf8(path, &info) {
+        return false
+    }
+    ms[0] = info\product/version/ms
+    ls[0] = info\product/version/ls
+    return true
+}
+
+func Win32/Version/file/version/major(ms: UInt32) : UInt32 {
+    return ms >> 16
+}
+
+func Win32/Version/file/version/minor(ms: UInt32) : UInt32 {
+    return ms & 0xFFFF
+}
+
+func Win32/Version/file/version/build(ls: UInt32) : UInt32 {
+    return ls >> 16
+}
+
+func Win32/Version/file/version/revision(ls: UInt32) : UInt32 {
+    return ls & 0xFFFF
+}
+
+// `major.minor.build.revision` of the fixed file version in UTF-8.  Returns the
+// byte count, or 0 on failure.
+func Win32/Version/file/version/text(path: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    var ms: UInt32 = 0
+    var ls: UInt32 = 0
+    if !Win32/Version/file/version/utf8(path, &ms, &ls) {
+        return 0
+    }
+    return Win32/Version/format/version(buffer, capacity, ms, ls)
+}
+
+func Win32/Version/product/version/text(path: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    var ms: UInt32 = 0
+    var ls: UInt32 = 0
+    if !Win32/Version/product/version/utf8(path, &ms, &ls) {
+        return 0
+    }
+    return Win32/Version/format/version(buffer, capacity, ms, ls)
+}
+
+// ---------------------------------------------------------------------------
+// Number formatting (no CRT).
+// ---------------------------------------------------------------------------
+
+func Win32/Version/append/char(buffer: ptr<UInt8>, capacity: UInt64, position: ptr<UInt64>, value: UInt8) : Bool {
+    if position[0] + 2 > capacity {
+        return false
+    }
+    buffer[position[0]] = value
+    position[0] = position[0] + 1
+    buffer[position[0]] = 0
+    return true
+}
+
+func Win32/Version/append/number(buffer: ptr<UInt8>, capacity: UInt64, position: ptr<UInt64>, value: UInt64) : Bool {
+    var digits: [24]UInt8
+    var count: UInt64 = 0
+    if value == 0 {
+        digits[0] = 48
+        count = 1
+    } else {
+        var work: UInt64 = value
+        while work > 0 {
+            digits[count] = (48 + (work % 10)) as UInt8
+            work = work ÷ 10
+            count = count + 1
+        }
+    }
+    if position[0] + count + 1 > capacity {
+        return false
+    }
+    var i: UInt64 = 0
+    while i < count {
+        buffer[position[0] + i] = digits[count - 1 - i]
+        i = i + 1
+    }
+    position[0] = position[0] + count
+    buffer[position[0]] = 0
+    return true
+}
+
+func Win32/Version/format/version(buffer: ptr<UInt8>, capacity: UInt64, ms: UInt32, ls: UInt32) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var position: UInt64 = 0
+    if !Win32/Version/append/number(buffer, capacity, &position, Win32/Version/file/version/major(ms) as UInt64) {
+        return 0
+    }
+    if !Win32/Version/append/char(buffer, capacity, &position, 46) {
+        return 0
+    }
+    if !Win32/Version/append/number(buffer, capacity, &position, Win32/Version/file/version/minor(ms) as UInt64) {
+        return 0
+    }
+    if !Win32/Version/append/char(buffer, capacity, &position, 46) {
+        return 0
+    }
+    if !Win32/Version/append/number(buffer, capacity, &position, Win32/Version/file/version/build(ls) as UInt64) {
+        return 0
+    }
+    if !Win32/Version/append/char(buffer, capacity, &position, 46) {
+        return 0
+    }
+    if !Win32/Version/append/number(buffer, capacity, &position, Win32/Version/file/version/revision(ls) as UInt64) {
+        return 0
+    }
+    return position
+}
+
+// Four uppercase hex digits (language or codepage word).
+func Win32/Version/hex4(value: UInt16, buffer: ptr<UInt8>) : Void {
+    let digits: ptr<UInt8> = cast<ptr<UInt8>>("0123456789ABCDEF")
+    buffer[0] = digits[((value >> 12) & 15) as UInt64]
+    buffer[1] = digits[((value >> 8) & 15) as UInt64]
+    buffer[2] = digits[((value >> 4) & 15) as UInt64]
+    buffer[3] = digits[(value & 15) as UInt64]
+}
+
+// ---------------------------------------------------------------------------
+// StringFileInfo values.
+// ---------------------------------------------------------------------------
+
+// Read a StringFileInfo value (for example "FileVersion", "ProductName") of the
+// first translation listed in VarFileInfo.  Returns the UTF-8 byte count.
+func Win32/Version/string/utf8(path: ptr<UInt8>, name: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if path == nil || name == nil || name[0] == 0 || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide/path: [1024]UInt16
+    if Win32/Base/wide/from/utf8(path, &wide/path[0], 1024) == Win32/Base/Text/Failed {
+        return 0
+    }
+    var handle: UInt32 = 0
+    let size: UInt32 = Win32/Version/GetFileVersionInfoSizeW(&wide/path[0], &handle)
+    if size == 0 || size > Win32/Version/Max/Block {
+        return 0
+    }
+    let block: UInt64 = Win32/Base/heap/alloc(size as UInt64)
+    if block == 0 {
+        return 0
+    }
+    var written: UInt64 = 0
+    if Win32/Version/GetFileVersionInfoW(&wide/path[0], handle, size, cast<ptr<Void>>(block)) != 0 {
+        written = Win32/Version/string/in/block(block, name, buffer, capacity)
+    }
+    Win32/Base/heap/release(block)
+    return written
+}
+
+// Same as Win32/Version/string/utf8 but reuses an already loaded block.
+func Win32/Version/string/in/block(block: UInt64, name: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if block == 0 || name == nil || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    // Locate the first translation pair.
+    var translation: [64]UInt16
+    let translation/path: ptr<UInt8> = cast<ptr<UInt8>>("\VarFileInfo\Translation")
+    Win32/Base/wide/from/utf8(translation/path, &translation[0], 64)
+    var target: UInt64 = 0
+    var units: UInt32 = 0
+    if Win32/Version/VerQueryValueW(cast<ptr<Void>>(block), &translation[0], &target, &units) == 0 {
+        return 0
+    }
+    if target == 0 || units < 4 {
+        return 0
+    }
+    let table: ptr<UInt16> = cast<ptr<UInt16>>(target)
+    let language: UInt16 = table[0]
+    let codepage: UInt16 = table[1]
+
+    // Build "\StringFileInfo\<lang><cp>\<name>" in UTF-8, then convert to wide.
+    var sub: [512]UInt8
+    var position: UInt64 = 0
+    let prefix: ptr<UInt8> = cast<ptr<UInt8>>("\StringFileInfo\")
+    var i: UInt64 = 0
+    while prefix[i] != 0 {
+        sub[position] = prefix[i]
+        position = position + 1
+        i = i + 1
+    }
+    var hex: [4]UInt8
+    Win32/Version/hex4(language, &hex[0])
+    i = 0
+    while i < 4 {
+        sub[position] = hex[i]
+        position = position + 1
+        i = i + 1
+    }
+    Win32/Version/hex4(codepage, &hex[0])
+    i = 0
+    while i < 4 {
+        sub[position] = hex[i]
+        position = position + 1
+        i = i + 1
+    }
+    sub[position] = 92
+    position = position + 1
+    i = 0
+    while name[i] != 0 {
+        if position + 2 >= 512 {
+            return 0
+        }
+        sub[position] = name[i]
+        position = position + 1
+        i = i + 1
+    }
+    if position + 1 >= 512 {
+        return 0
+    }
+    sub[position] = 0
+
+    var sub/wide: [512]UInt16
+    if Win32/Base/wide/from/utf8(&sub[0], &sub/wide[0], 512) == Win32/Base/Text/Failed {
+        return 0
+    }
+    var value: UInt64 = 0
+    var value/units: UInt32 = 0
+    if Win32/Version/VerQueryValueW(cast<ptr<Void>>(block), &sub/wide[0], &value, &value/units) == 0 {
+        return 0
+    }
+    if value == 0 || value/units == 0 {
+        return 0
+    }
+    let written: UInt64 = Win32/Base/utf8/from/wide(cast<ptr<UInt16>>(value), buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}

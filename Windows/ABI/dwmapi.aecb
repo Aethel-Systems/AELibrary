@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: dwmapi.dll
+// `use "../ABI/dwmapi.aecb"` + @link(dll: \dwmapi, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\dwmapi
+[Dll/dwmapi]: [dwmapi.dll]

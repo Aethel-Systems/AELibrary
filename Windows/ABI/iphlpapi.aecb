@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: iphlpapi.dll
+// `use "../ABI/iphlpapi.aecb"` + @link(dll: \iphlpapi, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\iphlpapi
+[Dll/iphlpapi]: [iphlpapi.dll]

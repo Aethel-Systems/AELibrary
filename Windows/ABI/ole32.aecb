@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: ole32.dll
+// `use "../ABI/ole32.aecb"` + @link(dll: \ole32, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\ole32
+[Dll/ole32]: [ole32.dll]

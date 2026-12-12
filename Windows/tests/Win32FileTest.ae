@@ -1,0 +1,369 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32FileTest - win32 file layer gate.
+//
+// Creates a private directory under %TEMP%, then exercises create/write/read/
+// seek/size/flush, attributes (word and WIN32_FILE_ATTRIBUTE_DATA), copy, move,
+// find enumeration, handle information, volume space, drive type, full path,
+// directory create/remove and delete.  Output is ASCII and deterministic; every
+// path used is derived from %TEMP% and never printed.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Base
+import CORE\Win32\File
+
+func File/Test/copy/out(dst: ptr<UInt8>, capacity: UInt64, src: ptr<UInt8>) : UInt64 {
+    var i: UInt64 = 0
+    while src[i] != 0 {
+        if i + 1 >= capacity {
+            dst[0] = 0
+            return 0
+        }
+        dst[i] = src[i]
+        i = i + 1
+    }
+    dst[i] = 0
+    return i
+}
+
+func File/Test/append(dst: ptr<UInt8>, capacity: UInt64, src: ptr<UInt8>) : UInt64 {
+    var length: UInt64 = 0
+    while dst[length] != 0 {
+        length = length + 1
+    }
+    var i: UInt64 = 0
+    while src[i] != 0 {
+        if length + i + 1 >= capacity {
+            return 0
+        }
+        dst[length + i] = src[i]
+        i = i + 1
+    }
+    dst[length + i] = 0
+    return length + i
+}
+
+func File/Test/zero(buffer: ptr<UInt8>, capacity: UInt64) : Void {
+    var i: UInt64 = 0
+    while i < capacity {
+        buffer[i] = 0
+        i = i + 1
+    }
+}
+
+func File/Test/contains(text: ptr<UInt8>, needle: UInt8) : Bool {
+    var i: UInt64 = 0
+    while text[i] != 0 {
+        if text[i] == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func File/Test/fold(value: UInt8) : UInt8 {
+    if value >= 65 && value <= 90 {
+        return value + 32
+    }
+    return value
+}
+
+func File/Test/equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while true {
+        if File/Test/fold(a[i]) != File/Test/fold(b[i]) {
+            return false
+        }
+        if a[i] == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var work/dir: [512]UInt8
+    var path: [512]UInt8
+    var other: [512]UInt8
+    var third: [512]UInt8
+    var text: [256]UInt8
+
+    // --- private work directory --------------------------------------------
+    if Win32/Base/temp/path/utf8(&work/dir[0], 512) == 0 {
+        print("FAIL temp path")
+        return 1
+    }
+    File/Test/append(&work/dir[0], 512, cast<ptr<UInt8>>("aelib-win32-file"))
+    let removed: Bool = Win32/File/rmdir(&work/dir[0])
+    let made: Bool = Win32/File/mkdir(&work/dir[0])
+    var cleanup: [512]UInt8
+    File/Test/copy/out(&cleanup[0], 512, &work/dir[0])
+    File/Test/append(&cleanup[0], 512, cast<ptr<UInt8>>("\probe.txt"))
+    Win32/File/delete(&cleanup[0])
+    File/Test/copy/out(&cleanup[0], 512, &work/dir[0])
+    File/Test/append(&cleanup[0], 512, cast<ptr<UInt8>>("\copy.txt"))
+    Win32/File/delete(&cleanup[0])
+    File/Test/copy/out(&cleanup[0], 512, &work/dir[0])
+    File/Test/append(&cleanup[0], 512, cast<ptr<UInt8>>("\moved.txt"))
+    Win32/File/delete(&cleanup[0])
+    let dir/attributes: UInt32 = Win32/File/attributes(&work/dir[0])
+    if made || dir/attributes == Win32/File/Attribute/Directory {
+        print("ok mkdir")
+    } else {
+        print("FAIL mkdir")
+        failures = failures + 1
+    }
+
+    // --- create, write, flush, size ---------------------------------------
+    File/Test/copy/out(&path[0], 512, &work/dir[0])
+    File/Test/append(&path[0], 512, cast<ptr<UInt8>>("\probe.txt"))
+    let created: UInt64 = Win32/File/open/utf8(&path[0], Win32/File/Access/Read | Win32/File/Access/Write, Win32/File/Share/Read, Win32/File/Disposition/Create/Always, Win32/File/Attribute/Normal)
+    if created == Win32/File/Invalid/Handle {
+        print("FAIL create")
+        failures = failures + 1
+        print("RESULT: FAIL", failures as UInt64)
+        return 1
+    }
+    print("ok create")
+    let payload: ptr<UInt8> = cast<ptr<UInt8>>("aet-win32-file")
+    var written: UInt32 = 0
+    if Win32/File/write(created, payload, 14, &written) && written == 14 {
+        print("ok write")
+    } else {
+        print("FAIL write")
+        failures = failures + 1
+    }
+    if Win32/File/flush(created) {
+        print("ok flush")
+    } else {
+        print("FAIL flush")
+        failures = failures + 1
+    }
+    if Win32/File/size(created) == 14 {
+        print("ok size")
+    } else {
+        print("FAIL size")
+        failures = failures + 1
+    }
+
+    // --- handle information ------------------------------------------------
+    var information: Win32/File/HandleInformation
+    if Win32/File/information(created, &information) &&
+       Win32/File/size/from/data(information\size/high, information\size/low) == 14 {
+        print("ok handle information")
+    } else {
+        print("FAIL handle information")
+        failures = failures + 1
+    }
+    if !Win32/File/close(created) {
+        print("FAIL close")
+        failures = failures + 1
+    }
+
+    // --- create-new collision ---------------------------------------------
+    let again: UInt64 = Win32/File/open/utf8(&path[0], Win32/File/Access/Read, Win32/File/Share/All, Win32/File/Disposition/Create/New, Win32/File/Attribute/Normal)
+    let collision: UInt32 = Win32/Base/last/error()
+    if again == Win32/File/Invalid/Handle && (collision == Win32/File/Error/File/Exists || collision == Win32/File/Error/Already/Exists) {
+        print("ok create new collision")
+    } else {
+        print("FAIL create new collision")
+        failures = failures + 1
+    }
+
+    // --- attributes --------------------------------------------------------
+    let attributes: UInt32 = Win32/File/attributes(&path[0])
+    if attributes != Win32/File/Invalid/Attributes && (attributes & Win32/File/Attribute/Archive) != 0 {
+        print("ok attributes")
+    } else {
+        print("FAIL attributes")
+        failures = failures + 1
+    }
+    var attribute/data: Win32/File/AttributeData
+    if Win32/File/attribute/data(&path[0], &attribute/data) &&
+       Win32/File/attribute/size/data(&attribute/data) == 14 {
+        print("ok attribute data")
+    } else {
+        print("FAIL attribute data")
+        failures = failures + 1
+    }
+
+    // --- read back, including a positioned read ---------------------------
+    let opened: UInt64 = Win32/File/open/utf8(&path[0], Win32/File/Access/Read, Win32/File/Share/Read, Win32/File/Disposition/Open/Existing, Win32/File/Attribute/Normal)
+    File/Test/zero(&text[0], 256)
+    var read/out: UInt32 = 0
+    if opened != Win32/File/Invalid/Handle && Win32/File/read(opened, &text[0], 64, &read/out) &&
+       read/out == 14 && File/Test/equal(&text[0], cast<ptr<UInt8>>("aet-win32-file")) {
+        print("ok read")
+    } else {
+        print("FAIL read")
+        failures = failures + 1
+    }
+    var piece: [16]UInt8
+    File/Test/zero(&piece[0], 16)
+    var piece/out: UInt32 = 0
+    if Win32/File/read/at(opened, 4, &piece[0], 5, &piece/out) && piece/out == 5 &&
+       File/Test/equal(&piece[0], cast<ptr<UInt8>>("win32")) {
+        print("ok read at")
+    } else {
+        print("FAIL read at")
+        failures = failures + 1
+    }
+    Win32/File/close(opened)
+
+    // --- copy, move, delete ------------------------------------------------
+    File/Test/copy/out(&other[0], 512, &work/dir[0])
+    File/Test/append(&other[0], 512, cast<ptr<UInt8>>("\copy.txt"))
+    if Win32/File/copy(&path[0], &other[0], 1) &&
+       Win32/File/attributes(&other[0]) != Win32/File/Invalid/Attributes {
+        print("ok copy")
+    } else {
+        print("FAIL copy")
+        failures = failures + 1
+    }
+    File/Test/copy/out(&third[0], 512, &work/dir[0])
+    File/Test/append(&third[0], 512, cast<ptr<UInt8>>("\moved.txt"))
+    if Win32/File/move(&other[0], &third[0], 1) &&
+       Win32/File/attributes(&third[0]) != Win32/File/Invalid/Attributes &&
+       Win32/File/attributes(&other[0]) == Win32/File/Invalid/Attributes {
+        print("ok move")
+    } else {
+        print("FAIL move")
+        failures = failures + 1
+    }
+    if Win32/File/delete(&third[0]) &&
+       Win32/File/attributes(&third[0]) == Win32/File/Invalid/Attributes {
+        print("ok delete")
+    } else {
+        print("FAIL delete")
+        failures = failures + 1
+    }
+
+    // --- find enumeration --------------------------------------------------
+    var mask: [512]UInt8
+    File/Test/copy/out(&mask[0], 512, &work/dir[0])
+    File/Test/append(&mask[0], 512, cast<ptr<UInt8>>("\*"))
+    var find/data: Win32/File/FindData
+    var entries: UInt64 = 0
+    var found/file: Bool = false
+    let search: UInt64 = Win32/File/find/first(&mask[0], &find/data)
+    if search != Win32/File/Invalid/Handle {
+        var active: Bool = true
+        while active {
+            entries = entries + 1
+            if Win32/File/find/name(&find/data, &text[0], 256) > 0 {
+                if File/Test/equal(&text[0], cast<ptr<UInt8>>("probe.txt")) {
+                    found/file = true
+                }
+            }
+            if !Win32/File/find/next(search, &find/data) {
+                active = false
+            }
+        }
+        Win32/File/find/close(search)
+    }
+    if entries >= 1 && found/file {
+        print("ok find")
+    } else {
+        print("FAIL find")
+        failures = failures + 1
+    }
+
+    // --- volume, drive, path ----------------------------------------------
+    var free/bytes: UInt64 = 0
+    var total/bytes: UInt64 = 0
+    var total/free: UInt64 = 0
+    var path/units: UInt64 = 0
+    if Win32/File/space(&work/dir[0], &free/bytes, &total/bytes, &total/free) && total/bytes > 0 {
+        print("ok space")
+    } else {
+        print("FAIL space")
+        failures = failures + 1
+    }
+    let drive: UInt32 = Win32/File/drive/type(cast<ptr<UInt8>>("C:\"))
+    if drive == Win32/File/Drive/Fixed || drive == Win32/File/Drive/Remote {
+        print("ok drive type")
+    } else {
+        print("FAIL drive type")
+        failures = failures + 1
+    }
+    path/units = Win32/File/full/path/path(&path[0], &text[0], 256)
+    if path/units > 0 && File/Test/equal(&text[0], &path[0]) {
+        print("ok full path")
+    } else {
+        print("FAIL full path")
+        failures = failures + 1
+    }
+
+    // --- long path --------------------------------------------------------
+    if Win32/File/long/path/path(&path[0], &text[0], 256) > 0 &&
+       File/Test/equal(&text[0], &path[0]) {
+        print("ok long path")
+    } else {
+        print("FAIL long path")
+        failures = failures + 1
+    }
+
+    // --- volume information ----------------------------------------------
+    var root/wide: [8]UInt16
+    root/wide[0] = 67
+    root/wide[1] = 58
+    root/wide[2] = 92
+    root/wide[3] = 0
+    var volume/name: [64]UInt16
+    var fs/name: [64]UInt16
+    var serial: UInt32 = 0
+    var max/component: UInt32 = 0
+    var fs/flags: UInt32 = 0
+    if Win32/File/volume/wide(&root/wide[0], &volume/name[0], 64, &serial, &max/component, &fs/flags, &fs/name[0], 64) &&
+       fs/name[0] != 0 && max/component >= 1 && serial != 0 {
+        print("ok volume")
+    } else {
+        print("FAIL volume")
+        failures = failures + 1
+    }
+
+    // --- logical drives ---------------------------------------------------
+    var drives: [512]UInt8
+    let drive/units: UInt64 = Win32/File/logical/drives(&drives[0], 512)
+    if drive/units > 0 && File/Test/contains(&drives[0], 58) {
+        print("ok logical drives")
+    } else {
+        print("FAIL logical drives")
+        failures = failures + 1
+    }
+
+    // --- replace ----------------------------------------------------------
+    if Win32/File/copy(&path[0], &other[0], 1) &&
+       Win32/File/replace/utf8(&path[0], &other[0], nil, 0) &&
+       Win32/File/attributes(&other[0]) == Win32/File/Invalid/Attributes {
+        print("ok replace")
+    } else {
+        print("FAIL replace")
+        failures = failures + 1
+    }
+
+    // --- delete the payload and the directory ------------------------------
+    if Win32/File/delete(&path[0]) {
+        print("ok delete payload")
+    } else {
+        print("FAIL delete payload")
+        failures = failures + 1
+    }
+    if Win32/File/rmdir(&work/dir[0]) &&
+       Win32/File/attributes(&work/dir[0]) == Win32/File/Invalid/Attributes {
+        print("ok rmdir")
+    } else {
+        print("FAIL rmdir")
+        failures = failures + 1
+    }
+
+    if failures == 0 {
+        print("RESULT: PASS")
+        return 0
+    }
+    print("RESULT: FAIL", failures as UInt64)
+    return 1
+}

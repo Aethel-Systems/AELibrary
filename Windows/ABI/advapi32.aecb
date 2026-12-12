@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: advapi32.dll
+// `use "../ABI/advapi32.aecb"` + @link(dll: \advapi32, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\advapi32
+[Dll/advapi32]: [advapi32.dll]

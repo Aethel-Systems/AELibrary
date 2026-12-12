@@ -1,0 +1,9 @@
+nt-sync: notification event
+nt-sync: auto reset event
+nt-sync: timeout
+nt-sync: named event
+nt-sync: mutant
+nt-sync: semaphore
+nt-sync: timer
+nt-sync: wait multiple
+nt-sync: PASS

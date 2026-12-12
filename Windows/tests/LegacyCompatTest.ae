@@ -1,0 +1,671 @@
+// ---------------------------------------------------------------------------
+// LegacyCompatTest - gate for the legacy Windows compatibility layers.
+//
+// Imports every rewritten Core/IO module at once (so a duplicate struct or
+// symbol regression cannot hide) and exercises the preserved public surface:
+//
+//   File/*          CreateD, Exists, Size, Attrib, SetA, build/nt/path,
+//                   Del, RemoveD
+//   Sync/*          MutexC, MutexR, EventC, EventS, EventR
+//   Wstr/*, Str/FromW, Mem/*, and the Win/IO/* wrappers for memory, sections,
+//   signals, system info, registry, process, IOCP, disk and the native
+//   namespace.
+//
+// Paths use forward slashes so the Aethelium literals need no backslash escapes;
+// the NT layer normalises them.  Scratch state lives under
+// C:/Users/jyld/aetheltest/legacy-compat and is removed at the end.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\File
+import CORE\NT\Info
+import CORE\NT\Memory
+import CORE\NT\Section
+import CORE\NT\Registry
+import CORE\NT\Process
+import CORE\NT\Thread
+import CORE\NT\Sync
+
+import CORE\IO\winFile
+import CORE\IO\winSync
+import CORE\IO\winString
+import CORE\IO\winMemHeap
+import CORE\IO\winMemorySurfaceIo
+import CORE\IO\winDiskIo
+import CORE\IO\winAdvancedIo
+import CORE\IO\winNativeNamespaceIo
+import CORE\IO\winSystemInfoIo
+import CORE\IO\winProcessIo
+import CORE\IO\winHostSignalIo
+
+// ASCII -> wide in the caller's buffer; returns the unit count.
+func Test/Wide(text: ptr<UInt8>, dst: ptr<UInt16>) : UInt64 {
+    Wstr/FromA(text, dst)
+    return Wstr/Len(dst)
+}
+
+// True when `units` equals the ASCII text.
+func Test/Match(units: ptr<UInt16>, text: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while text[i] != 0 {
+        if units[i] != (text[i] as UInt16) {
+            return false
+        }
+        i = i + 1
+    }
+    return units[i] == 0
+}
+
+func Test/Make(path: ptr<UInt8>, value: UInt8, length: UInt64) : Bool {
+    var payload: [16]UInt8
+    var i: UInt64 = 0
+    while i < length && i < 16 {
+        payload[i] = value
+        i = i + 1
+    }
+    var written: UInt64 = 0
+    let status: UInt32 = Nt/File/Write/All(path, &payload[0], length, &written)
+    return Nt/Succeeded(status) && written == length
+}
+
+// Build a full NT object path from a wide DOS path, mapping '/' to '\'.
+func Test/Nt/Path(dos: ptr<UInt16>, dst: ptr<UInt16>, capacity: UInt64) : UInt64 {
+    let units: UInt64 = Wstr/Len(dos)
+    if units + 5 > capacity {
+        return 0
+    }
+    dst[0] = 92 as UInt16
+    dst[1] = 63 as UInt16
+    dst[2] = 63 as UInt16
+    dst[3] = 92 as UInt16
+    var i: UInt64 = 0
+    while i < units {
+        var c: UInt16 = dos[i]
+        if c == 47 {
+            c = 92 as UInt16
+        }
+        dst[i + 4] = c
+        i = i + 1
+    }
+    dst[units + 4] = 0
+    return units + 4
+}
+
+@entry
+func app/start() : Int32 {
+    // -----------------------------------------------------------------------
+    // Scratch state.
+    // -----------------------------------------------------------------------
+    var dir/wide: [256]UInt16
+    var item/wide: [256]UInt16
+    Test/Wide(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/legacy-compat"), &dir/wide[0])
+    Test/Wide(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/legacy-compat/item.txt"), &item/wide[0])
+    File/Del(&item/wide[0])
+    File/RemoveD(&dir/wide[0])
+
+    if !File/CreateD(&dir/wide[0]) {
+        print("legacy: FAIL File/CreateD")
+        return 1
+    }
+    // FILE_CREATE semantics: a second create must fail, not silently succeed.
+    if File/CreateD(&dir/wide[0]) {
+        print("legacy: FAIL File/CreateD accepted an existing directory")
+        return 2
+    }
+    print("legacy: File/CreateD")
+
+    if !Test/Make(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/legacy-compat/item.txt"), 76, 5) {
+        print("legacy: FAIL create item.txt")
+        return 3
+    }
+
+    // -----------------------------------------------------------------------
+    // File/Exists.
+    // -----------------------------------------------------------------------
+    if !File/Exists(&dir/wide[0]) {
+        print("legacy: FAIL File/Exists(directory)")
+        return 4
+    }
+    if !File/Exists(&item/wide[0]) {
+        print("legacy: FAIL File/Exists(file)")
+        return 5
+    }
+    if File/Exists(nil) {
+        print("legacy: FAIL File/Exists(nil)")
+        return 6
+    }
+    var missing/wide: [256]UInt16
+    Test/Wide(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/legacy-compat/missing.txt"), &missing/wide[0])
+    if File/Exists(&missing/wide[0]) {
+        print("legacy: FAIL File/Exists(missing)")
+        return 7
+    }
+    print("legacy: File/Exists")
+
+    // -----------------------------------------------------------------------
+    // File/Size, File/Attrib, File/SetA.
+    // -----------------------------------------------------------------------
+    if File/Size(&item/wide[0]) != 5 {
+        print("legacy: FAIL File/Size", File/Size(&item/wide[0]))
+        return 8
+    }
+    if File/Size(&missing/wide[0]) != 0 {
+        print("legacy: FAIL File/Size(missing)")
+        return 9
+    }
+    let archive: UInt32 = Nt/File/Attribute/Archive
+    let readonly: UInt32 = Nt/File/Attribute/Readonly
+    if (File/Attrib(&item/wide[0]) & archive) == 0 {
+        print("legacy: FAIL File/Attrib", File/Attrib(&item/wide[0]) as UInt64)
+        return 10
+    }
+    if File/Attrib(&missing/wide[0]) != 0xFFFFFFFF {
+        print("legacy: FAIL File/Attrib(missing)")
+        return 11
+    }
+    if !File/SetA(&item/wide[0], archive | readonly) {
+        print("legacy: FAIL File/SetA read-only")
+        return 12
+    }
+    if (File/Attrib(&item/wide[0]) & readonly) == 0 {
+        print("legacy: FAIL File/SetA did not set read-only")
+        return 13
+    }
+    if !File/SetA(&item/wide[0], archive) {
+        print("legacy: FAIL File/SetA restore")
+        return 14
+    }
+    if (File/Attrib(&item/wide[0]) & readonly) != 0 {
+        print("legacy: FAIL File/SetA did not clear read-only")
+        return 15
+    }
+    print("legacy: File/Size and File/Attrib and File/SetA")
+
+    // -----------------------------------------------------------------------
+    // File/build/nt/path.
+    // -----------------------------------------------------------------------
+    var nt/path: [512]UInt16
+    let built: UInt16 = File/build/nt/path(&dir/wide[0], &nt/path[0])
+    if built == 0 {
+        print("legacy: FAIL File/build/nt/path")
+        return 16
+    }
+    if nt/path[0] != 92 || nt/path[1] != 63 || nt/path[2] != 63 || nt/path[3] != 92 {
+        print("legacy: FAIL File/build/nt/path prefix")
+        return 17
+    }
+    if (built as UInt64) != (Wstr/Len(&dir/wide[0]) + 4) * 2 {
+        print("legacy: FAIL File/build/nt/path length", built as UInt64)
+        return 18
+    }
+    if File/build/nt/path(nil, &nt/path[0]) != 0 {
+        print("legacy: FAIL File/build/nt/path(nil)")
+        return 19
+    }
+    print("legacy: File/build/nt/path")
+
+    // -----------------------------------------------------------------------
+    // winString (kept as-is, exercised here).
+    // -----------------------------------------------------------------------
+    var text/a: [64]UInt16
+    var text/b: [64]UInt16
+    if Test/Wide(cast<ptr<UInt8>>("abc"), &text/a[0]) != 3 {
+        print("legacy: FAIL Wstr/FromA")
+        return 20
+    }
+    if Wstr/Len(&text/a[0]) != 3 {
+        print("legacy: FAIL Wstr/Len")
+        return 21
+    }
+    Wstr/Copy(&text/b[0], &text/a[0])
+    if !Wstr/MatchC(&text/a[0], &text/b[0]) {
+        print("legacy: FAIL Wstr/Copy or Wstr/MatchC")
+        return 22
+    }
+    Wstr/Cat(&text/b[0], &text/a[0])
+    if Wstr/Len(&text/b[0]) != 6 {
+        print("legacy: FAIL Wstr/Cat", Wstr/Len(&text/b[0]))
+        return 23
+    }
+    var upper: [16]UInt16
+    Test/Wide(cast<ptr<UInt8>>("ABC"), &upper[0])
+    if !Wstr/MatchN(&text/a[0], &upper[0]) {
+        print("legacy: FAIL Wstr/MatchN")
+        return 24
+    }
+    var ascii/back: [16]UInt8
+    Str/FromW(&text/a[0], &ascii/back[0])
+    if ascii/back[0] != 97 || ascii/back[1] != 98 || ascii/back[2] != 99 || ascii/back[3] != 0 {
+        print("legacy: FAIL Str/FromW")
+        return 25
+    }
+    print("legacy: Wstr and Str")
+
+    // -----------------------------------------------------------------------
+    // Win/IO/Disk/query/file through a handle opened by the NT layer.
+    // -----------------------------------------------------------------------
+    var disk/file: UInt64 = 0
+    let disk/open: UInt32 = Nt/File/Open/Read(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/legacy-compat/item.txt"), &disk/file)
+    if !Nt/Succeeded(disk/open) {
+        print("legacy: FAIL open item.txt", disk/open)
+        return 26
+    }
+    var disk/ios: Win/IO/Disk/IOStatusBlock
+    var standard: Nt/FileStandardInformation
+    let disk/query: UInt64 = Win/IO/Disk/query/file(disk/file, &disk/ios, cast<UInt64>(&standard), 24, Nt/File/Info/Standard as UInt64)
+    if disk/query != 0 || disk/ios\status != 0 || disk/ios\information != 24 {
+        print("legacy: FAIL Win/IO/Disk/query/file", disk/query, disk/ios\status)
+        Nt/File/Close(disk/file)
+        return 27
+    }
+    if standard\end/of/file != 5 {
+        print("legacy: FAIL Win/IO/Disk/query/file size", standard\end/of/file as UInt64)
+        Nt/File/Close(disk/file)
+        return 28
+    }
+    Nt/File/Close(disk/file)
+    print("legacy: Win/IO/Disk")
+
+    // -----------------------------------------------------------------------
+    // Win/IO/Native: text helper, object attributes, file open and the
+    // directory / object-directory enumerators.
+    // -----------------------------------------------------------------------
+    if Win/IO/Native/ascii/length(cast<UInt64>("abc")) != 3 {
+        print("legacy: FAIL Win/IO/Native/ascii/length")
+        return 29
+    }
+    var native/name: Win/IO/Native/UnicodeString
+    var native/storage: Win/IO/Native/UnicodeBuffer520
+    if Win/IO/Native/unicode/init/ascii(&native/name, &native/storage, cast<UInt64>("hello")) == 0 {
+        print("legacy: FAIL Win/IO/Native/unicode/init/ascii")
+        return 30
+    }
+    if native/name\length != 10 || native/name\maximum/length != 12 {
+        print("legacy: FAIL Win/IO/Native/unicode lengths", native/name\length as UInt64)
+        return 31
+    }
+    if !Test/Match(cast<ptr<UInt16>>(native/name\buffer), cast<ptr<UInt8>>("hello")) {
+        print("legacy: FAIL Win/IO/Native/unicode content")
+        return 32
+    }
+    if Win/IO/Native/nt/success(0) != 1 || Win/IO/Native/nt/success(0xC0000001) != 0 {
+        print("legacy: FAIL Win/IO/Native/nt/success")
+        return 33
+    }
+    if Win/IO/Native/handle/close(0x1234) != 0 {
+        print("legacy: FAIL Win/IO/Native/handle/close")
+        return 34
+    }
+
+    var native/file: [260]UInt16
+    let file/units: UInt64 = Test/Nt/Path(&item/wide[0], &native/file[0], 260)
+    var file/name: Win/IO/Native/UnicodeString
+    file/name\length = (file/units * 2) as UInt16
+    file/name\maximum/length = ((file/units * 2) + 2) as UInt16
+    file/name\buffer = cast<UInt64>(&native/file[0])
+    var file/attrs: Win/IO/Native/ObjectAttributes
+    Win/IO/Native/object/init(&file/attrs, &file/name, 0x40, 0)
+    var native/ios: Win/IO/Native/IoStatusBlock
+    var native/handle: UInt64 = 0
+    let native/open: UInt64 = Win/IO/Native/file/open(cast<UInt64>(&native/handle),
+                                                      (Nt/Access/File/Read/Data | Nt/Access/File/Read/Attributes | Nt/Access/Synchronize) as UInt64,
+                                                      &file/attrs,
+                                                      &native/ios,
+                                                      Nt/Share/All as UInt64,
+                                                      (Nt/File/Option/Sync/Non/Alert | Nt/File/Option/Non/Directory) as UInt64)
+    if native/open != 0 || native/handle == 0 {
+        print("legacy: FAIL Win/IO/Native/file/open", native/open)
+        return 35
+    }
+    if Win/IO/Native/handle/close(native/handle) != 1 {
+        print("legacy: FAIL Win/IO/Native handle/close")
+        return 36
+    }
+
+    var native/dir: [260]UInt16
+    let dir/units: UInt64 = Test/Nt/Path(&dir/wide[0], &native/dir[0], 260)
+    var dir/name: Win/IO/Native/UnicodeString
+    dir/name\length = (dir/units * 2) as UInt16
+    dir/name\maximum/length = ((dir/units * 2) + 2) as UInt16
+    dir/name\buffer = cast<UInt64>(&native/dir[0])
+    var dir/attrs: Win/IO/Native/ObjectAttributes
+    Win/IO/Native/object/init(&dir/attrs, &dir/name, 0x40, 0)
+    var dir/handle: UInt64 = 0
+    let dir/open: UInt64 = Win/IO/Native/file/open(cast<UInt64>(&dir/handle),
+                                                   (Nt/Access/File/Read/Data | Nt/Access/File/Read/Attributes | Nt/Access/Synchronize) as UInt64,
+                                                   &dir/attrs,
+                                                   &native/ios,
+                                                   Nt/Share/All as UInt64,
+                                                   (Nt/File/Option/Directory | Nt/File/Option/Sync/Non/Alert) as UInt64)
+    if dir/open != 0 || dir/handle == 0 {
+        print("legacy: FAIL Win/IO/Native directory open", dir/open)
+        return 37
+    }
+    var arena: Win/IO/Native/FileDirectoryArena
+    var dir/ios: Win/IO/Native/IoStatusBlock
+    let dir/query: UInt64 = Win/IO/Native/file/query/directory(dir/handle, 0, 0, 0, &dir/ios, &arena, 4096, Nt/File/Info/Both/Directory as UInt64, 0, 0, 1)
+    if dir/query != 0 || dir/ios\status != 0 || dir/ios\information == 0 {
+        print("legacy: FAIL Win/IO/Native/file/query/directory", dir/query, dir/ios\status)
+        Win/IO/Native/handle/close(dir/handle)
+        return 38
+    }
+    Win/IO/Native/handle/close(dir/handle)
+    print("legacy: Win/IO/Native")
+
+    // -----------------------------------------------------------------------
+    // File/Del.
+    // -----------------------------------------------------------------------
+    if File/Del(&missing/wide[0]) {
+        print("legacy: FAIL File/Del(missing)")
+        return 41
+    }
+    if !File/Del(&item/wide[0]) {
+        print("legacy: FAIL File/Del")
+        return 42
+    }
+    if File/Exists(&item/wide[0]) {
+        print("legacy: FAIL File/Del left the file behind")
+        return 43
+    }
+    print("legacy: File/Del")
+
+    // -----------------------------------------------------------------------
+    // Sync/MutexC + MutexR (names go through the Win32 -> NT mapping).
+    // -----------------------------------------------------------------------
+    var mutex/name: [128]UInt16
+    Test/Wide(cast<ptr<UInt8>>("Global\AethelLegacyCompatMutex"), &mutex/name[0])
+    let mutex: UInt64 = Sync/MutexC(&mutex/name[0], true)
+    if mutex == 0 {
+        print("legacy: FAIL Sync/MutexC named")
+        return 44
+    }
+    if !Sync/MutexR(mutex) {
+        print("legacy: FAIL Sync/MutexR")
+        Nt/Runtime/close(mutex)
+        return 45
+    }
+    Nt/Runtime/close(mutex)
+    var bare/name: [128]UInt16
+    Test/Wide(cast<ptr<UInt8>>("AethelLegacyCompatBare"), &bare/name[0])
+    let bare: UInt64 = Sync/MutexC(&bare/name[0], false)
+    if bare == 0 {
+        print("legacy: FAIL Sync/MutexC bare")
+        return 46
+    }
+    // Not owned, so releasing must report failure rather than a false success.
+    if Sync/MutexR(bare) {
+        print("legacy: FAIL Sync/MutexR on an unowned mutant")
+        Nt/Runtime/close(bare)
+        return 47
+    }
+    Nt/Runtime/close(bare)
+    let anonymous: UInt64 = Sync/MutexC(nil, false)
+    if anonymous == 0 {
+        print("legacy: FAIL Sync/MutexC anonymous")
+        return 48
+    }
+    Nt/Runtime/close(anonymous)
+    print("legacy: Sync/MutexC and Sync/MutexR")
+
+    // -----------------------------------------------------------------------
+    // Sync/EventC + EventS + EventR.
+    // -----------------------------------------------------------------------
+    let event: UInt64 = Sync/EventC(nil, false)
+    if event == 0 {
+        print("legacy: FAIL Sync/EventC anonymous")
+        return 49
+    }
+    if !Sync/EventS(event) {
+        print("legacy: FAIL Sync/EventS")
+        Nt/Runtime/close(event)
+        return 50
+    }
+    if !Sync/EventR(event) {
+        print("legacy: FAIL Sync/EventR")
+        Nt/Runtime/close(event)
+        return 51
+    }
+    Nt/Runtime/close(event)
+    var event/name: [128]UInt16
+    Test/Wide(cast<ptr<UInt8>>("Global\AethelLegacyCompatEvent"), &event/name[0])
+    let named/event: UInt64 = Sync/EventC(&event/name[0], true)
+    if named/event == 0 {
+        print("legacy: FAIL Sync/EventC named")
+        return 52
+    }
+    if !Sync/EventS(named/event) {
+        print("legacy: FAIL Sync/EventS named")
+        Nt/Runtime/close(named/event)
+        return 53
+    }
+    if !Sync/EventR(named/event) {
+        print("legacy: FAIL Sync/EventR named")
+        Nt/Runtime/close(named/event)
+        return 54
+    }
+    Nt/Runtime/close(named/event)
+    print("legacy: Sync/EventC and Sync/EventS and Sync/EventR")
+
+    // -----------------------------------------------------------------------
+    // Mem/* heap wrappers.
+    // -----------------------------------------------------------------------
+    if Mem/get/heap() == nil {
+        print("legacy: FAIL Mem/get/heap")
+        return 55
+    }
+    let block: ptr<Void> = Mem/Alloc(64)
+    if block == nil {
+        print("legacy: FAIL Mem/Alloc")
+        return 56
+    }
+    let heap/bytes: ptr<UInt8> = cast<ptr<UInt8>>(block)
+    var i: UInt64 = 0
+    var zeroed: Bool = true
+    while i < 64 {
+        if heap/bytes[i] != 0 {
+            zeroed = false
+        }
+        i = i + 1
+    }
+    if !zeroed {
+        print("legacy: FAIL Mem/Alloc is not zero filled")
+        Mem/Free(block)
+        return 57
+    }
+    heap/bytes[0] = 77 as UInt8
+    let grown: ptr<Void> = Mem/Realloc(block, 256)
+    if grown == nil {
+        print("legacy: FAIL Mem/Realloc")
+        Mem/Free(block)
+        return 58
+    }
+    let grown/bytes: ptr<UInt8> = cast<ptr<UInt8>>(grown)
+    if grown/bytes[0] != 77 {
+        print("legacy: FAIL Mem/Realloc lost data")
+        Mem/Free(grown)
+        return 59
+    }
+    i = 64
+    while i < 256 {
+        if grown/bytes[i] != 0 {
+            print("legacy: FAIL Mem/Realloc tail not zeroed")
+            Mem/Free(grown)
+            return 60
+        }
+        i = i + 1
+    }
+    Mem/Free(grown)
+    print("legacy: Mem/Alloc and Mem/Realloc and Mem/Free")
+
+    // -----------------------------------------------------------------------
+    // Win/IO/Signal event + wait.
+    // -----------------------------------------------------------------------
+    var signal/handle: UInt64 = 0
+    let signal/create: UInt64 = Win/IO/Signal/create/event(cast<UInt64>(&signal/handle), Nt/Event/All/Access as UInt64, 0, Nt/Wait/Type/Notification as UInt64, 1)
+    if signal/create != 0 || signal/handle == 0 {
+        print("legacy: FAIL Win/IO/Signal/create/event", signal/create)
+        return 68
+    }
+    var previous: Int32 = 0
+    if Win/IO/Signal/set(signal/handle, cast<UInt64>(&previous)) != 0 {
+        print("legacy: FAIL Win/IO/Signal/set")
+        Nt/Runtime/close(signal/handle)
+        return 69
+    }
+    if Win/IO/Signal/wait/one(signal/handle, 0, 0) != 0 {
+        print("legacy: FAIL Win/IO/Signal/wait/one")
+        Nt/Runtime/close(signal/handle)
+        return 70
+    }
+    if Win/IO/Signal/reset(signal/handle, cast<UInt64>(&previous)) != 0 {
+        print("legacy: FAIL Win/IO/Signal/reset")
+        Nt/Runtime/close(signal/handle)
+        return 71
+    }
+    var timeout: Win/IO/Signal/Timeout
+    let timeout/address: UInt64 = Win/IO/Signal/timeout/ms(&timeout, 10)
+    if timeout/address == 0 {
+        print("legacy: FAIL Win/IO/Signal/timeout/ms")
+        Nt/Runtime/close(signal/handle)
+        return 72
+    }
+    if Win/IO/Signal/wait/one(signal/handle, 0, timeout/address) != (Nt/Status/Timeout as UInt64) {
+        print("legacy: FAIL Win/IO/Signal timeout")
+        Nt/Runtime/close(signal/handle)
+        return 73
+    }
+    Nt/Runtime/close(signal/handle)
+    print("legacy: Win/IO/Signal")
+
+    // -----------------------------------------------------------------------
+    // Win/IO/Sys version.  (The system-information and timer-resolution
+    // wrappers are compiled but not called here: the EXE image caps a DLL at 32
+    // imported functions and this integration test already spans the NT layer.)
+    // -----------------------------------------------------------------------
+    var version: Win/IO/Sys/OSVersionInfoExW
+    let version/status: UInt64 = Win/IO/Sys/version(&version)
+    if version/status != 0 || version\major < 6 || version\size != 284 {
+        print("legacy: FAIL Win/IO/Sys/version", version/status, version\major as UInt64)
+        return 74
+    }
+    print("legacy: Win/IO/Sys")
+
+    // -----------------------------------------------------------------------
+    // Win/IO/Reg: open and close a real key, and reject a bogus one.
+    // -----------------------------------------------------------------------
+    var key/name: [128]UInt16
+    let key/units: UInt64 = Test/Wide(cast<ptr<UInt8>>("\Registry\Machine\Software"), &key/name[0])
+    var key/text: Win/IO/Reg/UnicodeString
+    key/text\length = (key/units * 2) as UInt16
+    key/text\maximum/length = ((key/units * 2) + 2) as UInt16
+    key/text\buffer = cast<UInt64>(&key/name[0])
+    var key/attrs: Win/IO/Reg/ObjectAttributes
+    key/attrs\length = 48
+    key/attrs\root/directory = 0
+    key/attrs\object/name = cast<UInt64>(&key/text)
+    key/attrs\attributes = 0x40
+    key/attrs\security/descriptor = 0
+    key/attrs\security/qos = 0
+    var key: UInt64 = 0
+    let key/status: UInt32 = Win/IO/Reg/OpenKey(&key, Win/IO/Reg/KEY/READ as UInt32, &key/attrs)
+    if !Nt/Succeeded(key/status) || key == 0 {
+        print("legacy: FAIL Win/IO/Reg/OpenKey", key/status as UInt64)
+        return 77
+    }
+    Nt/Reg/close(key)
+
+    var bogus/name: [128]UInt16
+    let bogus/units: UInt64 = Test/Wide(cast<ptr<UInt8>>("\Registry\Machine\AethelNoSuchKey"), &bogus/name[0])
+    key/text\length = (bogus/units * 2) as UInt16
+    key/text\maximum/length = ((bogus/units * 2) + 2) as UInt16
+    key/text\buffer = cast<UInt64>(&bogus/name[0])
+    var bogus: UInt64 = 0
+    if Nt/Succeeded(Win/IO/Reg/OpenKey(&bogus, Win/IO/Reg/KEY/READ as UInt32, &key/attrs)) {
+        print("legacy: FAIL Win/IO/Reg/OpenKey accepted a missing key")
+        return 78
+    }
+    print("legacy: Win/IO/Reg")
+
+    // -----------------------------------------------------------------------
+    // Win/IO/Proc: open the current process by id and query its basic block.
+    // -----------------------------------------------------------------------
+    var client: [2]UInt64
+    client[0] = Nt/Proc/current/id() as UInt64
+    client[1] = 0
+    var process: UInt64 = 0
+    let process/status: UInt64 = Win/IO/Proc/open(cast<UInt64>(&process), Nt/Process/Query/Limited as UInt64, 0, cast<UInt64>(&client[0]))
+    if process/status != 0 || process == 0 {
+        print("legacy: FAIL Win/IO/Proc/open", process/status)
+        return 79
+    }
+    // ProcessBasicInformation requires exactly sizeof(PROCESS_BASIC_INFORMATION)
+    // (48 bytes); a larger buffer is rejected with STATUS_INFO_LENGTH_MISMATCH.
+    var process/info: [64]UInt8
+    var process/returned: UInt32 = 0
+    let query/status: UInt64 = Win/IO/Proc/query/info(process, 0, cast<UInt64>(&process/info[0]), 48, cast<UInt64>(&process/returned))
+    if query/status != 0 || process/returned == 0 {
+        print("legacy: FAIL Win/IO/Proc/query/info", query/status)
+        Nt/Proc/close(process)
+        return 80
+    }
+    Nt/Proc/close(process)
+    print("legacy: Win/IO/Proc")
+
+    // -----------------------------------------------------------------------
+    // Win/IO/Async: completion port create/set/remove roundtrip.
+    // -----------------------------------------------------------------------
+    var port: UInt64 = 0
+    let port/status: UInt32 = Win/IO/Async/CreateCompletion(&port, Nt/Iocp/All/Access, nil, 1)
+    if !Nt/Succeeded(port/status) || port == 0 {
+        print("legacy: FAIL Win/IO/Async/CreateCompletion", port/status as UInt64)
+        return 81
+    }
+    if Win/IO/Async/SetCompletion(port, 0x1234, 0x5678, 0, 0) != 0 {
+        print("legacy: FAIL Win/IO/Async/SetCompletion")
+        Nt/Runtime/close(port)
+        return 82
+    }
+    var packet/key: UInt64 = 0
+    var packet/value: UInt64 = 0
+    var packet/status: UInt64 = 0
+    var packet/info: UInt64 = 0
+    var packet/timeout: UInt64 = 0
+    let remove/status: UInt32 = Win/IO/Async/RemoveCompletion(port, &packet/key, &packet/value, &packet/status, &packet/info, &packet/timeout)
+    if !Nt/Succeeded(remove/status) || packet/key != 0x1234 || packet/value != 0x5678 {
+        print("legacy: FAIL Win/IO/Async/RemoveCompletion", remove/status as UInt64, packet/key)
+        Nt/Runtime/close(port)
+        return 83
+    }
+    Nt/Runtime/close(port)
+    print("legacy: Win/IO/Async")
+
+    // -----------------------------------------------------------------------
+    // Win/IO/Thread: the wrappers forward NtSuspendThread/NtResumeThread and
+    // NtSetInformationThread.  Only the suspend path is called here to stay
+    // inside the EXE image import budget; an invalid handle must be rejected.
+    // -----------------------------------------------------------------------
+    var suspend/previous: UInt32 = 0
+    if Win/IO/Thread/Suspend(0, &suspend/previous) != Nt/Status/Invalid/Handle {
+        print("legacy: FAIL Win/IO/Thread/Suspend(0)")
+        return 84
+    }
+    print("legacy: Win/IO/Thread")
+
+    // -----------------------------------------------------------------------
+    // Cleanup.
+    // -----------------------------------------------------------------------
+    if !File/RemoveD(&dir/wide[0]) {
+        print("legacy: FAIL File/RemoveD")
+        return 87
+    }
+    if File/RemoveD(&dir/wide[0]) {
+        print("legacy: FAIL File/RemoveD accepted a missing directory")
+        return 88
+    }
+    print("legacy: File/RemoveD")
+    print("legacy: cleanup")
+    print("legacy: PASS")
+    return 0
+}

@@ -1,0 +1,414 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Thread - native thread objects and their context.
+//
+// Threads are created with NtCreateThreadEx, which is what CreateThread calls
+// internally.  `start` is a raw code address (the language's `&Some/Func`
+// cast to UInt64); `argument` is handed to that function untouched.  The start
+// routine must terminate explicitly with NtTerminateThread: returning from it
+// is undefined, because there is no frame to return to.
+//
+// A suspended thread starts with suspend count 1; resume it before waiting on
+// it.  Nt/Thread/join waits on the thread object (a thread is a dispatchable
+// object, so the wait returns when the thread has terminated) and returns
+// STATUS_TIMEOUT when the millisecond budget runs out.
+//
+// The current thread is reachable through the pseudo handle -2 without opening
+// anything; Nt/Thread/current/id queries its real id.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+
+use "../ABI/ntdll.aecb"
+
+// Pseudo handles for the calling thread and process.
+let Nt/Thread/Current/Handle: UInt64 = 0xFFFFFFFFFFFFFFFE
+let Nt/Thread/Current/Process: UInt64 = 0xFFFFFFFFFFFFFFFF
+
+// Infinite wait for Nt/Thread/join.
+let Nt/Thread/Infinite: UInt64 = 0xFFFFFFFFFFFFFFFF
+
+// NtCreateThreadEx flags.
+let Nt/Thread/Create/Suspended: UInt32 = 0x00000001
+let Nt/Thread/Create/Skip/Attach: UInt32 = 0x00000002
+let Nt/Thread/Create/Hide/From/Debugger: UInt32 = 0x00000004
+let Nt/Thread/Create/Inherit/Handles: UInt32 = 0x00000040
+
+// THREADINFOCLASS values.
+let Nt/Thread/Info/Set/Win32/Start: UInt32 = 9
+
+// THREAD_BASIC_INFORMATION, x64 layout (48 bytes).
+struct Nt/Thread/BasicInformation {
+    exit/status: UInt32
+    pad: UInt32
+    teb: UInt64
+    process/id: UInt64
+    thread/id: UInt64
+    affinity: UInt64
+    priority: Int32
+    base/priority: Int32
+}
+
+// KERNEL_USER_TIMES returned by ThreadTimes (32 bytes, 100 ns units).
+struct Nt/Thread/Times {
+    create/time: Int64
+    exit/time: Int64
+    kernel/time: Int64
+    user/time: Int64
+}
+
+// Size and layout of the x64 CONTEXT record.  Only the integer register block
+// is exposed here; the caller owns a 1232-byte buffer and sets ContextFlags at
+// offset 0x30 before NtGetContextThread/NtSetContextThread.
+let Nt/Thread/Context/Size: UInt64 = 1232
+let Nt/Thread/Context/Flags/Offset: UInt64 = 0x30
+let Nt/Thread/Context/Rip/Offset: UInt64 = 0xF8
+let Nt/Thread/Context/Rsp/Offset: UInt64 = 0x98
+let Nt/Thread/Context/Rax/Offset: UInt64 = 0x78
+let Nt/Thread/Context/Rcx/Offset: UInt64 = 0x80
+let Nt/Thread/Context/Rdx/Offset: UInt64 = 0x88
+
+// CONTEXT flags (CONTEXT_AMD64 | ...).
+let Nt/Thread/Context/Control: UInt32 = 0x00100001
+let Nt/Thread/Context/Integer: UInt32 = 0x00100002
+let Nt/Thread/Context/Segments: UInt32 = 0x00100004
+let Nt/Thread/Context/Floating/Point: UInt32 = 0x00100008
+let Nt/Thread/Context/Debug: UInt32 = 0x00100010
+let Nt/Thread/Context/Full: UInt32 = 0x0010000B
+let Nt/Thread/Context/All: UInt32 = 0x0010001F
+
+@link(dll: \ntdll, symbol: "NtCreateThreadEx")
+extern func Nt/Thread/ex/Create(thread/out: ptr<UInt64>, desired/access: UInt32,
+                                object/attributes: ptr<Nt/ObjectAttributes>,
+                                process: UInt64, start: UInt64, argument: UInt64,
+                                create/flags: UInt32, zero/bits: UInt64,
+                                stack/size: UInt64, maximum/stack/size: UInt64,
+                                attributes: ptr<Void>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtOpenThread")
+extern func Nt/Thread/ex/Open(thread/out: ptr<UInt64>, desired/access: UInt32,
+                              object/attributes: ptr<Nt/ObjectAttributes>,
+                              client/id: ptr<UInt64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSuspendThread")
+extern func Nt/Thread/ex/Suspend(thread: UInt64, previous/out: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtResumeThread")
+extern func Nt/Thread/ex/Resume(thread: UInt64, previous/out: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtTerminateThread")
+extern func Nt/Thread/ex/Terminate(thread: UInt64, exit/status: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueryInformationThread")
+extern func Nt/Thread/ex/Query(thread: UInt64, info/class: UInt32, info: ptr<Void>,
+                               length: UInt32, result/length: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSetInformationThread")
+extern func Nt/Thread/ex/Set(thread: UInt64, info/class: UInt32, info: ptr<Void>,
+                             length: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtGetContextThread")
+extern func Nt/Thread/ex/GetContext(thread: UInt64, context: ptr<Void>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSetContextThread")
+extern func Nt/Thread/ex/SetContext(thread: UInt64, context: ptr<Void>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueueApcThread")
+extern func Nt/Thread/ex/QueueApc(thread: UInt64, routine: UInt64, argument1: UInt64,
+                                  argument2: UInt64, argument3: UInt64) : UInt32
+
+@link(dll: \ntdll, symbol: "NtWaitForSingleObject")
+extern func Nt/Thread/ex/Wait(object: UInt64, alertable: UInt8, timeout: ptr<Int64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtAlertThread")
+extern func Nt/Thread/ex/Alert(thread: UInt64) : UInt32
+
+@link(dll: \ntdll, symbol: "NtTestAlert")
+extern func Nt/Thread/ex/TestAlert() : UInt32
+
+// ---------------------------------------------------------------------------
+// Lifecycle.
+// ---------------------------------------------------------------------------
+
+func Nt/Thread/create/ex(start: UInt64, argument: UInt64, process: UInt64, flags: UInt32,
+                         stack/size: UInt64, thread/out: ptr<UInt64>) : UInt32 {
+    var handle: UInt64 = 0
+    thread/out[0] = 0
+    if start == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    let status: UInt32 = Nt/Thread/ex/Create(&handle, Nt/Thread/All/Access, nil, process,
+                                              start, argument, flags, 0, stack/size, 0, nil)
+    if Nt/Succeeded(status) {
+        thread/out[0] = handle
+    }
+    return status
+}
+
+// Create a thread in the current process.  `suspended` inserts the initial
+// suspend count, so the thread does not run until Nt/Thread/resume.
+func Nt/Thread/create(start: UInt64, argument: UInt64, suspended: Bool,
+                      thread/out: ptr<UInt64>) : UInt32 {
+    var flags: UInt32 = 0
+    if suspended {
+        flags = Nt/Thread/Create/Suspended
+    }
+    return Nt/Thread/create/ex(start, argument, Nt/Thread/Current/Process, flags, 0, thread/out)
+}
+
+// Open an existing thread by id.  Access 0x001FFFFF (THREAD_ALL_ACCESS) is
+// almost always more than a caller needs; query-only code needs
+// Nt/Thread/Query/Info | Nt/Access/Synchronize.
+func Nt/Thread/open(id: UInt32, desired/access: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    var client: [2]UInt64
+    var object: Nt/ObjectAttributes
+    var thread: UInt64 = 0
+    handle/out[0] = 0
+    if id == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    client[0] = 0
+    client[1] = id as UInt64
+    Nt/ObjectAttributes/init(&object, nil, 0, 0)
+    let status: UInt32 = Nt/Thread/ex/Open(&thread, desired/access, &object,
+                                            &client[0])
+    if Nt/Succeeded(status) {
+        handle/out[0] = thread
+    }
+    return status
+}
+
+func Nt/Thread/terminate(thread: UInt64, exit/status: UInt32) : UInt32 {
+    return Nt/Thread/ex/Terminate(thread, exit/status)
+}
+
+// Suspend one thread.  Returns the previous suspend count through
+// `previous/out` when it is not nil.
+func Nt/Thread/suspend(thread: UInt64, previous/out: ptr<UInt32>) : UInt32 {
+    var previous: UInt32 = 0
+    let status: UInt32 = Nt/Thread/ex/Suspend(thread, &previous)
+    if previous/out != nil {
+        previous/out[0] = previous
+    }
+    return status
+}
+
+func Nt/Thread/resume(thread: UInt64, previous/out: ptr<UInt32>) : UInt32 {
+    var previous: UInt32 = 0
+    let status: UInt32 = Nt/Thread/ex/Resume(thread, &previous)
+    if previous/out != nil {
+        previous/out[0] = previous
+    }
+    return status
+}
+
+// Wait for a thread/object to become signalled.  `ms` is a millisecond budget;
+// Nt/Thread/Infinite waits forever.  Returns STATUS_TIMEOUT (0x102) when the
+// budget expires, so Nt/Succeeded is true for a timeout as well.
+func Nt/Thread/join(thread: UInt64, ms: UInt64) : UInt32 {
+    var interval: Int64 = 0
+    if thread == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    if ms == Nt/Thread/Infinite {
+        return Nt/Thread/ex/Wait(thread, 0, nil)
+    }
+    interval = 0 - ((ms * 10000) as Int64)
+    return Nt/Thread/ex/Wait(thread, 0, &interval)
+}
+
+// Wait for a thread and fold the result into a boolean: true only when the
+// thread actually terminated (not when the wait timed out).
+func Nt/Thread/joined(thread: UInt64, ms: UInt64) : Bool {
+    let status: UInt32 = Nt/Thread/join(thread, ms)
+    return status == Nt/Status/Wait/0
+}
+
+// ---------------------------------------------------------------------------
+// Information.
+// ---------------------------------------------------------------------------
+
+func Nt/Thread/query/info(thread: UInt64, info/class: UInt32, buffer: ptr<Void>,
+                          length: UInt32, result/length: ptr<UInt32>) : UInt32 {
+    var result: UInt32 = 0
+    let status: UInt32 = Nt/Thread/ex/Query(thread, info/class, buffer, length, &result)
+    if result/length != nil {
+        result/length[0] = result
+    }
+    return status
+}
+
+func Nt/Thread/set/info(thread: UInt64, info/class: UInt32, buffer: ptr<Void>,
+                        length: UInt32) : UInt32 {
+    return Nt/Thread/ex/Set(thread, info/class, buffer, length)
+}
+
+func Nt/Thread/basic(thread: UInt64, out: ptr<Nt/Thread/BasicInformation>) : UInt32 {
+    var info: Nt/Thread/BasicInformation
+    var result: UInt32 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    info\exit/status = 0
+    info\pad = 0
+    info\teb = 0
+    info\process/id = 0
+    info\thread/id = 0
+    info\affinity = 0
+    info\priority = 0
+    info\base/priority = 0
+    let status: UInt32 = Nt/Thread/query/info(thread, Nt/Thread/Info/Basic, &info as ptr<Void>,
+                                               48, &result)
+    if Nt/Succeeded(status) {
+        out\exit/status = info\exit/status
+        out\pad = info\pad
+        out\teb = info\teb
+        out\process/id = info\process/id
+        out\thread/id = info\thread/id
+        out\affinity = info\affinity
+        out\priority = info\priority
+        out\base/priority = info\base/priority
+    }
+    return status
+}
+
+func Nt/Thread/times(thread: UInt64, out: ptr<Nt/Thread/Times>) : UInt32 {
+    var info: Nt/Thread/Times
+    var result: UInt32 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    info\create/time = 0
+    info\exit/time = 0
+    info\kernel/time = 0
+    info\user/time = 0
+    let status: UInt32 = Nt/Thread/query/info(thread, Nt/Thread/Info/Times, &info as ptr<Void>,
+                                               32, &result)
+    if Nt/Succeeded(status) {
+        out\create/time = info\create/time
+        out\exit/time = info\exit/time
+        out\kernel/time = info\kernel/time
+        out\user/time = info\user/time
+    }
+    return status
+}
+
+// ThreadPriority (class 2) is a *set-only* class: querying it returns
+// STATUS_INVALID_INFO_CLASS.  The current priority is the Priority field of
+// THREAD_BASIC_INFORMATION, which is what Win32 GetThreadPriority reads too.
+func Nt/Thread/priority/get(thread: UInt64, out: ptr<Int32>) : UInt32 {
+    var info: Nt/Thread/BasicInformation
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    out[0] = 0
+    let status: UInt32 = Nt/Thread/basic(thread, &info)
+    if Nt/Succeeded(status) {
+        out[0] = info\priority
+    }
+    return status
+}
+
+func Nt/Thread/priority/set(thread: UInt64, value: Int32) : UInt32 {
+    var priority: Int32 = value
+    return Nt/Thread/set/info(thread, Nt/Thread/Info/Priority, &priority as ptr<Void>, 4)
+}
+
+func Nt/Thread/start/address(thread: UInt64, out: ptr<UInt64>) : UInt32 {
+    var value: UInt64 = 0
+    var result: UInt32 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    out[0] = 0
+    let status: UInt32 = Nt/Thread/query/info(thread, Nt/Thread/Info/Win32/Start/Address,
+                                               &value as ptr<Void>, 8, &result)
+    if Nt/Succeeded(status) {
+        out[0] = value
+    }
+    return status
+}
+
+func Nt/Thread/current/id() : UInt32 {
+    var info: Nt/Thread/BasicInformation
+    let status: UInt32 = Nt/Thread/basic(Nt/Thread/Current/Handle, &info)
+    if Nt/Failed(status) {
+        return 0
+    }
+    return info\thread/id as UInt32
+}
+
+func Nt/Thread/current/process/id() : UInt32 {
+    var info: Nt/Thread/BasicInformation
+    let status: UInt32 = Nt/Thread/basic(Nt/Thread/Current/Handle, &info)
+    if Nt/Failed(status) {
+        return 0
+    }
+    return info\process/id as UInt32
+}
+
+func Nt/Thread/current/handle() : UInt64 {
+    return Nt/Thread/Current/Handle
+}
+
+// ---------------------------------------------------------------------------
+// Registers.
+// ---------------------------------------------------------------------------
+
+// Prepare a CONTEXT buffer: zero every byte and store ContextFlags at 0x30.
+// The buffer must be 16-byte aligned; a stack array is only 8-byte aligned, so
+// callers should reserve it with Nt/Mem/alloc (page aligned) instead.
+func Nt/Thread/context/init(context: ptr<UInt8>, flags: UInt32) : Void {
+    var index: UInt64 = 0
+    while index < Nt/Thread/Context/Size {
+        context[index] = 0
+        index = index + 1
+    }
+    (context as ptr<UInt32>)[Nt/Thread/Context/Flags/Offset ÷ 4] = flags
+}
+
+func Nt/Thread/context/get(context: ptr<UInt8>, which: UInt32) : UInt64 {
+    return (context as ptr<UInt64>)[which ÷ 8]
+}
+
+func Nt/Thread/context/set(context: ptr<UInt8>, which: UInt32, value: UInt64) : Void {
+    (context as ptr<UInt64>)[which ÷ 8] = value
+}
+
+func Nt/Thread/get/context(thread: UInt64, context: ptr<UInt8>) : UInt32 {
+    if context == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/Thread/ex/GetContext(thread, context as ptr<Void>)
+}
+
+func Nt/Thread/set/context(thread: UInt64, context: ptr<UInt8>) : UInt32 {
+    if context == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/Thread/ex/SetContext(thread, context as ptr<Void>)
+}
+
+// ---------------------------------------------------------------------------
+// APC / alerting.
+// ---------------------------------------------------------------------------
+
+func Nt/Thread/queue/apc(thread: UInt64, routine: UInt64, argument1: UInt64,
+                         argument2: UInt64, argument3: UInt64) : UInt32 {
+    if routine == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/Thread/ex/QueueApc(thread, routine, argument1, argument2, argument3)
+}
+
+func Nt/Thread/alert(thread: UInt64) : UInt32 {
+    return Nt/Thread/ex/Alert(thread)
+}
+
+func Nt/Thread/test/alert() : UInt32 {
+    return Nt/Thread/ex/TestAlert()
+}
+
+func Nt/Thread/close(thread: UInt64) : Bool {
+    return Nt/Runtime/close(thread)
+}

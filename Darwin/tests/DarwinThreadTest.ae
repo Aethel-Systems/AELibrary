@@ -1,0 +1,167 @@
+// ---------------------------------------------------------------------------
+// DarwinThreadTest - pthread creation, join, detach, sleep and naming.
+//
+// The primary worker is a real Aethelium function: cast<UInt64>(Worker/run)
+// produces its machine address (`&Worker/run` lowers to 0 on arm64).  A
+// second lifecycle check resolves libSystem's getpid through Darwin/Module,
+// which also covers the dlopen/dlsym path.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\File
+import CORE\Darwin\Thread
+import CORE\Darwin\Time
+import CORE\Darwin\Dyld
+
+var g/worker/counter: UInt64 = 0
+
+// pthread start-routine ABI: void *entry(void *context).
+func Worker/run(context: UInt64) : UInt64 {
+    g/worker/counter = g/worker/counter + context
+    return context + 7
+}
+
+func Test/Append/Unsigned(buffer: ptr<UInt8>, position: Int32,
+                          value: UInt64) : Int32 {
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = value
+    if current == 0 {
+        buffer[position] = 48
+        return position + 1
+    }
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    while count > 0 {
+        count = count - 1
+        buffer[position] = digits[count]
+        position = position + 1
+    }
+    return position
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var text: [16]UInt8
+    let count: Int32 = Test/Append/Unsigned(&text[0], 0, cast<UInt64>(code))
+    text[count] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(count + 1))
+    return code
+}
+
+@entry
+func app/start() : Int32 {
+    let current: UInt64 = Darwin/Thread/current()
+    if current == 0 {
+        return Test/Fail(1)
+    }
+    if Darwin/Thread/Mach/Self() == 0 {
+        return Test/Fail(2)
+    }
+    if Darwin/Thread/stack/size(current) == 0 {
+        return Test/Fail(3)
+    }
+    if Darwin/Thread/name(cast<ptr<UInt8>>("ael-darwin-main")) != 0 {
+        return Test/Fail(4)
+    }
+
+    var attributes: Darwin/Thread/Attributes
+    if Darwin/Thread/Attributes/Init(&attributes) != 0 {
+        return Test/Fail(5)
+    }
+    if Darwin/Thread/Attributes/Set/Stack/Size(&attributes, 1048576) != 0 {
+        return Test/Fail(6)
+    }
+    if Darwin/Thread/Attributes/Destroy(&attributes) != 0 {
+        return Test/Fail(7)
+    }
+    var request: Darwin/Timespec
+    request\seconds = 0
+    request\nanos = 1000000
+    if Darwin/Time/Nano/Sleep(&request, nil) != 0 {
+        return Test/Fail(8)
+    }
+
+    // Real Aethelium worker callback.
+    let worker/entry: UInt64 = cast<UInt64>(Worker/run)
+    if worker/entry == 0 {
+        return Test/Fail(9)
+    }
+    var worker: UInt64 = 0
+    if Darwin/Thread/spawn(worker/entry, 3, &worker) != 0 {
+        return Test/Fail(10)
+    }
+    if worker == 0 {
+        return Test/Fail(11)
+    }
+    if Darwin/Thread/join(worker) != 0 {
+        return Test/Fail(12)
+    }
+    if g/worker/counter != 3 {
+        return Test/Fail(13)
+    }
+
+    // libSystem entry point resolved through dyld.
+    var handle: UInt64 = 0
+    if Darwin/Module/load(cast<ptr<UInt8>>("/usr/lib/libSystem.B.dylib"),
+                          &handle) != 0 {
+        return Test/Fail(14)
+    }
+    var system/entry: UInt64 = 0
+    if Darwin/Module/symbol(handle, cast<ptr<UInt8>>("getpid"),
+                            &system/entry) != 0 {
+        return Test/Fail(15)
+    }
+    if system/entry == 0 {
+        return Test/Fail(16)
+    }
+    var thread: UInt64 = 0
+    if Darwin/Thread/spawn(system/entry, 0, &thread) != 0 {
+        return Test/Fail(17)
+    }
+    if thread == 0 {
+        return Test/Fail(18)
+    }
+    if Darwin/Thread/stack/size(thread) == 0 {
+        return Test/Fail(19)
+    }
+    if Darwin/Thread/join(thread) != 0 {
+        return Test/Fail(20)
+    }
+
+    var detached: UInt64 = 0
+    if Darwin/Thread/spawn(system/entry, 1, &detached) != 0 {
+        return Test/Fail(21)
+    }
+    if Darwin/Thread/detach(detached) != 0 {
+        return Test/Fail(22)
+    }
+    if Darwin/Thread/sleep/milliseconds(20) != 0 {
+        return Test/Fail(23)
+    }
+    if Darwin/Thread/sleep/microseconds(1000) != 0 {
+        return Test/Fail(24)
+    }
+    if Darwin/Thread/sleep/nanoseconds(2000000) != 0 {
+        return Test/Fail(25)
+    }
+    if Darwin/Thread/yield() != 0 {
+        return Test/Fail(26)
+    }
+
+    // Monotonic spacing across a sleep.
+    let before: UInt64 = Darwin/Time/monotonic/nanos()
+    if Darwin/Thread/sleep/milliseconds(10) != 0 {
+        return Test/Fail(27)
+    }
+    let after: UInt64 = Darwin/Time/monotonic/nanos()
+    if after <= before || after - before < 5000000 {
+        return Test/Fail(28)
+    }
+    Darwin/Module/unload(handle)
+    print("DarwinThreadTest: ok")
+    return 0
+}

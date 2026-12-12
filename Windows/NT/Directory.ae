@@ -1,0 +1,307 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Directory - NT directory objects and enumeration.
+//
+// A directory is an ordinary NT file object opened with FILE_DIRECTORY_FILE, so
+// creation, deletion and querying all reuse the file layer; only enumeration
+// needs its own call (NtQueryDirectoryFile).
+//
+// Enumerator contract:
+//   * `Nt/Dir/Next` returns STATUS_SUCCESS (0) and fills one record, or
+//     STATUS_NO_MORE_FILES at the end.
+//   * the "." and ".." records the file system emits are skipped, so every
+//     returned record is a real child entry.
+//   * a caller whose name buffer is too small gets STATUS_BUFFER_TOO_SMALL and
+//     the record is NOT consumed, so it can retry with a bigger buffer.
+//   * the 64 KiB batch buffer is owned by the iterator and released by
+//     `Nt/Dir/Close` on every path, including a failed open.
+//
+// FILE_BOTH_DIR_INFORMATION (class 3) is the record format used throughout: it
+// carries the attributes, end of file and the long name in one record.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\Path
+import CORE\NT\Heap
+import CORE\NT\File
+
+use "../ABI/ntdll.aecb"
+
+// One batch of directory records.  Large enough that a directory of ordinary
+// file names is enumerated in a single query.
+let Nt/Dir/Buffer/Size: UInt32 = 65536
+
+// FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE.
+let Nt/Dir/Access/Enumerate: UInt32 = 0x00100081
+// DELETE | SYNCHRONIZE.
+let Nt/Dir/Access/Remove: UInt32 = 0x00110000
+
+@packed
+struct Nt/Dir/Iterator {
+    handle: UInt64
+    storage: ptr<UInt8>
+    capacity: UInt32
+    used: UInt32
+    current: ptr<UInt8>
+    done: Bool
+}
+
+@link(dll: \ntdll, symbol: "NtQueryDirectoryFile")
+extern func Nt/Dir/Io/Query(handle: UInt64, event: UInt64, apc: ptr<Void>, apc/context: ptr<Void>, ios: ptr<Nt/IoStatusBlock>, buffer: ptr<UInt8>, length: UInt32, info/class: UInt32, single: UInt8, filter: ptr<Nt/UnicodeString>, restart: UInt8) : UInt32
+
+// ---------------------------------------------------------------------------
+// Handles.
+// ---------------------------------------------------------------------------
+
+// Open or create a directory object.  `disposition` is an NT create disposition
+// (Open, Create, Open/If, Overwrite/If, ...).
+func Nt/Dir/Open/Handle(path: ptr<UInt8>, rights: UInt32, share: UInt32, disposition: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    if handle/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    handle/out[0] = 0
+    var name: Nt/UnicodeString
+    if !Nt/File/Path/Utf8(path, &name) {
+        return Nt/File/Status/Name/Too/Long
+    }
+    let status: UInt32 = Nt/File/Open/Nt(&name, rights, share, disposition, Nt/File/Option/Directory | Nt/File/Option/Sync/Non/Alert, handle/out)
+    Nt/Path/free(&name)
+    return status
+}
+
+// Create a directory, or open it when it already exists (idempotent).
+func Nt/Dir/Create(path: ptr<UInt8>, handle/out: ptr<UInt64>) : UInt32 {
+    return Nt/Dir/Open/Handle(path, Nt/Dir/Access/Enumerate, Nt/Share/All, Nt/Disposition/Open/If, handle/out)
+}
+
+// Delete an empty directory.  A non-empty directory reports DIRECTORY_NOT_EMPTY.
+func Nt/Dir/Delete(path: ptr<UInt8>) : UInt32 {
+    var handle: UInt64 = 0
+    let opened: UInt32 = Nt/Dir/Open/Handle(path, Nt/Dir/Access/Remove, Nt/Share/All, Nt/Disposition/Open, &handle)
+    if !Nt/Succeeded(opened) {
+        return opened
+    }
+    let status: UInt32 = Nt/File/Delete/Handle(handle)
+    let closed: Bool = Nt/Runtime/close(handle)
+    if Nt/Succeeded(status) && !closed {
+        return Nt/Status/Invalid/Handle
+    }
+    return status
+}
+
+// Raw enumeration query.  `bytes/out` receives the byte count for the batch;
+// informational results such as BUFFER_OVERFLOW and NO_MORE_FILES pass through.
+func Nt/Dir/Query(handle: UInt64, info/class: UInt32, buffer: ptr<UInt8>, length: UInt32, restart: Bool, bytes/out: ptr<UInt64>) : UInt32 {
+    if bytes/out != nil {
+        bytes/out[0] = 0
+    }
+    if handle == 0 || buffer == nil || length == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    var flag: UInt8 = 0
+    if restart {
+        flag = 1
+    }
+    var ios: Nt/IoStatusBlock
+    Nt/IoStatusBlock/clear(&ios)
+    let status: UInt32 = Nt/Dir/Io/Query(handle, 0, nil, nil, &ios, buffer, length, info/class, 0, nil, flag)
+    if bytes/out != nil {
+        bytes/out[0] = ios\information
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Streaming iterator.
+// ---------------------------------------------------------------------------
+
+// Fill the iterator's batch buffer.  Returns SUCCESS when `current` holds a
+// fresh record chain, NO_MORE_FILES at the end, or a hard error.
+func Nt/Dir/Fill(iter: ptr<Nt/Dir/Iterator>) : UInt32 {
+    if iter == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    if iter\storage == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    if iter\done {
+        return Nt/Status/No/More/Files
+    }
+    var restart: Bool = false
+    if iter\used == 0 {
+        restart = true
+    }
+    var batch/bytes: UInt64 = 0
+    let status: UInt32 = Nt/Dir/Query(iter\handle, Nt/File/Info/Both/Directory, iter\storage, iter\capacity, restart, &batch/bytes)
+    if status == Nt/Status/Buffer/Overflow {
+        // A partial batch is still usable; only an empty one is fatal.
+        if batch/bytes == 0 {
+            iter\done = true
+            iter\current = nil
+            return Nt/Status/Buffer/Too/Small
+        }
+    } else if status != Nt/Status/Success {
+        iter\done = true
+        iter\current = nil
+        if status == Nt/Status/No/More/Files {
+            return status
+        }
+        if !Nt/Succeeded(status) {
+            return status
+        }
+    }
+    if batch/bytes == 0 {
+        iter\done = true
+        iter\current = nil
+        return Nt/Status/No/More/Files
+    }
+    iter\used = batch/bytes as UInt32
+    iter\current = iter\storage
+    return Nt/Status/Success
+}
+
+// Step to the next record, or clear `current` after the last record of a batch.
+func Nt/Dir/Advance(iter: ptr<Nt/Dir/Iterator>) : Void {
+    if iter == nil {
+        return
+    }
+    if iter\current == nil {
+        return
+    }
+    let record: ptr<Nt/FileBothDirectoryInformation> = cast<ptr<Nt/FileBothDirectoryInformation>>(iter\current)
+    if record\next/entry == 0 {
+        iter\current = nil
+        return
+    }
+    let base: ptr<UInt8> = iter\current
+    iter\current = base + (record\next/entry as UInt64)
+}
+
+// True for the "." and ".." records.
+func Nt/Dir/Is/Dot(units: ptr<UInt16>, count: UInt64) : Bool {
+    if units == nil {
+        return false
+    }
+    if count == 1 && units[0] == 46 {
+        return true
+    }
+    if count == 2 && units[0] == 46 && units[1] == 46 {
+        return true
+    }
+    return false
+}
+
+// Open `path` for enumeration and allocate the batch buffer.
+func Nt/Dir/Open(iter: ptr<Nt/Dir/Iterator>, path: ptr<UInt8>) : UInt32 {
+    if iter == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    iter\handle = 0
+    iter\storage = nil
+    iter\capacity = 0
+    iter\used = 0
+    iter\current = nil
+    iter\done = false
+    var handle: UInt64 = 0
+    let opened: UInt32 = Nt/Dir/Open/Handle(path, Nt/Dir/Access/Enumerate, Nt/Share/All, Nt/Disposition/Open, &handle)
+    if !Nt/Succeeded(opened) {
+        return opened
+    }
+    let storage: ptr<UInt8> = Nt/Heap/alloc(Nt/Dir/Buffer/Size as UInt64)
+    if storage == nil {
+        Nt/Runtime/close(handle)
+        return Nt/Status/Insufficient/Resources
+    }
+    iter\handle = handle
+    iter\storage = storage
+    iter\capacity = Nt/Dir/Buffer/Size
+    return Nt/Status/Success
+}
+
+// Return the next directory record.  STATUS_SUCCESS on a record,
+// STATUS_NO_MORE_FILES at the end, otherwise the failing NTSTATUS.
+//
+// A nil `name/out` (or `name/units` of zero) skips the name copy, which is how
+// a caller counts entries without paying for the UTF-16 copy.  When the name
+// does not fit, STATUS_BUFFER_TOO_SMALL is returned and the record is left
+// unconsumed so the same call can be retried with a larger buffer.
+func Nt/Dir/Next(iter: ptr<Nt/Dir/Iterator>, name/out: ptr<UInt16>, name/units: UInt64, is/dir/out: ptr<UInt8>, size/out: ptr<UInt64>, attrs/out: ptr<UInt32>) : UInt32 {
+    if iter == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    if iter\storage == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    if iter\done {
+        return Nt/Status/No/More/Files
+    }
+    loop {
+        // `Advance` clears `current` after the last record of a batch, so nil is
+        // the only signal that a new query is due.  Refilling earlier would drop
+        // the final record of the batch.
+        if iter\current == nil {
+            let filled: UInt32 = Nt/Dir/Fill(iter)
+            if !Nt/Succeeded(filled) {
+                return filled
+            }
+        }
+        let record: ptr<Nt/FileBothDirectoryInformation> = cast<ptr<Nt/FileBothDirectoryInformation>>(iter\current)
+        let units: UInt64 = (record\file/name/length as UInt64) ÷ 2
+        let source: ptr<UInt16> = &record\file/name[0]
+        if Nt/Dir/Is/Dot(source, units) {
+            Nt/Dir/Advance(iter)
+            continue
+        }
+        if name/out != nil && name/units > 0 {
+            if units + 1 > name/units {
+                return Nt/Status/Buffer/Too/Small
+            }
+            var i: UInt64 = 0
+            while i < units {
+                name/out[i] = source[i]
+                i = i + 1
+            }
+            name/out[units] = 0
+        }
+        if is/dir/out != nil {
+            is/dir/out[0] = 0
+            if (record\file/attributes & Nt/File/Attribute/Directory) != 0 {
+                is/dir/out[0] = 1
+            }
+        }
+        if size/out != nil {
+            size/out[0] = record\end/of/file as UInt64
+        }
+        if attrs/out != nil {
+            attrs/out[0] = record\file/attributes
+        }
+        Nt/Dir/Advance(iter)
+        return Nt/Status/Success
+    }
+}
+
+// Release the handle and the batch buffer.  Safe on a partially opened iterator.
+func Nt/Dir/Close(iter: ptr<Nt/Dir/Iterator>) : Bool {
+    if iter == nil {
+        return false
+    }
+    var ok: Bool = true
+    if iter\handle != 0 {
+        if !Nt/Runtime/close(iter\handle) {
+            ok = false
+        }
+    }
+    if iter\storage != nil {
+        if !Nt/Heap/free(iter\storage) {
+            ok = false
+        }
+    }
+    iter\handle = 0
+    iter\storage = nil
+    iter\capacity = 0
+    iter\used = 0
+    iter\current = nil
+    iter\done = false
+    return ok
+}

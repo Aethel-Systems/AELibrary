@@ -1,0 +1,127 @@
+// ---------------------------------------------------------------------------
+// NtHeapTest - AELibrary NT heap allocator gate.
+//
+// Proves zero-filled allocation, usable size reporting, grow/shrink realloc
+// with data preservation, the nil/zero degenerate cases and free.  Output is
+// plain ASCII so the runner can diff it against NtHeapTest.expect.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Heap
+
+let Test/Fail/Alloc: Int32 = 1
+let Test/Fail/Zero: Int32 = 2
+let Test/Fail/Size: Int32 = 3
+let Test/Fail/Grow: Int32 = 4
+let Test/Fail/Grow/Data: Int32 = 5
+let Test/Fail/Shrink: Int32 = 6
+let Test/Fail/Free: Int32 = 7
+let Test/Fail/Edge: Int32 = 8
+
+@entry
+func app/start() : Int32 {
+    print("nt-heap: alloc 64")
+    let block: ptr<UInt8> = Nt/Heap/alloc(64)
+    if block == nil {
+        print("nt-heap: FAIL alloc returned nil")
+        return Test/Fail/Alloc
+    }
+    if Nt/Heap/size(block) < 64 {
+        print("nt-heap: FAIL size below request", Nt/Heap/size(block))
+        Nt/Heap/free(block)
+        return Test/Fail/Size
+    }
+
+    var i: UInt64 = 0
+    var zero: Bool = true
+    while i < 64 {
+        if block[i] != 0 {
+            zero = false
+        }
+        i = i + 1
+    }
+    if !zero {
+        print("nt-heap: FAIL alloc is not zero filled")
+        Nt/Heap/free(block)
+        return Test/Fail/Zero
+    }
+    print("nt-heap: zero filled")
+
+    block[0] = 65 as UInt8
+    block[1] = 66 as UInt8
+    block[63] = 67 as UInt8
+
+    let grown: ptr<UInt8> = Nt/Heap/realloc(block, 4096)
+    if grown == nil {
+        print("nt-heap: FAIL realloc grow returned nil")
+        Nt/Heap/free(block)
+        return Test/Fail/Grow
+    }
+    if Nt/Heap/size(grown) < 4096 {
+        print("nt-heap: FAIL grown size below request", Nt/Heap/size(grown))
+        Nt/Heap/free(grown)
+        return Test/Fail/Size
+    }
+    if grown[0] != 65 || grown[1] != 66 || grown[63] != 67 {
+        print("nt-heap: FAIL realloc lost data")
+        Nt/Heap/free(grown)
+        return Test/Fail/Grow/Data
+    }
+    i = 64
+    while i < 4096 {
+        if grown[i] != 0 {
+            print("nt-heap: FAIL grown tail is not zero filled at", i)
+            Nt/Heap/free(grown)
+            return Test/Fail/Zero
+        }
+        i = i + 1
+    }
+    print("nt-heap: realloc grow kept data")
+
+    let shrunk: ptr<UInt8> = Nt/Heap/realloc(grown, 32)
+    if shrunk == nil {
+        print("nt-heap: FAIL realloc shrink returned nil")
+        Nt/Heap/free(grown)
+        return Test/Fail/Shrink
+    }
+    if Nt/Heap/size(shrunk) < 32 {
+        print("nt-heap: FAIL shrunk size below request", Nt/Heap/size(shrunk))
+        Nt/Heap/free(shrunk)
+        return Test/Fail/Size
+    }
+    if shrunk[0] != 65 || shrunk[1] != 66 {
+        print("nt-heap: FAIL realloc shrink lost data")
+        Nt/Heap/free(shrunk)
+        return Test/Fail/Grow/Data
+    }
+    print("nt-heap: realloc shrink kept data")
+
+    if !Nt/Heap/free(shrunk) {
+        print("nt-heap: FAIL free reported failure")
+        return Test/Fail/Free
+    }
+    if Nt/Heap/size(nil) != 0 {
+        print("nt-heap: FAIL size(nil) is not zero")
+        return Test/Fail/Edge
+    }
+    if !Nt/Heap/free(nil) {
+        print("nt-heap: FAIL free(nil) is not success")
+        return Test/Fail/Edge
+    }
+    if Nt/Heap/alloc(0) != nil {
+        print("nt-heap: FAIL alloc(0) is not nil")
+        return Test/Fail/Edge
+    }
+    let fresh: ptr<UInt8> = Nt/Heap/realloc(nil, 16)
+    if fresh == nil {
+        print("nt-heap: FAIL realloc(nil, 16) did not allocate")
+        return Test/Fail/Edge
+    }
+    if Nt/Heap/realloc(fresh, 0) != nil {
+        print("nt-heap: FAIL realloc(block, 0) did not release")
+        return Test/Fail/Edge
+    }
+    print("nt-heap: edge cases")
+    print("nt-heap: PASS")
+    return 0
+}

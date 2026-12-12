@@ -1,0 +1,32 @@
+ok generated name has 16 characters
+ok generated name carries the prefix
+ok generated name carries the id
+ok pipe created
+ok pipe handle returned
+ok client opened through the Win32 spelling
+ok client write succeeds
+ok client wrote four bytes
+ok server read succeeds
+ok server read four bytes
+ok server received PING
+ok server write succeeds
+ok client read succeeds
+ok client received PONG
+ok accept on a connected instance reports that
+ok accept returns no client handle when it fails
+ok server disconnect succeeds
+ok client cannot disconnect a served pipe
+ok client closed
+ok server closed
+ok second close is refused
+ok pipe created through the NT spelling
+ok client opened through the NT spelling
+ok pipe created through the device spelling
+ok client opened through the device spelling
+ok an empty name is rejected
+ok zero instances is rejected
+ok zero buffers are rejected
+ok opening a missing pipe fails
+ok reading zero bytes is rejected
+ok writing to a closed pipe fails
+RESULT: PASS

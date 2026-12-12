@@ -1,0 +1,226 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32BaseTest - win32 base layer gate.
+//
+// Exercises the Win32/Base surface on a real Windows x64 host: the command
+// line, the image path, CommandLineToArgvW, the process heap, module loading
+// and dynamic lookup, environment get/set/list, well-known directories, the
+// error-text formatter and the process identity/tick counters.
+//
+// Output is ASCII and deterministic; the only host-derived value printed is
+// the image file name, which the runner fixes (it uploads <Test>.exe).
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Base
+
+func Base/Test/equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while true {
+        if a[i] != b[i] {
+            return false
+        }
+        if a[i] == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func Base/Test/fold(value: UInt8) : UInt8 {
+    if value >= 65 && value <= 90 {
+        return value + 32
+    }
+    return value
+}
+
+// Case-insensitive ASCII substring test (wave directory spellings differ).
+func Base/Test/contains(text: ptr<UInt8>, needle: ptr<UInt8>) : Bool {
+    var start: UInt64 = 0
+    while text[start] != 0 {
+        var i: UInt64 = 0
+        var matched: Bool = true
+        while needle[i] != 0 {
+            if Base/Test/fold(text[start + i]) != Base/Test/fold(needle[i]) {
+                matched = false
+                break
+            }
+            i = i + 1
+        }
+        if matched && i > 0 {
+            return true
+        }
+        start = start + 1
+    }
+    return false
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var text: [1024]UInt8
+    var other: [1024]UInt8
+
+    // --- command line -------------------------------------------------------
+    let line/units: UInt64 = Win32/Base/command/line/utf8(&text[0], 1024)
+    if line/units > 0 && Win32/Base/utf8/length(&text[0]) == line/units {
+        print("ok cmdline")
+    } else {
+        print("FAIL cmdline")
+        failures = failures + 1
+    }
+
+    // --- image path and file name ------------------------------------------
+    var image: [1024]UInt8
+    var name: [256]UInt8
+    let image/units: UInt64 = Win32/Base/image/path/utf8(&image[0], 1024)
+    let name/units: UInt64 = Win32/Base/path/base/utf8(&image[0], &name[0], 256)
+    if image/units > 0 && name/units > 0 {
+        print("ok image", &name[0] as ptr<UInt8>)
+    } else {
+        print("FAIL image")
+        failures = failures + 1
+    }
+
+    // --- CommandLineToArgvW -------------------------------------------------
+    var count: Int32 = 0
+    let block: UInt64 = Win32/Base/arguments(&count)
+    if block != 0 && count >= 1 && Win32/Base/argument(block, 0) != nil {
+        print("ok argv", count as UInt64)
+        let released: Bool = Win32/Base/arguments/release(block)
+        if released {
+            print("ok argv release")
+        } else {
+            print("FAIL argv release")
+            failures = failures + 1
+        }
+    } else {
+        print("FAIL argv")
+        failures = failures + 1
+    }
+
+    // --- environment -------------------------------------------------------
+    let env/ok: Bool = Win32/Base/environment/set/utf8(cast<ptr<UInt8>>("AELIB-WIN32-BASE"), cast<ptr<UInt8>>("probe-value-42"))
+    let got: UInt64 = Win32/Base/environment/get/utf8(cast<ptr<UInt8>>("AELIB-WIN32-BASE"), &other[0], 1024)
+    if env/ok && got == 14 && Base/Test/equal(&other[0], cast<ptr<UInt8>>("probe-value-42")) {
+        print("ok env")
+    } else {
+        print("FAIL env")
+        failures = failures + 1
+    }
+    let env/deleted: Bool = Win32/Base/environment/set/utf8(cast<ptr<UInt8>>("AELIB-WIN32-BASE"), nil)
+    if env/deleted {
+        print("ok env delete")
+    } else {
+        print("FAIL env delete")
+        failures = failures + 1
+    }
+    let again: UInt64 = Win32/Base/environment/get/utf8(cast<ptr<UInt8>>("AELIB-WIN32-BASE"), &other[0], 1024)
+    if again == 0 {
+        print("ok env gone")
+    } else {
+        print("FAIL env gone")
+        failures = failures + 1
+    }
+
+    let strings: UInt64 = Win32/Base/environment/strings()
+    let strings/units: UInt64 = Win32/Base/environment/strings/length(strings)
+    if strings != 0 && strings/units > 0 && Win32/Base/environment/strings/release(strings) {
+        print("ok env block")
+    } else {
+        print("FAIL env block")
+        failures = failures + 1
+    }
+
+    // --- process heap -------------------------------------------------------
+    let heap/block: UInt64 = Win32/Base/heap/alloc(64)
+    if heap/block != 0 && Win32/Base/heap/capacity(heap/block) >= 64 {
+        let raw: ptr<UInt8> = cast<ptr<UInt8>>(heap/block)
+        raw[0] = 65
+        raw[1] = 0
+        let grown: UInt64 = Win32/Base/heap/resize(heap/block, 4096)
+        if grown != 0 && Win32/Base/heap/capacity(grown) >= 4096 && Win32/Base/heap/release(grown) {
+            print("ok heap")
+        } else {
+            print("FAIL heap")
+            failures = failures + 1
+        }
+    } else {
+        print("FAIL heap")
+        failures = failures + 1
+    }
+
+    // --- module loading and procedure lookup --------------------------------
+    let module: UInt64 = Win32/Base/module/load/utf8(cast<ptr<UInt8>>("ntdll.dll"))
+    if module != 0 {
+        let routine: UInt64 = Win32/Base/procedure(module, cast<ptr<UInt8>>("RtlGetVersion"))
+        let missing: UInt64 = Win32/Base/procedure(module, cast<ptr<UInt8>>("AelibNoSuchExport"))
+        if routine != 0 && missing == 0 {
+            print("ok module")
+        } else {
+            print("FAIL module lookup")
+            failures = failures + 1
+        }
+        if Win32/Base/module/release(module) {
+            print("ok module release")
+        } else {
+            print("FAIL module release")
+            failures = failures + 1
+        }
+    } else {
+        print("FAIL module load")
+        failures = failures + 1
+    }
+
+    // --- well-known directories --------------------------------------------
+    var directory: [1024]UInt8
+    let system/units: UInt64 = Win32/Base/system/directory/utf8(&directory[0], 1024)
+    let windows/units: UInt64 = Win32/Base/windows/directory/utf8(&other[0], 1024)
+    let temp/units: UInt64 = Win32/Base/temp/path/utf8(&text[0], 1024)
+    if system/units > 0 && windows/units > 0 && temp/units > 0 &&
+       Base/Test/contains(&directory[0], cast<ptr<UInt8>>("system32")) {
+        print("ok dirs")
+    } else {
+        print("FAIL dirs")
+        failures = failures + 1
+    }
+
+    // --- error text ---------------------------------------------------------
+    let error/units: UInt64 = Win32/Base/error/text(2, &text[0], 1024)
+    if error/units > 0 && Win32/Base/utf8/length(&text[0]) == error/units {
+        print("ok error")
+    } else {
+        print("FAIL error")
+        failures = failures + 1
+    }
+
+    // --- identity and counters ---------------------------------------------
+    let process: UInt64 = Win32/Base/current/process()
+    let process/id: UInt32 = Win32/Base/current/process/id()
+    let thread/id: UInt32 = Win32/Base/current/thread/id()
+    let ticks: UInt64 = Win32/Base/ticks()
+    let file/time: Int64 = Win32/Base/system/time/as/file/time()
+    if process != 0 && process/id != 0 && thread/id != 0 && ticks > 0 && file/time > 0 {
+        print("ok identity")
+    } else {
+        print("FAIL identity")
+        failures = failures + 1
+    }
+
+    // --- sleep / yield ------------------------------------------------------
+    let before: UInt64 = Win32/Base/ticks()
+    Win32/Base/sleep(10)
+    let after: UInt64 = Win32/Base/ticks()
+    if after >= before {
+        print("ok sleep")
+    } else {
+        print("FAIL sleep")
+        failures = failures + 1
+    }
+
+    if failures == 0 {
+        print("RESULT: PASS")
+        return 0
+    }
+    print("RESULT: FAIL", failures as UInt64)
+    return 1
+}

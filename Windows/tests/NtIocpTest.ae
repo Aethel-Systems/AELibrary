@@ -1,0 +1,153 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/NtIocpTest - NT/Iocp on a real Windows x64 host.
+//
+// Covers the port lifecycle, posted packets (key/value/status/information),
+// the timeout path, the batch removal path and - the part that matters - the
+// real asynchronous contract: an asynchronous file handle is bound to the port
+// and a genuine NtWriteFile completion is taken off the queue.
+//
+// The temporary file lives in C:\Users\jyld\aetheltest\Nt-Iocp and is removed.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\Device
+import CORE\NT\Iocp
+
+func Test/check(failures: ptr<UInt32>, label: ptr<UInt8>, condition: Bool) : Void {
+    if condition {
+        print("ok", label)
+    } else {
+        print("FAIL", label)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func Test/finish(failures: UInt32) : Int32 {
+    if failures != 0 {
+        print("RESULT: FAIL", failures)
+        return 1
+    }
+    print("RESULT: PASS")
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var port: UInt64 = 0
+    let create/status: UInt32 = Nt/Iocp/create(1, &port)
+    Test/check(&failures, cast<ptr<UInt8>>("port created"), Nt/Succeeded(create/status))
+    Test/check(&failures, cast<ptr<UInt8>>("port handle returned"), port != 0)
+    if Nt/Failed(create/status) {
+        return Test/finish(failures)
+    }
+
+    // --- posted packets -----------------------------------------------------
+    var iosb: Nt/IoStatusBlock
+    Nt/IoStatusBlock/clear(&iosb)
+    iosb\information = 64
+    Test/check(&failures, cast<ptr<UInt8>>("first packet posted"),
+               Nt/Succeeded(Nt/Iocp/post(port, 0x1111, 0x2222, &iosb, 0)))
+    Test/check(&failures, cast<ptr<UInt8>>("second packet posted"),
+               Nt/Succeeded(Nt/Iocp/post(port, 0x3333, 0x4444, nil, 0)))
+
+    var info: Nt/Iocp/BasicInformation
+    let query/status: UInt32 = Nt/Iocp/query(port, &info)
+    Test/check(&failures, cast<ptr<UInt8>>("queue depth readable"), Nt/Succeeded(query/status))
+    Test/check(&failures, cast<ptr<UInt8>>("queue depth is two"), info\depth == 2)
+
+    var key: UInt64 = 0
+    var value: UInt64 = 0
+    var out/iosb: Nt/IoStatusBlock
+    let remove/status: UInt32 = Nt/Iocp/remove(port, &key, &value, &out/iosb, 1000)
+    Test/check(&failures, cast<ptr<UInt8>>("packet removed"), remove/status == Nt/Status/Wait/0)
+    Test/check(&failures, cast<ptr<UInt8>>("packet carries the key"), key == 0x1111)
+    Test/check(&failures, cast<ptr<UInt8>>("packet carries the value"), value == 0x2222)
+    Test/check(&failures, cast<ptr<UInt8>>("packet carries the status"), out/iosb\status == 0)
+    Test/check(&failures, cast<ptr<UInt8>>("packet carries the information"), out/iosb\information == 64)
+
+    let second: UInt32 = Nt/Iocp/remove(port, &key, &value, &out/iosb, 1000)
+    Test/check(&failures, cast<ptr<UInt8>>("second packet removed"), second == Nt/Status/Wait/0)
+    Test/check(&failures, cast<ptr<UInt8>>("second packet order preserved"),
+               key == 0x3333 && value == 0x4444)
+
+    let timeout: UInt32 = Nt/Iocp/remove(port, &key, &value, &out/iosb, 20)
+    Test/check(&failures, cast<ptr<UInt8>>("empty queue times out"), timeout == Nt/Status/Timeout)
+
+    // --- batch removal ------------------------------------------------------
+    var entries: [8]Nt/Iocp/Entry
+    Nt/Iocp/post(port, 1, 10, nil, 0)
+    Nt/Iocp/post(port, 2, 20, nil, 0)
+    Nt/Iocp/post(port, 3, 30, nil, 0)
+    var removed: UInt32 = 0
+    let batch: UInt32 = Nt/Iocp/remove/ex(port, &entries[0], 8, &removed, 1000, false)
+    Test/check(&failures, cast<ptr<UInt8>>("batch removal succeeds"), Nt/Succeeded(batch))
+    Test/check(&failures, cast<ptr<UInt8>>("batch removed three packets"), removed == 3)
+    Test/check(&failures, cast<ptr<UInt8>>("batch preserves the first key"), entries[0]\key == 1)
+    Test/check(&failures, cast<ptr<UInt8>>("batch preserves the last value"), entries[2]\value == 30)
+
+    // --- the asynchronous contract -----------------------------------------
+    let dir: ptr<UInt8> = cast<ptr<UInt8>>("C:\Users\jyld\aetheltest\Nt-Iocp")
+    let file: ptr<UInt8> = cast<ptr<UInt8>>("C:\Users\jyld\aetheltest\Nt-Iocp\async.bin")
+    Nt/Device/directory/create(dir)
+    var file/handle: UInt64 = 0
+    let file/status: UInt32 = Nt/Device/create/ex(file,
+                                                   Nt/Access/File/Generic/Read | Nt/Access/File/Generic/Write,
+                                                   Nt/Share/All, Nt/Disposition/Overwrite/If,
+                                                   Nt/File/Option/Non/Directory, &file/handle)
+    Test/check(&failures, cast<ptr<UInt8>>("asynchronous file opened"), Nt/Succeeded(file/status))
+    if Nt/Succeeded(file/status) {
+        // The handle must NOT be synchronous, and the write below passes no
+        // event and no APC routine, so the completion has to arrive as a packet.
+        var bind/key: UInt64 = 0
+        let attach/status: UInt32 = Nt/Iocp/attach(file/handle, port, &bind/key)
+        Test/check(&failures, cast<ptr<UInt8>>("file bound to the port"), Nt/Succeeded(attach/status))
+        Test/check(&failures, cast<ptr<UInt8>>("binding key is zero"), bind/key == 0)
+
+        var payload: [16]UInt8
+        payload[0] = 80
+        payload[1] = 65
+        payload[2] = 67
+        payload[3] = 75
+        payload[4] = 69
+        payload[5] = 84
+        payload[6] = 0
+        var write/iosb: Nt/IoStatusBlock
+        var context: [8]UInt64
+        context[0] = 0
+        let write/status: UInt32 = Nt/Device/write/async(file/handle, &write/iosb,
+                                                          &payload[0] as ptr<Void>, 7, 0,
+                                                          &context[0] as ptr<Void>)
+        Test/check(&failures, cast<ptr<UInt8>>("asynchronous write accepted"),
+                   write/status == Nt/Status/Pending || Nt/Succeeded(write/status))
+        var packet/key: UInt64 = 0
+        var packet/value: UInt64 = 0
+        var packet/iosb: Nt/IoStatusBlock
+        let arrive: UInt32 = Nt/Iocp/remove(port, &packet/key, &packet/value, &packet/iosb, 5000)
+        Test/check(&failures, cast<ptr<UInt8>>("write completion arrives"), arrive == Nt/Status/Wait/0)
+        Test/check(&failures, cast<ptr<UInt8>>("completion echoes the binding key"), packet/key == 0)
+        Test/check(&failures, cast<ptr<UInt8>>("completion echoes the apc context"),
+                   packet/value == (&context[0] as UInt64))
+        Test/check(&failures, cast<ptr<UInt8>>("completion reports success"), packet/iosb\status == 0)
+        Test/check(&failures, cast<ptr<UInt8>>("completion reports seven bytes"),
+                   packet/iosb\information == 7)
+        Nt/Runtime/close(file/handle)
+    }
+    Nt/Device/delete(file)
+    Nt/Device/directory/remove(dir)
+
+    // --- failure paths ------------------------------------------------------
+    var bad: UInt64 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("removal from a null port is rejected"),
+               Nt/Iocp/remove(0, &key, &value, &out/iosb, 1) == Nt/Status/Invalid/Handle)
+    Test/check(&failures, cast<ptr<UInt8>>("attach with null handles is rejected"),
+               Nt/Iocp/attach(0, 0, &bad) == Nt/Status/Invalid/Handle)
+    Test/check(&failures, cast<ptr<UInt8>>("post to a null port is rejected"),
+               Nt/Iocp/post(0, 0, 0, nil, 0) == Nt/Status/Invalid/Handle)
+
+    Test/check(&failures, cast<ptr<UInt8>>("port closed"), Nt/Iocp/close(port))
+    Test/check(&failures, cast<ptr<UInt8>>("second close is refused"), !Nt/Iocp/close(port))
+
+    return Test/finish(failures)
+}

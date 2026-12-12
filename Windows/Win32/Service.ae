@@ -1,0 +1,387 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Service - service control manager (advapi32).
+//
+// The SCM surface has two halves:
+//   * the control half - open the SCM, open/create/delete a service, start it,
+//     send it a control code, and query its status/config.  This works from any
+//     ordinary process and is what the test suite drives.
+//   * the service half - StartServiceCtrlDispatcherW,
+//     RegisterServiceCtrlHandlerExW and SetServiceStatus only succeed inside a
+//     process that the SCM started as a service.  They are declared here so a
+//     real service image can use them, but the test suite deliberately never
+//     calls them: doing so from a console process is either refused (1063) or
+//     would block the dispatcher loop.
+//
+// SC_HANDLE failures are 0 (not INVALID_HANDLE_VALUE), so every helper tests
+// against zero.  The callback of RegisterServiceCtrlHandlerExW must follow the
+// Microsoft x64 calling convention; Aethelium functions do not, so only the raw
+// import is provided.
+//
+// Structures:
+//   Win32/Service/Status              <-> SERVICE_STATUS               (28 bytes)
+//   Win32/Service/StatusProcess       <-> SERVICE_STATUS_PROCESS       (36 bytes)
+//   Win32/Service/TableEntryW         <-> SERVICE_TABLE_ENTRYW         (16 bytes)
+//   Win32/Service/QueryServiceConfigW <-> QUERY_SERVICE_CONFIGW        (64 bytes)
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\Win32\Base
+
+use "../ABI/advapi32.aecb"
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+let Win32/Service/No/Error: UInt32 = 0
+let Win32/Service/No/Change: UInt32 = 0xFFFFFFFF
+let Win32/Service/Status/Process/Info: UInt32 = 0
+
+// Service access rights.
+let Win32/Service/Access/All: UInt32 = 0x000F01FF
+let Win32/Service/Access/Query/Config: UInt32 = 0x0001
+let Win32/Service/Access/Change/Config: UInt32 = 0x0002
+let Win32/Service/Access/Query/Status: UInt32 = 0x0004
+let Win32/Service/Access/Enumerate/Dependents: UInt32 = 0x0008
+let Win32/Service/Access/Start: UInt32 = 0x0010
+let Win32/Service/Access/Stop: UInt32 = 0x0020
+let Win32/Service/Access/Pause/Continue: UInt32 = 0x0040
+let Win32/Service/Access/Interrogate: UInt32 = 0x0080
+let Win32/Service/Access/User/Defined/Control: UInt32 = 0x0100
+let Win32/Service/Access/Delete: UInt32 = 0x00010000
+let Win32/Service/Access/Read/Control: UInt32 = 0x00020000
+let Win32/Service/Access/Write/Dac: UInt32 = 0x00040000
+
+// SCM access rights.
+let Win32/Service/Manager/All/Access: UInt32 = 0x000F003F
+let Win32/Service/Manager/Connect: UInt32 = 0x0001
+let Win32/Service/Manager/Create/Service: UInt32 = 0x0002
+let Win32/Service/Manager/Enumerate/Service: UInt32 = 0x0004
+let Win32/Service/Manager/Lock: UInt32 = 0x0008
+let Win32/Service/Manager/Query/Lock/Status: UInt32 = 0x0010
+let Win32/Service/Manager/Modify/Boot/Config: UInt32 = 0x0020
+let Win32/Service/Manager/Create/Permanent/Service: UInt32 = 0x0040
+
+// Service types.
+let Win32/Service/Type/Kernel/Driver: UInt32 = 0x00000001
+let Win32/Service/Type/File/System/Driver: UInt32 = 0x00000002
+let Win32/Service/Type/Adapter: UInt32 = 0x00000004
+let Win32/Service/Type/Recognizer/Driver: UInt32 = 0x00000008
+let Win32/Service/Type/Win32/Own/Process: UInt32 = 0x00000010
+let Win32/Service/Type/Win32/Share/Process: UInt32 = 0x00000020
+let Win32/Service/Type/Win32/Interactive/Process: UInt32 = 0x00000100
+let Win32/Service/Type/Win32/Own/Process/Interactive: UInt32 = 0x00000110
+
+// Start types.
+let Win32/Service/Start/Boot: UInt32 = 0
+let Win32/Service/Start/System: UInt32 = 1
+let Win32/Service/Start/Automatic: UInt32 = 2
+let Win32/Service/Start/Demand: UInt32 = 3
+let Win32/Service/Start/Disabled: UInt32 = 4
+
+// Error control levels.
+let Win32/Service/Error/Ignore: UInt32 = 0
+let Win32/Service/Error/Normal: UInt32 = 1
+let Win32/Service/Error/Severe: UInt32 = 2
+let Win32/Service/Error/Critical: UInt32 = 3
+
+// Service states.
+let Win32/Service/State/Stopped: UInt32 = 1
+let Win32/Service/State/Start/Pending: UInt32 = 2
+let Win32/Service/State/Stop/Pending: UInt32 = 3
+let Win32/Service/State/Running: UInt32 = 4
+let Win32/Service/State/Continue/Pending: UInt32 = 5
+let Win32/Service/State/Pause/Pending: UInt32 = 6
+let Win32/Service/State/Paused: UInt32 = 7
+
+// Control codes.
+let Win32/Service/Control/Stop: UInt32 = 0x00000001
+let Win32/Service/Control/Pause/Continue: UInt32 = 0x00000002
+let Win32/Service/Control/Interrogate: UInt32 = 0x00000004
+let Win32/Service/Control/Shutdown: UInt32 = 0x00000008
+let Win32/Service/Control/Param/Change: UInt32 = 0x00000010
+
+// Accepted control bits reported in SERVICE_STATUS.
+let Win32/Service/Accept/Stop: UInt32 = 0x00000001
+let Win32/Service/Accept/Pause/Continue: UInt32 = 0x00000002
+let Win32/Service/Accept/Shutdown: UInt32 = 0x00000004
+let Win32/Service/Accept/Param/Change: UInt32 = 0x00000008
+let Win32/Service/Accept/Netbind/Change: UInt32 = 0x00000010
+let Win32/Service/Accept/Hardware/Profile/Change: UInt32 = 0x00000020
+let Win32/Service/Accept/Power/Event: UInt32 = 0x00000040
+let Win32/Service/Accept/System/Time/Change: UInt32 = 0x00000080
+let Win32/Service/Accept/Trigger/Event: UInt32 = 0x00000100
+let Win32/Service/Accept/User/Defined: UInt32 = 0x0000FF00
+let Win32/Service/Accept/Preshtdown: UInt32 = 0x00000200
+
+// Error codes.
+let Win32/Service/Error/Access/Denied: UInt32 = 5
+let Win32/Service/Error/Invalid/Handle: UInt32 = 6
+let Win32/Service/Error/Service/Does/Not/Exist: UInt32 = 1060
+let Win32/Service/Error/Service/Not/Active: UInt32 = 1062
+let Win32/Service/Error/Failed/Controller/Connect: UInt32 = 1063
+let Win32/Service/Error/Service/Marked/For/Deletion: UInt32 = 1072
+let Win32/Service/Error/Service/Already/Running: UInt32 = 1056
+let Win32/Service/Error/Insufficient/Buffer: UInt32 = 122
+
+// ---------------------------------------------------------------------------
+// Structures
+// ---------------------------------------------------------------------------
+
+@packed
+struct Win32/Service/Status {
+    service/type: UInt32
+    current/state: UInt32
+    controls/accepted: UInt32
+    exit/code: UInt32
+    specific/exit/code: UInt32
+    check/point: UInt32
+    wait/hint: UInt32
+}
+
+@packed
+struct Win32/Service/StatusProcess {
+    service/type: UInt32
+    current/state: UInt32
+    controls/accepted: UInt32
+    exit/code: UInt32
+    specific/exit/code: UInt32
+    check/point: UInt32
+    wait/hint: UInt32
+    process/id: UInt32
+    service/flags: UInt32
+}
+
+@packed
+struct Win32/Service/TableEntryW {
+    service/name: ptr<UInt16>
+    service/procedure: UInt64
+}
+
+@packed
+struct Win32/Service/QueryServiceConfigW {
+    service/type: UInt32
+    start/type: UInt32
+    error/control: UInt32
+    pad: UInt32
+    binary/path/name: ptr<UInt16>
+    load/order/group: ptr<UInt16>
+    tag/id: UInt32
+    pad2: UInt32
+    dependencies: ptr<UInt16>
+    service/start/name: ptr<UInt16>
+    display/name: ptr<UInt16>
+}
+
+func Win32/Service/Status/size() : UInt64 {
+    return 28
+}
+
+func Win32/Service/StatusProcess/size() : UInt64 {
+    return 36
+}
+
+func Win32/Service/TableEntryW/size() : UInt64 {
+    return 16
+}
+
+func Win32/Service/QueryServiceConfigW/size() : UInt64 {
+    return 64
+}
+
+// Initialize a SERVICE_STATUS before SetServiceStatus.
+func Win32/Service/Status/init(target: ptr<Win32/Service/Status>, service/type: UInt32, state: UInt32, accepted: UInt32) : Void {
+    if target == nil {
+        return
+    }
+    target\service/type = service/type
+    target\current/state = state
+    target\controls/accepted = accepted
+    target\exit/code = 0
+    target\specific/exit/code = 0
+    target\check/point = 0
+    target\wait/hint = 0
+}
+
+// ---------------------------------------------------------------------------
+// advapi32 externs (real PE IAT imports).
+// ---------------------------------------------------------------------------
+
+@link(dll: \advapi32, symbol: "OpenSCManagerW")
+extern func Win32/Service/OpenSCManagerW(machine: ptr<UInt16>, database: ptr<UInt16>, desired/access: UInt32) : UInt64
+
+@link(dll: \advapi32, symbol: "CreateServiceW")
+extern func Win32/Service/CreateServiceW(manager: UInt64, service/name: ptr<UInt16>, display/name: ptr<UInt16>, desired/access: UInt32, service/type: UInt32, start/type: UInt32, error/control: UInt32, binary/path: ptr<UInt16>, load/order/group: ptr<UInt16>, tag/id: ptr<UInt32>, dependencies: ptr<UInt16>, service/start/name: ptr<UInt16>, password: ptr<UInt16>) : UInt64
+
+@link(dll: \advapi32, symbol: "OpenServiceW")
+extern func Win32/Service/OpenServiceW(manager: UInt64, service/name: ptr<UInt16>, desired/access: UInt32) : UInt64
+
+@link(dll: \advapi32, symbol: "DeleteService")
+extern func Win32/Service/DeleteService(service: UInt64) : UInt32
+
+@link(dll: \advapi32, symbol: "StartServiceW")
+extern func Win32/Service/StartServiceW(service: UInt64, argument/count: UInt32, arguments: ptr<UInt64>) : UInt32
+
+@link(dll: \advapi32, symbol: "ControlService")
+extern func Win32/Service/ControlService(service: UInt64, control: UInt32, status: ptr<Win32/Service/Status>) : UInt32
+
+@link(dll: \advapi32, symbol: "QueryServiceStatusEx")
+extern func Win32/Service/QueryServiceStatusEx(service: UInt64, level: UInt32, buffer: ptr<UInt8>, amount: UInt32, needed: ptr<UInt32>) : UInt32
+
+@link(dll: \advapi32, symbol: "QueryServiceConfigW")
+extern func Win32/Service/QueryServiceConfigW(service: UInt64, config: ptr<Win32/Service/QueryServiceConfigW>, amount: UInt32, needed: ptr<UInt32>) : UInt32
+
+@link(dll: \advapi32, symbol: "ChangeServiceConfigW")
+extern func Win32/Service/ChangeServiceConfigW(service: UInt64, service/type: UInt32, start/type: UInt32, error/control: UInt32, binary/path: ptr<UInt16>, load/order/group: ptr<UInt16>, tag/id: ptr<UInt32>, dependencies: ptr<UInt16>, service/start/name: ptr<UInt16>, password: ptr<UInt16>, display/name: ptr<UInt16>) : UInt32
+
+@link(dll: \advapi32, symbol: "CloseServiceHandle")
+extern func Win32/Service/CloseServiceHandle(handle: UInt64) : UInt32
+
+@link(dll: \advapi32, symbol: "StartServiceCtrlDispatcherW")
+extern func Win32/Service/StartServiceCtrlDispatcherW(entries: ptr<Win32/Service/TableEntryW>) : UInt32
+
+@link(dll: \advapi32, symbol: "RegisterServiceCtrlHandlerExW")
+extern func Win32/Service/RegisterServiceCtrlHandlerExW(service/name: ptr<UInt16>, handler: UInt64, context: ptr<Void>) : UInt64
+
+@link(dll: \advapi32, symbol: "SetServiceStatus")
+extern func Win32/Service/SetServiceStatus(status/handle: UInt64, status: ptr<Win32/Service/Status>) : UInt32
+
+// ---------------------------------------------------------------------------
+// Handles.
+// ---------------------------------------------------------------------------
+
+// Open the service control manager.  `machine` is nil for the local computer;
+// `database` is nil for the active database.
+func Win32/Service/open/manager(machine: ptr<UInt16>, database: ptr<UInt16>, desired/access: UInt32) : UInt64 {
+    return Win32/Service/OpenSCManagerW(machine, database, desired/access)
+}
+
+func Win32/Service/open/manager/utf8(machine: ptr<UInt8>, desired/access: UInt32) : UInt64 {
+    if machine == nil {
+        return Win32/Service/OpenSCManagerW(nil, nil, desired/access)
+    }
+    var wide: [256]UInt16
+    if Win32/Base/wide/from/utf8(machine, &wide[0], 256) == Win32/Base/Text/Failed {
+        return 0
+    }
+    return Win32/Service/OpenSCManagerW(&wide[0], nil, desired/access)
+}
+
+// Release an SCM or service handle.  Returns false for a null/invalid handle.
+func Win32/Service/release(handle: UInt64) : Bool {
+    if handle == 0 || handle == 0xFFFFFFFFFFFFFFFF {
+        return false
+    }
+    return Win32/Service/CloseServiceHandle(handle) != 0
+}
+
+func Win32/Service/open(manager: UInt64, name: ptr<UInt8>, desired/access: UInt32) : UInt64 {
+    if manager == 0 || name == nil || name[0] == 0 {
+        return 0
+    }
+    var wide: [256]UInt16
+    if Win32/Base/wide/from/utf8(name, &wide[0], 256) == Win32/Base/Text/Failed {
+        return 0
+    }
+    return Win32/Service/OpenServiceW(manager, &wide[0], desired/access)
+}
+
+// Create a service.  Requires SC_MANAGER_CREATE_SERVICE (administrator).
+func Win32/Service/create(manager: UInt64, name: ptr<UInt8>, display: ptr<UInt8>, desired/access: UInt32, service/type: UInt32, start/type: UInt32, error/control: UInt32, binary/path: ptr<UInt8>) : UInt64 {
+    if manager == 0 || name == nil || name[0] == 0 || binary/path == nil {
+        return 0
+    }
+    var wide/name: [256]UInt16
+    var wide/display: [256]UInt16
+    var wide/path: [1024]UInt16
+    if Win32/Base/wide/from/utf8(name, &wide/name[0], 256) == Win32/Base/Text/Failed {
+        return 0
+    }
+    if display == nil {
+        if Win32/Base/wide/from/utf8(name, &wide/display[0], 256) == Win32/Base/Text/Failed {
+            return 0
+        }
+    } else {
+        if Win32/Base/wide/from/utf8(display, &wide/display[0], 256) == Win32/Base/Text/Failed {
+            return 0
+        }
+    }
+    if Win32/Base/wide/from/utf8(binary/path, &wide/path[0], 1024) == Win32/Base/Text/Failed {
+        return 0
+    }
+    return Win32/Service/CreateServiceW(manager, &wide/name[0], &wide/display[0], desired/access, service/type, start/type, error/control, &wide/path[0], nil, nil, nil, nil, nil)
+}
+
+func Win32/Service/delete(service: UInt64) : Bool {
+    if service == 0 {
+        return false
+    }
+    return Win32/Service/DeleteService(service) != 0
+}
+
+func Win32/Service/start(service: UInt64, argument/count: UInt32, arguments: ptr<UInt64>) : Bool {
+    if service == 0 {
+        return false
+    }
+    return Win32/Service/StartServiceW(service, argument/count, arguments) != 0
+}
+
+func Win32/Service/control(service: UInt64, control: UInt32, status: ptr<Win32/Service/Status>) : Bool {
+    if service == 0 || status == nil {
+        return false
+    }
+    return Win32/Service/ControlService(service, control, status) != 0
+}
+
+// SERVICE_STATUS_PROCESS via QueryServiceStatusEx.
+func Win32/Service/status(service: UInt64, status: ptr<Win32/Service/StatusProcess>) : Bool {
+    if service == 0 || status == nil {
+        return false
+    }
+    var needed: UInt32 = 0
+    return Win32/Service/QueryServiceStatusEx(service, Win32/Service/Status/Process/Info, cast<ptr<UInt8>>(status), 36, &needed) != 0
+}
+
+// Current state (one of Win32/Service/State/...) or 0 when the query fails.
+func Win32/Service/state(service: UInt64) : UInt32 {
+    var status: Win32/Service/StatusProcess
+    if !Win32/Service/status(service, &status) {
+        return 0
+    }
+    return status\current/state
+}
+
+// Query the static configuration.  Pass the byte size of `config` in `amount`;
+// `needed[0]` receives the required size.
+func Win32/Service/config(service: UInt64, config: ptr<Win32/Service/QueryServiceConfigW>, amount: UInt32, needed: ptr<UInt32>) : Bool {
+    if service == 0 || config == nil || needed == nil {
+        return false
+    }
+    needed[0] = 0
+    return Win32/Service/QueryServiceConfigW(service, config, amount, needed) != 0
+}
+
+// Change only the start type; every other field is SERVICE_NO_CHANGE.
+func Win32/Service/set/start/type(service: UInt64, start/type: UInt32) : Bool {
+    if service == 0 || start/type > Win32/Service/Start/Disabled {
+        return false
+    }
+    return Win32/Service/ChangeServiceConfigW(service, Win32/Service/No/Change, start/type, Win32/Service/No/Change, nil, nil, nil, nil, nil, nil, nil) != 0
+}
+
+// Declared for a real service image; only valid when the process was started by
+// the SCM (otherwise the call fails with ERROR_FAILED_SERVICE_CONTROLLER_CONNECT).
+func Win32/Service/dispatch(entries: ptr<Win32/Service/TableEntryW>) : Bool {
+    if entries == nil {
+        return false
+    }
+    return Win32/Service/StartServiceCtrlDispatcherW(entries) != 0
+}
+
+func Win32/Service/status/set(status/handle: UInt64, status: ptr<Win32/Service/Status>) : Bool {
+    if status/handle == 0 || status == nil {
+        return false
+    }
+    return Win32/Service/SetServiceStatus(status/handle, status) != 0
+}

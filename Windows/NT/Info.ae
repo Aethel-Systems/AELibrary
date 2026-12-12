@@ -1,0 +1,264 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Info - file metadata (attributes, times, sizes).
+//
+// Two access paths:
+//   * by handle - NtQueryInformationFile / NtSetInformationFile, reusing the
+//     record helpers in NT/File so class numbers and lengths are declared once;
+//   * by path - NtQueryAttributesFile / NtQueryFullAttributesFile, which need no
+//     handle at all and therefore cannot disturb sharing or delete state.
+//
+// Times are NT 100 ns ticks since 1601-01-01.  In a set operation 0 means "leave
+// this timestamp alone" and -1 (0xFFFFFFFFFFFFFFFF) means "do not update it",
+// exactly as the NT contract defines; a query copies the stored values out.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\Path
+import CORE\NT\Heap
+import CORE\NT\File
+
+use "../ABI/ntdll.aecb"
+
+// Returned by Size when the path cannot be queried; a real NT file is never
+// this large, so the sentinel is unambiguous.
+let Nt/Info/Size/Unknown: UInt64 = 0xFFFFFFFFFFFFFFFF
+
+// FILE_WRITE_ATTRIBUTES | SYNCHRONIZE.
+let Nt/Info/Access/Attributes: UInt32 = 0x00100100
+
+@link(dll: \ntdll, symbol: "NtQueryAttributesFile")
+extern func Nt/Info/Io/Attributes(oa: ptr<Nt/ObjectAttributes>, info: ptr<Nt/FileBasicInformation>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueryFullAttributesFile")
+extern func Nt/Info/Io/Full/Attributes(oa: ptr<Nt/ObjectAttributes>, info: ptr<Nt/FileNetworkOpenInformation>) : UInt32
+
+// ---------------------------------------------------------------------------
+// Path based queries.
+// ---------------------------------------------------------------------------
+
+// FILE_BASIC_INFORMATION for a path (no handle is opened).
+func Nt/Info/Path/Basic(path: ptr<UInt8>, info: ptr<Nt/FileBasicInformation>) : UInt32 {
+    if info == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    var name: Nt/UnicodeString
+    if !Nt/File/Path/Utf8(path, &name) {
+        return Nt/File/Status/Name/Too/Long
+    }
+    var oa: Nt/ObjectAttributes
+    Nt/ObjectAttributes/init(&oa, &name, Nt/Object/Case/Insensitive, 0)
+    let status: UInt32 = Nt/Info/Io/Attributes(&oa, info)
+    Nt/Path/free(&name)
+    return status
+}
+
+// FILE_NETWORK_OPEN_INFORMATION for a path (all four times plus both sizes).
+func Nt/Info/Path/Full(path: ptr<UInt8>, info: ptr<Nt/FileNetworkOpenInformation>) : UInt32 {
+    if info == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    var name: Nt/UnicodeString
+    if !Nt/File/Path/Utf8(path, &name) {
+        return Nt/File/Status/Name/Too/Long
+    }
+    var oa: Nt/ObjectAttributes
+    Nt/ObjectAttributes/init(&oa, &name, Nt/Object/Case/Insensitive, 0)
+    let status: UInt32 = Nt/Info/Io/Full/Attributes(&oa, info)
+    Nt/Path/free(&name)
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Handle based queries.
+// ---------------------------------------------------------------------------
+
+func Nt/Info/Standard(handle: UInt64, out: ptr<Nt/FileStandardInformation>) : UInt32 {
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    Nt/Heap/clear(cast<ptr<UInt8>>(out), Nt/File/Standard/Size as UInt64)
+    return Nt/File/Query/Info(handle, cast<ptr<Void>>(out), Nt/File/Standard/Size, Nt/File/Info/Standard, nil)
+}
+
+func Nt/Info/Basic(handle: UInt64, out: ptr<Nt/FileBasicInformation>) : UInt32 {
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    Nt/Heap/clear(cast<ptr<UInt8>>(out), Nt/File/Basic/Size as UInt64)
+    return Nt/File/Query/Info(handle, cast<ptr<Void>>(out), Nt/File/Basic/Size, Nt/File/Info/Basic, nil)
+}
+
+func Nt/Info/Network/Open(handle: UInt64, out: ptr<Nt/FileNetworkOpenInformation>) : UInt32 {
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    Nt/Heap/clear(cast<ptr<UInt8>>(out), Nt/File/Network/Open/Size as UInt64)
+    return Nt/File/Query/Info(handle, cast<ptr<Void>>(out), Nt/File/Network/Open/Size, Nt/File/Info/Network/Open, nil)
+}
+
+func Nt/Info/Reparse/Tag(handle: UInt64, tag/out: ptr<UInt32>) : UInt32 {
+    if tag/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    tag/out[0] = 0
+    var info: Nt/FileAttributeTagInformation
+    let status: UInt32 = Nt/File/Query/Info(handle, cast<ptr<Void>>(&info), Nt/File/Attribute/Tag/Size, Nt/File/Info/Attribute/Tag, nil)
+    if Nt/Succeeded(status) {
+        tag/out[0] = info\reparse/tag
+    }
+    return status
+}
+
+func Nt/Info/End/Of/File(handle: UInt64, size/out: ptr<UInt64>) : UInt32 {
+    if size/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    size/out[0] = 0
+    var info: Nt/FileStandardInformation
+    let status: UInt32 = Nt/Info/Standard(handle, &info)
+    if Nt/Succeeded(status) {
+        size/out[0] = info\end/of/file as UInt64
+    }
+    return status
+}
+
+func Nt/Info/Allocation(handle: UInt64, size/out: ptr<UInt64>) : UInt32 {
+    if size/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    size/out[0] = 0
+    var info: Nt/FileStandardInformation
+    let status: UInt32 = Nt/Info/Standard(handle, &info)
+    if Nt/Succeeded(status) {
+        size/out[0] = info\allocation/size as UInt64
+    }
+    return status
+}
+
+func Nt/Info/Is/Directory(handle: UInt64) : Bool {
+    var info: Nt/FileStandardInformation
+    let status: UInt32 = Nt/Info/Standard(handle, &info)
+    if !Nt/Succeeded(status) {
+        return false
+    }
+    return info\directory != 0
+}
+
+// ---------------------------------------------------------------------------
+// Setters.
+// ---------------------------------------------------------------------------
+
+// Apply a full FILE_BASIC_INFORMATION.  A zero timestamp is left unchanged and
+// -1 suppresses the update, per the NT contract.
+func Nt/Info/Set/Basic(handle: UInt64, basic: ptr<Nt/FileBasicInformation>) : UInt32 {
+    if basic == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    return Nt/File/Set/Info(handle, cast<ptr<Void>>(basic), Nt/File/Basic/Size, Nt/File/Info/Basic)
+}
+
+func Nt/Info/Set/Times(handle: UInt64, creation: Int64, last/access: Int64, last/write: Int64, change: Int64) : UInt32 {
+    var info: Nt/FileBasicInformation
+    info\creation/time = creation
+    info\last/access/time = last/access
+    info\last/write/time = last/write
+    info\change/time = change
+    info\file/attributes = 0
+    info\pad = 0
+    return Nt/Info/Set/Basic(handle, &info)
+}
+
+func Nt/Info/Set/End/Of/File(handle: UInt64, size: UInt64) : UInt32 {
+    var info: Nt/FileEndOfFileInformation
+    info\end/of/file = size as Int64
+    return Nt/File/Set/Info(handle, cast<ptr<Void>>(&info), Nt/File/End/Of/File/Size, Nt/File/Info/End/Of/File)
+}
+
+// Set the attributes of an existing file by path.
+func Nt/Info/Set/Attributes(path: ptr<UInt8>, attrs: UInt32) : UInt32 {
+    var handle: UInt64 = 0
+    let opened: UInt32 = Nt/File/Open(path, Nt/Info/Access/Attributes, Nt/Share/All, Nt/Disposition/Open, Nt/File/Option/Sync/Non/Alert | Nt/File/Option/Non/Directory, &handle)
+    if !Nt/Succeeded(opened) {
+        return opened
+    }
+    var info: Nt/FileBasicInformation
+    info\creation/time = 0
+    info\last/access/time = 0
+    info\last/write/time = 0
+    info\change/time = 0
+    info\file/attributes = attrs
+    info\pad = 0
+    let status: UInt32 = Nt/Info/Set/Basic(handle, &info)
+    let closed: Bool = Nt/Runtime/close(handle)
+    if Nt/Succeeded(status) && !closed {
+        return Nt/Status/Invalid/Handle
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Path predicates.
+// ---------------------------------------------------------------------------
+
+// Attributes of a path.  `attrs/out` is zero on failure; the status says why.
+func Nt/Info/Attributes(path: ptr<UInt8>, attrs/out: ptr<UInt32>) : UInt32 {
+    if attrs/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    attrs/out[0] = 0
+    var info: Nt/FileBasicInformation
+    let status: UInt32 = Nt/Info/Path/Basic(path, &info)
+    if Nt/Succeeded(status) {
+        attrs/out[0] = info\file/attributes
+    }
+    return status
+}
+
+// All four timestamps of a path.  Any output pointer may be nil.
+func Nt/Info/Times(path: ptr<UInt8>, creation: ptr<Int64>, last/access: ptr<Int64>, last/write: ptr<Int64>, change: ptr<Int64>) : UInt32 {
+    if creation != nil {
+        creation[0] = 0
+    }
+    if last/access != nil {
+        last/access[0] = 0
+    }
+    if last/write != nil {
+        last/write[0] = 0
+    }
+    if change != nil {
+        change[0] = 0
+    }
+    var info: Nt/FileNetworkOpenInformation
+    let status: UInt32 = Nt/Info/Path/Full(path, &info)
+    if !Nt/Succeeded(status) {
+        return status
+    }
+    if creation != nil {
+        creation[0] = info\creation/time
+    }
+    if last/access != nil {
+        last/access[0] = info\last/access/time
+    }
+    if last/write != nil {
+        last/write[0] = info\last/write/time
+    }
+    if change != nil {
+        change[0] = info\change/time
+    }
+    return status
+}
+
+func Nt/Info/Size(path: ptr<UInt8>) : UInt64 {
+    var info: Nt/FileNetworkOpenInformation
+    let status: UInt32 = Nt/Info/Path/Full(path, &info)
+    if !Nt/Succeeded(status) {
+        return Nt/Info/Size/Unknown
+    }
+    return info\end/of/file as UInt64
+}
+
+func Nt/Info/Exists(path: ptr<UInt8>) : Bool {
+    var info: Nt/FileBasicInformation
+    return Nt/Succeeded(Nt/Info/Path/Basic(path, &info))
+}

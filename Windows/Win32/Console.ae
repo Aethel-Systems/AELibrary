@@ -1,0 +1,399 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Console - Win32 console (kernel32) layer.
+//
+// The wide (`...W`) entry points are declared.  A console is not the same thing
+// as stdout: the standard handles may be pipes or files while a console exists,
+// so the helpers here take an explicit handle and the test opens "CONOUT$" /
+// "CONIN$" instead of assuming a console is attached to stdio.
+//
+// Two Win32 entry points take a COORD *by value* (SetConsoleCursorPosition and
+// WriteConsoleOutputCharacterW).  Aethelium passes aggregates by pointer, so
+// those imports are declared with the packed 32-bit COORD value (x in the low
+// word, y in the high word) and the helpers below do the packing.
+//
+// Structures:
+//   Win32/Console/Coord            <-> COORD                       (4 bytes)
+//   Win32/Console/SmallRect        <-> SMALL_RECT                  (8 bytes)
+//   Win32/Console/ScreenBufferInfo <-> CONSOLE_SCREEN_BUFFER_INFO  (22 bytes)
+//   Win32/Console/InputRecord      <-> INPUT_RECORD                (20 bytes)
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\Win32\Base
+
+use "../ABI/kernel32.aecb"
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+let Win32/Console/Invalid/Handle: UInt64 = 0xFFFFFFFFFFFFFFFF
+let Win32/Console/Std/Input: UInt32 = 0xFFFFFFF6
+let Win32/Console/Std/Output: UInt32 = 0xFFFFFFF5
+let Win32/Console/Std/Error: UInt32 = 0xFFFFFFF4
+let Win32/Console/Attach/Parent: UInt32 = 0xFFFFFFFF
+
+let Win32/Console/Mode/Processed/Input: UInt32 = 0x0001
+let Win32/Console/Mode/Line/Input: UInt32 = 0x0002
+let Win32/Console/Mode/Echo/Input: UInt32 = 0x0004
+let Win32/Console/Mode/Window/Input: UInt32 = 0x0008
+let Win32/Console/Mode/Processed/Output: UInt32 = 0x0001
+let Win32/Console/Mode/Wrap/Output: UInt32 = 0x0002
+let Win32/Console/Mode/Virtual/Terminal/Processing: UInt32 = 0x0004
+
+let Win32/Console/Color/Blue: UInt16 = 0x0001
+let Win32/Console/Color/Green: UInt16 = 0x0002
+let Win32/Console/Color/Red: UInt16 = 0x0004
+let Win32/Console/Color/Intensity: UInt16 = 0x0008
+let Win32/Console/Color/Default: UInt16 = 0x0007
+let Win32/Console/Color/White: UInt16 = 0x000F
+
+let Win32/Console/Event/Key: UInt16 = 0x0001
+let Win32/Console/Event/Mouse: UInt16 = 0x0002
+let Win32/Console/Event/Window/Buffer/Size: UInt16 = 0x0004
+
+// ---------------------------------------------------------------------------
+// Structures
+// ---------------------------------------------------------------------------
+
+@packed
+struct Win32/Console/Coord {
+    x: Int16
+    y: Int16
+}
+
+@packed
+struct Win32/Console/SmallRect {
+    left: Int16
+    top: Int16
+    right: Int16
+    bottom: Int16
+}
+
+@packed
+struct Win32/Console/ScreenBufferInfo {
+    size: Win32/Console/Coord
+    cursor: Win32/Console/Coord
+    attributes: UInt16
+    window: Win32/Console/SmallRect
+    maximum: Win32/Console/Coord
+}
+
+@packed
+struct Win32/Console/InputRecord {
+    event/type: UInt16
+    pad: UInt16
+    event: [16]UInt8
+}
+
+func Win32/Console/ScreenBufferInfo/size() : UInt64 {
+    return 22
+}
+
+func Win32/Console/InputRecord/size() : UInt64 {
+    return 20
+}
+
+// Pack a coordinate pair into the 32-bit COORD value the imports take.
+func Win32/Console/coord/pack(x: Int16, y: Int16) : UInt32 {
+    let low: UInt32 = (x as UInt32) & 0xFFFF
+    let high: UInt32 = ((y as UInt32) & 0xFFFF) << 16
+    return low | high
+}
+
+// ---------------------------------------------------------------------------
+// kernel32 externs (real PE IAT imports).
+// ---------------------------------------------------------------------------
+
+@link(dll: \kernel32, symbol: "GetStdHandle")
+extern func Win32/Console/GetStdHandle(which: UInt32) : UInt64
+
+@link(dll: \kernel32, symbol: "SetStdHandle")
+extern func Win32/Console/SetStdHandle(which: UInt32, handle: UInt64) : UInt32
+
+@link(dll: \kernel32, symbol: "WriteConsoleW")
+extern func Win32/Console/WriteConsoleW(handle: UInt64, buffer: ptr<UInt16>, units: UInt32, written: ptr<UInt32>, reserved: ptr<Void>) : UInt32
+
+@link(dll: \kernel32, symbol: "WriteConsoleA")
+extern func Win32/Console/WriteConsoleA(handle: UInt64, buffer: ptr<UInt8>, amount: UInt32, written: ptr<UInt32>, reserved: ptr<Void>) : UInt32
+
+@link(dll: \kernel32, symbol: "ReadConsoleW")
+extern func Win32/Console/ReadConsoleW(handle: UInt64, buffer: ptr<UInt16>, units: UInt32, read/out: ptr<UInt32>, reserved: ptr<Void>) : UInt32
+
+@link(dll: \kernel32, symbol: "ReadConsoleA")
+extern func Win32/Console/ReadConsoleA(handle: UInt64, buffer: ptr<UInt8>, amount: UInt32, read/out: ptr<UInt32>, reserved: ptr<Void>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetConsoleMode")
+extern func Win32/Console/GetConsoleMode(handle: UInt64, mode: ptr<UInt32>) : UInt32
+
+@link(dll: \kernel32, symbol: "SetConsoleMode")
+extern func Win32/Console/SetConsoleMode(handle: UInt64, mode: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "GetConsoleScreenBufferInfo")
+extern func Win32/Console/GetConsoleScreenBufferInfo(handle: UInt64, info: ptr<Win32/Console/ScreenBufferInfo>) : UInt32
+
+@link(dll: \kernel32, symbol: "SetConsoleTextAttribute")
+extern func Win32/Console/SetConsoleTextAttribute(handle: UInt64, attributes: UInt16) : UInt32
+
+// COORD is passed by value; `position` is the packed 32-bit coordinate.
+@link(dll: \kernel32, symbol: "SetConsoleCursorPosition")
+extern func Win32/Console/SetConsoleCursorPosition(handle: UInt64, position: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "SetConsoleTitleW")
+extern func Win32/Console/SetConsoleTitleW(title: ptr<UInt16>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetConsoleTitleW")
+extern func Win32/Console/GetConsoleTitleW(buffer: ptr<UInt16>, capacity: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "AllocConsole")
+extern func Win32/Console/AllocConsole() : UInt32
+
+@link(dll: \kernel32, symbol: "FreeConsole")
+extern func Win32/Console/FreeConsole() : UInt32
+
+@link(dll: \kernel32, symbol: "AttachConsole")
+extern func Win32/Console/AttachConsole(process/id: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "GetNumberOfConsoleInputEvents")
+extern func Win32/Console/GetNumberOfConsoleInputEvents(handle: UInt64, count: ptr<UInt32>) : UInt32
+
+@link(dll: \kernel32, symbol: "WriteConsoleInputW")
+extern func Win32/Console/WriteConsoleInputW(handle: UInt64, records: ptr<Win32/Console/InputRecord>, count: UInt32, written: ptr<UInt32>) : UInt32
+
+@link(dll: \kernel32, symbol: "ReadConsoleInputW")
+extern func Win32/Console/ReadConsoleInputW(handle: UInt64, records: ptr<Win32/Console/InputRecord>, count: UInt32, read/out: ptr<UInt32>) : UInt32
+
+// COORD is passed by value; `position` is the packed 32-bit coordinate.
+@link(dll: \kernel32, symbol: "WriteConsoleOutputCharacterW")
+extern func Win32/Console/WriteConsoleOutputCharacterW(handle: UInt64, characters: ptr<UInt16>, units: UInt32, position: UInt32, written: ptr<UInt32>) : UInt32
+
+// ---------------------------------------------------------------------------
+// Standard handles.
+// ---------------------------------------------------------------------------
+
+func Win32/Console/std/handle(which: UInt32) : UInt64 {
+    return Win32/Console/GetStdHandle(which)
+}
+
+func Win32/Console/std/input() : UInt64 {
+    return Win32/Console/GetStdHandle(Win32/Console/Std/Input)
+}
+
+func Win32/Console/std/output() : UInt64 {
+    return Win32/Console/GetStdHandle(Win32/Console/Std/Output)
+}
+
+func Win32/Console/std/error() : UInt64 {
+    return Win32/Console/GetStdHandle(Win32/Console/Std/Error)
+}
+
+func Win32/Console/std/set(which: UInt32, handle: UInt64) : Bool {
+    return Win32/Console/SetStdHandle(which, handle) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Writing and reading.
+// ---------------------------------------------------------------------------
+
+func Win32/Console/write/wide(handle: UInt64, buffer: ptr<UInt16>, units: UInt32, written: ptr<UInt32>) : Bool {
+    if handle == Win32/Console/Invalid/Handle || buffer == nil || units == 0 {
+        return false
+    }
+    if written != nil {
+        written[0] = 0
+    }
+    return Win32/Console/WriteConsoleW(handle, buffer, units, written, nil) != 0
+}
+
+func Win32/Console/write/ansi(handle: UInt64, buffer: ptr<UInt8>, amount: UInt32, written: ptr<UInt32>) : Bool {
+    if handle == Win32/Console/Invalid/Handle || buffer == nil || amount == 0 {
+        return false
+    }
+    if written != nil {
+        written[0] = 0
+    }
+    return Win32/Console/WriteConsoleA(handle, buffer, amount, written, nil) != 0
+}
+
+// Write a UTF-8 string to a console handle (converted to UTF-16 first).
+func Win32/Console/write/utf8(handle: UInt64, text: ptr<UInt8>, written: ptr<UInt32>) : Bool {
+    if handle == Win32/Console/Invalid/Handle || text == nil || text[0] == 0 {
+        return false
+    }
+    var wide: [1024]UInt16
+    let units: UInt64 = Win32/Base/wide/from/utf8(text, &wide[0], 1024)
+    if units == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/Console/write/wide(handle, &wide[0], units as UInt32, written)
+}
+
+func Win32/Console/read/wide(handle: UInt64, buffer: ptr<UInt16>, units: UInt32, read/out: ptr<UInt32>) : Bool {
+    if handle == Win32/Console/Invalid/Handle || buffer == nil || units == 0 {
+        return false
+    }
+    if read/out != nil {
+        read/out[0] = 0
+    }
+    return Win32/Console/ReadConsoleW(handle, buffer, units, read/out, nil) != 0
+}
+
+// Read from a console handle into a UTF-8 buffer.  Returns the byte count.
+func Win32/Console/read/utf8(handle: UInt64, buffer: ptr<UInt8>, capacity: UInt64, read/out: ptr<UInt32>) : UInt64 {
+    if handle == Win32/Console/Invalid/Handle || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    var units: UInt32 = 0
+    if !Win32/Console/read/wide(handle, &wide[0], 1024, &units) {
+        return 0
+    }
+    if (units as UInt64) < 1024 {
+        wide[units] = 0
+    }
+    if read/out != nil {
+        read/out[0] = units
+    }
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// Write characters at a screen position (COORD packed by the helper).
+func Win32/Console/write/output/character(handle: UInt64, characters: ptr<UInt16>, units: UInt32, x: Int16, y: Int16, written: ptr<UInt32>) : Bool {
+    if handle == Win32/Console/Invalid/Handle || characters == nil || units == 0 {
+        return false
+    }
+    if written != nil {
+        written[0] = 0
+    }
+    return Win32/Console/WriteConsoleOutputCharacterW(handle, characters, units, Win32/Console/coord/pack(x, y), written) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Console state.
+// ---------------------------------------------------------------------------
+
+func Win32/Console/mode/get(handle: UInt64, mode: ptr<UInt32>) : Bool {
+    if handle == Win32/Console/Invalid/Handle || mode == nil {
+        return false
+    }
+    mode[0] = 0
+    return Win32/Console/GetConsoleMode(handle, mode) != 0
+}
+
+func Win32/Console/mode/set(handle: UInt64, mode: UInt32) : Bool {
+    if handle == Win32/Console/Invalid/Handle {
+        return false
+    }
+    return Win32/Console/SetConsoleMode(handle, mode) != 0
+}
+
+func Win32/Console/info(handle: UInt64, info: ptr<Win32/Console/ScreenBufferInfo>) : Bool {
+    if handle == Win32/Console/Invalid/Handle || info == nil {
+        return false
+    }
+    return Win32/Console/GetConsoleScreenBufferInfo(handle, info) != 0
+}
+
+func Win32/Console/text/attribute(handle: UInt64, attributes: UInt16) : Bool {
+    if handle == Win32/Console/Invalid/Handle {
+        return false
+    }
+    return Win32/Console/SetConsoleTextAttribute(handle, attributes) != 0
+}
+
+func Win32/Console/cursor/position(handle: UInt64, x: Int16, y: Int16) : Bool {
+    if handle == Win32/Console/Invalid/Handle {
+        return false
+    }
+    return Win32/Console/SetConsoleCursorPosition(handle, Win32/Console/coord/pack(x, y)) != 0
+}
+
+func Win32/Console/title/set/wide(title: ptr<UInt16>) : Bool {
+    if title == nil {
+        return false
+    }
+    return Win32/Console/SetConsoleTitleW(title) != 0
+}
+
+func Win32/Console/title/set/utf8(title: ptr<UInt8>) : Bool {
+    if title == nil || title[0] == 0 {
+        return false
+    }
+    var wide: [1024]UInt16
+    if Win32/Base/wide/from/utf8(title, &wide[0], 1024) == Win32/Base/Text/Failed {
+        return false
+    }
+    return Win32/Console/title/set/wide(&wide[0])
+}
+
+func Win32/Console/title/get/utf8(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    let units: UInt32 = Win32/Console/GetConsoleTitleW(&wide[0], 1024)
+    if units == 0 || (units as UInt64) >= 1024 {
+        return 0
+    }
+    wide[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+func Win32/Console/allocate() : Bool {
+    return Win32/Console/AllocConsole() != 0
+}
+
+func Win32/Console/release() : Bool {
+    return Win32/Console/FreeConsole() != 0
+}
+
+// Attach to the console of process `id`; Win32/Console/Attach/Parent attaches to
+// the parent's console (both 64-bit and 32-bit ids are accepted by the API).
+func Win32/Console/attach(process/id: UInt32) : Bool {
+    return Win32/Console/AttachConsole(process/id) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Input queue.
+// ---------------------------------------------------------------------------
+
+func Win32/Console/input/count(handle: UInt64, count: ptr<UInt32>) : Bool {
+    if handle == Win32/Console/Invalid/Handle || count == nil {
+        return false
+    }
+    count[0] = 0
+    return Win32/Console/GetNumberOfConsoleInputEvents(handle, count) != 0
+}
+
+func Win32/Console/input/write(handle: UInt64, records: ptr<Win32/Console/InputRecord>, count: UInt32, written: ptr<UInt32>) : Bool {
+    if handle == Win32/Console/Invalid/Handle || records == nil || count == 0 {
+        return false
+    }
+    if written != nil {
+        written[0] = 0
+    }
+    return Win32/Console/WriteConsoleInputW(handle, records, count, written) != 0
+}
+
+func Win32/Console/input/read(handle: UInt64, records: ptr<Win32/Console/InputRecord>, count: UInt32, read/out: ptr<UInt32>) : Bool {
+    if handle == Win32/Console/Invalid/Handle || records == nil || count == 0 {
+        return false
+    }
+    if read/out != nil {
+        read/out[0] = 0
+    }
+    return Win32/Console/ReadConsoleInputW(handle, records, count, read/out) != 0
+}

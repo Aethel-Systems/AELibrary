@@ -1,0 +1,473 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Process - native process objects.
+//
+// Opening a process by id, querying its basic information / image name /
+// command line / times / handle count, duplicating one of its handles and
+// reading or writing its memory are all Nt* calls here; none of them go through
+// kernel32 and none of them need the CRT.
+//
+// ACCESS RIGHTS.  Reads need PROCESS_QUERY_LIMITED_INFORMATION (0x1000) or
+// PROCESS_QUERY_INFORMATION (0x400); memory reads additionally need
+// PROCESS_VM_READ (0x10) and writes PROCESS_VM_WRITE (0x20).  A protected
+// process will refuse even a query: that is STATUS_ACCESS_DENIED, and the
+// helpers return it unchanged rather than pretending the process is gone.
+//
+// NtCreateUserProcess needs an RTL_USER_PROCESS_PARAMETERS block built by
+// RtlCreateProcessParametersEx plus a PS_CREATE_INFO.  This module exposes the
+// raw call and the parameter block it consumes; building the block is a
+// documented caller responsibility because the structure is large and
+// version-dependant.  For an ordinary launch use the higher-level Win32 layer.
+//
+// Child processes are not reaped here: NtWaitForSingleObject (NT/Thread) waits
+// on the process handle and NtQueryInformationProcess reads its exit status.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\Memory
+
+use "../ABI/ntdll.aecb"
+
+// Pseudo handle for the current process (NtCurrentProcess).
+let Nt/Proc/Current/Handle: UInt64 = 0xFFFFFFFFFFFFFFFF
+
+// PROCESSINFOCLASS values not already named by NT/Types.
+let Nt/Proc/Info/Debug/Object/Handle: UInt32 = 30
+let Nt/Proc/Info/Image/Name/Ex: UInt32 = 27
+
+// PROCESS_PRIORITY_CLASS levels.  The value stored in the structure is the
+// Win32 priority-class constant (NORMAL_PRIORITY_CLASS = 0x20 and friends),
+// not a 0..5 ordinal.
+let Nt/Proc/Priority/Idle: UInt32 = 0x40
+let Nt/Proc/Priority/Below/Normal: UInt32 = 0x4000
+let Nt/Proc/Priority/Normal: UInt32 = 0x20
+let Nt/Proc/Priority/Above/Normal: UInt32 = 0x8000
+let Nt/Proc/Priority/High: UInt32 = 0x80
+let Nt/Proc/Priority/Realtime: UInt32 = 0x100
+
+// DUPLICATE_* options for NtDuplicateObject.
+let Nt/Proc/Duplicate/Close/Source: UInt32 = 0x00000001
+let Nt/Proc/Duplicate/Same/Access: UInt32 = 0x00000002
+
+// PROCESS_BASIC_INFORMATION, x64 layout (48 bytes).
+struct Nt/Proc/BasicInformation {
+    exit/status: UInt32
+    pad: UInt32
+    peb: UInt64
+    affinity: UInt64
+    base/priority: Int32
+    pad2: UInt32
+    process/id: UInt64
+    parent/id: UInt64
+}
+
+// KERNEL_USER_TIMES (32 bytes, 100 ns units).
+struct Nt/Proc/Times {
+    create/time: Int64
+    exit/time: Int64
+    kernel/time: Int64
+    user/time: Int64
+}
+
+// PROCESS_PRIORITY_CLASS (2 bytes, padded to 4 in a buffer).
+struct Nt/Proc/PriorityClass {
+    foreground: UInt8
+    priority/class: UInt8
+    pad: UInt16
+}
+
+// Parameter block consumed by Nt/Proc/create/user.  The three pointers are
+// opaque here on purpose: their contents are the RTL process parameters, the
+// PS_CREATE_INFO and an optional PS_ATTRIBUTE_LIST.
+struct Nt/Proc/CreateParameters {
+    process/access: UInt32
+    thread/access: UInt32
+    process/attributes: ptr<Void>
+    thread/attributes: ptr<Void>
+    process/flags: UInt32
+    thread/flags: UInt32
+    parameters: ptr<Void>
+    create/info: ptr<Void>
+    attributes: ptr<Void>
+}
+
+@link(dll: \ntdll, symbol: "NtOpenProcess")
+extern func Nt/Proc/ex/Open(process/out: ptr<UInt64>, desired/access: UInt32,
+                            object/attributes: ptr<Nt/ObjectAttributes>,
+                            client/id: ptr<UInt64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtCreateUserProcess")
+extern func Nt/Proc/ex/CreateUser(process/out: ptr<UInt64>, thread/out: ptr<UInt64>,
+                                  process/access: UInt32, thread/access: UInt32,
+                                  process/attributes: ptr<Nt/ObjectAttributes>,
+                                  thread/attributes: ptr<Nt/ObjectAttributes>,
+                                  process/flags: UInt32, thread/flags: UInt32,
+                                  parameters: ptr<Void>, create/info: ptr<Void>,
+                                  attributes: ptr<Void>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtTerminateProcess")
+extern func Nt/Proc/ex/Terminate(process: UInt64, exit/status: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueryInformationProcess")
+extern func Nt/Proc/ex/Query(process: UInt64, info/class: UInt32, info: ptr<Void>,
+                             length: UInt32, result/length: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSetInformationProcess")
+extern func Nt/Proc/ex/Set(process: UInt64, info/class: UInt32, info: ptr<Void>,
+                           length: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtDuplicateObject")
+extern func Nt/Proc/ex/Duplicate(source/process: UInt64, source/handle: UInt64,
+                                 target/process: UInt64, target/handle/out: ptr<UInt64>,
+                                 desired/access: UInt32, attributes: UInt32,
+                                 options: UInt32) : UInt32
+
+// ---------------------------------------------------------------------------
+// Lifecycle.
+// ---------------------------------------------------------------------------
+
+// Open a process by id.  Access 0x1000 (PROCESS_QUERY_LIMITED_INFORMATION) is
+// enough for every query helper in this module.
+func Nt/Proc/open(id: UInt32, desired/access: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    var client: [2]UInt64
+    var object: Nt/ObjectAttributes
+    var process: UInt64 = 0
+    handle/out[0] = 0
+    if id == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    client[0] = id as UInt64
+    client[1] = 0
+    Nt/ObjectAttributes/init(&object, nil, 0, 0)
+    let status: UInt32 = Nt/Proc/ex/Open(&process, desired/access, &object, &client[0])
+    if Nt/Succeeded(status) {
+        handle/out[0] = process
+    }
+    return status
+}
+
+func Nt/Proc/current/handle() : UInt64 {
+    return Nt/Proc/Current/Handle
+}
+
+func Nt/Proc/current/id() : UInt32 {
+    var info: Nt/Proc/BasicInformation
+    let status: UInt32 = Nt/Proc/basic(Nt/Proc/Current/Handle, &info)
+    if Nt/Failed(status) {
+        return 0
+    }
+    return info\process/id as UInt32
+}
+
+func Nt/Proc/terminate(process: UInt64, exit/status: UInt32) : UInt32 {
+    if process == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    return Nt/Proc/ex/Terminate(process, exit/status)
+}
+
+func Nt/Proc/close(process: UInt64) : Bool {
+    return Nt/Runtime/close(process)
+}
+
+// Raw NtCreateUserProcess.  `parameters` must point at a complete
+// RTL_USER_PROCESS_PARAMETERS block and `create/info` at a PS_CREATE_INFO with
+// Size = 48 (PS_CREATE_INFO_SIZE).  Both handles are returned already opened.
+func Nt/Proc/create/user(block: ptr<Nt/Proc/CreateParameters>, process/out: ptr<UInt64>,
+                         thread/out: ptr<UInt64>) : UInt32 {
+    var process: UInt64 = 0
+    var thread: UInt64 = 0
+    if block == nil || process/out == nil || thread/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    process/out[0] = 0
+    thread/out[0] = 0
+    let status: UInt32 = Nt/Proc/ex/CreateUser(&process, &thread,
+                                                block\process/access, block\thread/access,
+                                                block\process/attributes as ptr<Nt/ObjectAttributes>,
+                                                block\thread/attributes as ptr<Nt/ObjectAttributes>,
+                                                block\process/flags, block\thread/flags,
+                                                block\parameters, block\create/info,
+                                                block\attributes)
+    if Nt/Succeeded(status) {
+        process/out[0] = process
+        thread/out[0] = thread
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Queries.
+// ---------------------------------------------------------------------------
+
+func Nt/Proc/query/info(process: UInt64, info/class: UInt32, buffer: ptr<Void>,
+                        length: UInt32, result/length: ptr<UInt32>) : UInt32 {
+    var result: UInt32 = 0
+    let status: UInt32 = Nt/Proc/ex/Query(process, info/class, buffer, length, &result)
+    if result/length != nil {
+        result/length[0] = result
+    }
+    return status
+}
+
+func Nt/Proc/set/info(process: UInt64, info/class: UInt32, buffer: ptr<Void>,
+                      length: UInt32) : UInt32 {
+    return Nt/Proc/ex/Set(process, info/class, buffer, length)
+}
+
+func Nt/Proc/basic(process: UInt64, out: ptr<Nt/Proc/BasicInformation>) : UInt32 {
+    var info: Nt/Proc/BasicInformation
+    var result: UInt32 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    info\exit/status = 0
+    info\pad = 0
+    info\peb = 0
+    info\affinity = 0
+    info\base/priority = 0
+    info\pad2 = 0
+    info\process/id = 0
+    info\parent/id = 0
+    let status: UInt32 = Nt/Proc/query/info(process, Nt/Process/Info/Basic,
+                                             &info as ptr<Void>, 48, &result)
+    if Nt/Succeeded(status) {
+        out\exit/status = info\exit/status
+        out\pad = info\pad
+        out\peb = info\peb
+        out\affinity = info\affinity
+        out\base/priority = info\base/priority
+        out\pad2 = info\pad2
+        out\process/id = info\process/id
+        out\parent/id = info\parent/id
+    }
+    return status
+}
+
+func Nt/Proc/times(process: UInt64, out: ptr<Nt/Proc/Times>) : UInt32 {
+    var info: Nt/Proc/Times
+    var result: UInt32 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    info\create/time = 0
+    info\exit/time = 0
+    info\kernel/time = 0
+    info\user/time = 0
+    let status: UInt32 = Nt/Proc/query/info(process, Nt/Process/Info/Times,
+                                             &info as ptr<Void>, 32, &result)
+    if Nt/Succeeded(status) {
+        out\create/time = info\create/time
+        out\exit/time = info\exit/time
+        out\kernel/time = info\kernel/time
+        out\user/time = info\user/time
+    }
+    return status
+}
+
+func Nt/Proc/handle/count(process: UInt64, out: ptr<UInt32>) : UInt32 {
+    var count: UInt32 = 0
+    var result: UInt32 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    out[0] = 0
+    let status: UInt32 = Nt/Proc/query/info(process, Nt/Process/Info/Handle/Count,
+                                             &count as ptr<Void>, 4, &result)
+    if Nt/Succeeded(status) {
+        out[0] = count
+    }
+    return status
+}
+
+// PROCESSINFOCLASS ProcessPriorityClass is not queryable on current builds
+// (it answers STATUS_INFO_LENGTH_MISMATCH), so the class is derived from the
+// process base priority, exactly what Win32 GetPriorityClass reports.
+func Nt/Proc/priority/get(process: UInt64, out: ptr<UInt32>) : UInt32 {
+    var info: Nt/Proc/BasicInformation
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    out[0] = 0
+    let status: UInt32 = Nt/Proc/basic(process, &info)
+    if Nt/Failed(status) {
+        return status
+    }
+    if info\base/priority <= 4 {
+        out[0] = Nt/Proc/Priority/Idle
+    } else if info\base/priority <= 6 {
+        out[0] = Nt/Proc/Priority/Below/Normal
+    } else if info\base/priority <= 8 {
+        out[0] = Nt/Proc/Priority/Normal
+    } else if info\base/priority <= 10 {
+        out[0] = Nt/Proc/Priority/Above/Normal
+    } else if info\base/priority <= 13 {
+        out[0] = Nt/Proc/Priority/High
+    } else {
+        out[0] = Nt/Proc/Priority/Realtime
+    }
+    return status
+}
+
+func Nt/Proc/priority/set(process: UInt64, level: UInt32) : UInt32 {
+    var info: Nt/Proc/PriorityClass
+    if level != Nt/Proc/Priority/Idle && level != Nt/Proc/Priority/Below/Normal &&
+       level != Nt/Proc/Priority/Normal && level != Nt/Proc/Priority/Above/Normal &&
+       level != Nt/Proc/Priority/High && level != Nt/Proc/Priority/Realtime {
+        return Nt/Status/Invalid/Parameter
+    }
+    info\foreground = 0
+    info\priority/class = level as UInt8
+    info\pad = 0
+    return Nt/Proc/set/info(process, Nt/Process/Info/Priority, &info as ptr<Void>, 4)
+}
+
+// Read the image name of a process as UTF-8.  Returns
+// STATUS_INFO_LENGTH_MISMATCH when the internal 256-unit scratch is too small
+// (the kernel reports the required size through result/length).
+func Nt/Proc/image/name(process: UInt64, buffer: ptr<UInt8>, capacity: UInt64) : UInt32 {
+    var scratch: [520]UInt8
+    var result: UInt32 = 0
+    var wide: [257]UInt16
+    var index: UInt64 = 0
+    if buffer == nil || capacity == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    buffer[0] = 0
+    var fill: UInt64 = 0
+    while fill < 520 {
+        scratch[fill] = 0
+        fill = fill + 1
+    }
+    let status: UInt32 = Nt/Proc/query/info(process, Nt/Process/Info/Image/Name,
+                                             &scratch[0] as ptr<Void>, 520, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    let name: ptr<Nt/UnicodeString> = &scratch[0] as ptr<Nt/UnicodeString>
+    // A pointer-valued struct field cannot be indexed in place (the compiler
+    // would read the field instead of dereferencing it); copy it out first.
+    let text: ptr<UInt16> = name\buffer
+    var units: UInt64 = (name\length as UInt64) ÷ 2
+    if units > 256 {
+        units = 256
+    }
+    while index < units {
+        wide[index] = text[index]
+        index = index + 1
+    }
+    wide[units] = 0
+    let written: UInt64 = Nt/Text/utf16/to/utf8(&wide[0], buffer, capacity)
+    if written == Nt/Text/Failed {
+        return Nt/Status/Buffer/Too/Small
+    }
+    return status
+}
+
+// Read the command line of a process as UTF-8.
+func Nt/Proc/command/line(process: UInt64, buffer: ptr<UInt8>, capacity: UInt64) : UInt32 {
+    var scratch: [1040]UInt8
+    var result: UInt32 = 0
+    var wide: [513]UInt16
+    var index: UInt64 = 0
+    if buffer == nil || capacity == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    buffer[0] = 0
+    var fill: UInt64 = 0
+    while fill < 1040 {
+        scratch[fill] = 0
+        fill = fill + 1
+    }
+    let status: UInt32 = Nt/Proc/query/info(process, Nt/Process/Info/Command/Line,
+                                             &scratch[0] as ptr<Void>, 1040, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    let line: ptr<Nt/UnicodeString> = &scratch[0] as ptr<Nt/UnicodeString>
+    let text: ptr<UInt16> = line\buffer
+    var units: UInt64 = (line\length as UInt64) ÷ 2
+    if units > 512 {
+        units = 512
+    }
+    while index < units {
+        wide[index] = text[index]
+        index = index + 1
+    }
+    wide[units] = 0
+    let written: UInt64 = Nt/Text/utf16/to/utf8(&wide[0], buffer, capacity)
+    if written == Nt/Text/Failed {
+        return Nt/Status/Buffer/Too/Small
+    }
+    return status
+}
+
+// Read the exit status of a terminated process.  Until it exits this returns the
+// still-running value STATUS_PENDING (0x103).
+func Nt/Proc/exit/status(process: UInt64, out: ptr<UInt32>) : UInt32 {
+    var info: Nt/Proc/BasicInformation
+    let status: UInt32 = Nt/Proc/basic(process, &info)
+    if Nt/Failed(status) {
+        return status
+    }
+    if out != nil {
+        out[0] = info\exit/status
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Memory (cross-process).
+// ---------------------------------------------------------------------------
+
+func Nt/Proc/read(process: UInt64, address: UInt64, buffer: ptr<Void>, size: UInt64,
+                  read/out: ptr<UInt64>) : UInt32 {
+    return Nt/Mem/read/from(process, address, buffer, size, read/out)
+}
+
+func Nt/Proc/write(process: UInt64, address: UInt64, buffer: ptr<Void>, size: UInt64,
+                   written/out: ptr<UInt64>) : UInt32 {
+    return Nt/Mem/write/to(process, address, buffer, size, written/out)
+}
+
+// ---------------------------------------------------------------------------
+// Handles.
+// ---------------------------------------------------------------------------
+
+func Nt/Proc/duplicate(source/process: UInt64, source/handle: UInt64, target/process: UInt64,
+                       target/handle/out: ptr<UInt64>, desired/access: UInt32) : UInt32 {
+    var duplicate: UInt64 = 0
+    var options: UInt32 = 0
+    if target/handle/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    target/handle/out[0] = 0
+    if desired/access == 0 {
+        options = Nt/Proc/Duplicate/Same/Access
+    }
+    let status: UInt32 = Nt/Proc/ex/Duplicate(source/process, source/handle, target/process,
+                                               &duplicate, desired/access, 0, options)
+    if Nt/Succeeded(status) {
+        target/handle/out[0] = duplicate
+    }
+    return status
+}
+
+// Duplicate a handle into the current process and close the source handle.
+func Nt/Proc/duplicate/and/close(source/process: UInt64, source/handle: UInt64,
+                                 target/handle/out: ptr<UInt64>, desired/access: UInt32) : UInt32 {
+    var duplicate: UInt64 = 0
+    if target/handle/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    target/handle/out[0] = 0
+    let status: UInt32 = Nt/Proc/ex/Duplicate(source/process, source/handle,
+                                               Nt/Proc/Current/Handle, &duplicate,
+                                               desired/access, 0,
+                                               Nt/Proc/Duplicate/Close/Source)
+    if Nt/Succeeded(status) {
+        target/handle/out[0] = duplicate
+    }
+    return status
+}

@@ -1,0 +1,335 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/System/Socket - libSystem BSD sockets and resolver.
+//
+// The Aethelium names avoid the POSIX identifiers the compiler strikes on; the
+// `symbol:` field keeps the real libSystem name so the weaver emits the exact
+// Mach-O import.  Every address structure is the byte-exact Darwin layout from
+// <sys/socket.h> / <netdb.h>.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\File
+
+const Darwin/Net/Family/Unix:       Int32 = 1
+const Darwin/Net/Family/Inet:       Int32 = 2
+const Darwin/Net/Family/Inet6:      Int32 = 30
+
+const Darwin/Net/Type/Stream:       Int32 = 1
+const Darwin/Net/Type/Datagram:     Int32 = 2
+const Darwin/Net/Type/Raw:          Int32 = 3
+
+const Darwin/Net/Protocol/Tcp:      Int32 = 6
+const Darwin/Net/Protocol/Udp:      Int32 = 17
+
+const Darwin/Net/Level/Socket:      Int32 = 0xFFFF
+const Darwin/Net/Level/Tcp:         Int32 = 6
+
+const Darwin/Net/Option/Reuse/Address:    Int32 = 0x0004
+const Darwin/Net/Option/Reuse/Port:       Int32 = 0x0200
+const Darwin/Net/Option/Keep/Alive:       Int32 = 0x0008
+const Darwin/Net/Option/Error:            Int32 = 0x1007
+const Darwin/Net/Option/Receive/Buffer:   Int32 = 0x1002
+const Darwin/Net/Option/Send/Buffer:      Int32 = 0x1001
+const Darwin/Net/Option/Tcp/No/Delay:     Int32 = 0x01
+
+const Darwin/Net/Shutdown/Read:     Int32 = 0
+const Darwin/Net/Shutdown/Write:    Int32 = 1
+const Darwin/Net/Shutdown/Both:     Int32 = 2
+
+const Darwin/Net/Address/Any:       UInt32 = 0
+
+const Darwin/Net/Resolve/Passive:         Int32 = 0x0001
+const Darwin/Net/Resolve/Canonical:       Int32 = 0x0002
+const Darwin/Net/Resolve/Numeric/Host:    Int32 = 0x0004
+const Darwin/Net/Resolve/Numeric/Service: Int32 = 0x1000
+
+const Darwin/Net/Resolve/Again:     Int32 = 2
+const Darwin/Net/Resolve/No/Name:   Int32 = 8
+const Darwin/Net/Resolve/System:    Int32 = 11
+
+// BSD msghdr (48 bytes on arm64): msg_namelen is socklen_t with 4 bytes of
+// padding, msg_iovlen is int with 4 bytes of padding, and msg_flags ends the
+// structure.
+@packed
+struct Darwin/Net/MsgHdr {
+    name: ptr<UInt8>            // 0
+    name/length: UInt32         // 8
+    pad/name: UInt32            // 12
+    vectors: ptr<Darwin/Iovec>  // 16
+    vector/count: Int32         // 24
+    pad/vectors: Int32          // 28
+    control: ptr<UInt8>         // 32
+    control/length: UInt32      // 40
+    flags: Int32                // 44
+}
+
+// ---------------------------------------------------------------------------
+// Socket entry points
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: \socket)
+extern func Darwin/Net/Socket(family: Int32, kind: Int32,
+                              protocol/id: Int32) : Int32
+
+@link(dylib: \System, symbol: \socketpair)
+extern func Darwin/Net/Socket/Pair(family: Int32, kind: Int32,
+                                   protocol/id: Int32,
+                                   out/descriptors: ptr<Int32>) : Int32
+
+@link(dylib: \System, symbol: \bind)
+extern func Darwin/Net/Bind(descriptor: Int32,
+                            address: ptr<Darwin/SockAddr>,
+                            length: UInt32) : Int32
+
+@link(dylib: \System, symbol: \listen)
+extern func Darwin/Net/Listen(descriptor: Int32, backlog: Int32) : Int32
+
+@link(dylib: \System, symbol: \accept)
+extern func Darwin/Net/Accept(descriptor: Int32,
+                              address: ptr<Darwin/SockAddr>,
+                              length: ptr<UInt32>) : Int32
+
+@link(dylib: \System, symbol: \connect)
+extern func Darwin/Net/Connect(descriptor: Int32,
+                               address: ptr<Darwin/SockAddr>,
+                               length: UInt32) : Int32
+
+@link(dylib: \System, symbol: \shutdown)
+extern func Darwin/Net/Shutdown(descriptor: Int32, how: Int32) : Int32
+
+@link(dylib: \System, symbol: \send)
+extern func Darwin/Net/Send(descriptor: Int32, buffer: ptr<UInt8>,
+                            count: UInt64, flags: Int32) : Int64
+
+@link(dylib: \System, symbol: \recv)
+extern func Darwin/Net/Receive(descriptor: Int32, buffer: ptr<UInt8>,
+                               count: UInt64, flags: Int32) : Int64
+
+@link(dylib: \System, symbol: \sendto)
+extern func Darwin/Net/Send/To(descriptor: Int32, buffer: ptr<UInt8>,
+                               count: UInt64, flags: Int32,
+                               address: ptr<Darwin/SockAddr>,
+                               length: UInt32) : Int64
+
+@link(dylib: \System, symbol: \recvfrom)
+extern func Darwin/Net/Receive/From(descriptor: Int32, buffer: ptr<UInt8>,
+                                    count: UInt64, flags: Int32,
+                                    address: ptr<Darwin/SockAddr>,
+                                    length: ptr<UInt32>) : Int64
+
+@link(dylib: \System, symbol: \sendmsg)
+extern func Darwin/Net/Send/Message(descriptor: Int32,
+                                    message: ptr<Darwin/Net/MsgHdr>,
+                                    flags: Int32) : Int64
+
+@link(dylib: \System, symbol: \recvmsg)
+extern func Darwin/Net/Receive/Message(descriptor: Int32,
+                                       message: ptr<Darwin/Net/MsgHdr>,
+                                       flags: Int32) : Int64
+
+@link(dylib: \System, symbol: \setsockopt)
+extern func Darwin/Net/Set/Option(descriptor: Int32, level: Int32,
+                                  option: Int32, value: ptr<UInt8>,
+                                  length: UInt32) : Int32
+
+@link(dylib: \System, symbol: \getsockopt)
+extern func Darwin/Net/Get/Option(descriptor: Int32, level: Int32,
+                                  option: Int32, value: ptr<UInt8>,
+                                  length: ptr<UInt32>) : Int32
+
+@link(dylib: \System, symbol: \getpeername)
+extern func Darwin/Net/Peer/Name(descriptor: Int32,
+                                 address: ptr<Darwin/SockAddr>,
+                                 length: ptr<UInt32>) : Int32
+
+@link(dylib: \System, symbol: \getsockname)
+extern func Darwin/Net/Local/Name(descriptor: Int32,
+                                  address: ptr<Darwin/SockAddr>,
+                                  length: ptr<UInt32>) : Int32
+
+// ---------------------------------------------------------------------------
+// Name resolution and address text
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: \getaddrinfo)
+extern func Darwin/Net/Addr/Info(host: ptr<UInt8>, service: ptr<UInt8>,
+                                 hints: ptr<Darwin/AddrInfo>,
+                                 out/result: ptr<ptr<Darwin/AddrInfo>>) : Int32
+
+@link(dylib: \System, symbol: \freeaddrinfo)
+extern func Darwin/Net/Addr/Info/Free(info: ptr<Darwin/AddrInfo>) : Void
+
+@link(dylib: \System, symbol: "gai_strerror")
+extern func Darwin/Net/Addr/Info/Error(code: Int32) : ptr<UInt8>
+
+@link(dylib: \System, symbol: "inet_pton")
+extern func Darwin/Net/Inet/Pton(family: Int32, text: ptr<UInt8>,
+                                 out/address: ptr<UInt8>) : Int32
+
+@link(dylib: \System, symbol: "inet_ntop")
+extern func Darwin/Net/Inet/Ntop(family: Int32, address: ptr<UInt8>,
+                                 buffer: ptr<UInt8>,
+                                 capacity: UInt32) : ptr<UInt8>
+
+// ---------------------------------------------------------------------------
+// Byte order (implemented locally: htons & friends are macros in C, and a
+// shift/or sequence is cheaper than a call)
+// ---------------------------------------------------------------------------
+
+func Darwin/Net/Swap/Short(value: UInt16) : UInt16 {
+    let wide: UInt32 = cast<UInt32>(value)
+    let swapped: UInt32 = ((wide << 8) | (wide >> 8)) & 0xFFFF
+    return cast<UInt16>(swapped)
+}
+
+func Darwin/Net/Swap/Long(value: UInt32) : UInt32 {
+    let low: UInt32 = ((value & 0x000000FF) << 24) | ((value & 0x0000FF00) << 8)
+    let high: UInt32 = ((value >> 8) & 0x0000FF00) | ((value >> 24) & 0x000000FF)
+    return low | high
+}
+
+func Darwin/Net/Host/To/Network/Short(value: UInt16) : UInt16 {
+    return Darwin/Net/Swap/Short(value)
+}
+
+func Darwin/Net/Network/To/Host/Short(value: UInt16) : UInt16 {
+    return Darwin/Net/Swap/Short(value)
+}
+
+func Darwin/Net/Host/To/Network/Long(value: UInt32) : UInt32 {
+    return Darwin/Net/Swap/Long(value)
+}
+
+func Darwin/Net/Network/To/Host/Long(value: UInt32) : UInt32 {
+    return Darwin/Net/Swap/Long(value)
+}
+
+// ---------------------------------------------------------------------------
+// High-level helpers
+// ---------------------------------------------------------------------------
+
+func Darwin/Net/socket(family: Int32, kind: Int32, protocol/id: Int32) : Int32 {
+    return Darwin/Net/Socket(family, kind, protocol/id)
+}
+
+func Darwin/Net/bind(descriptor: Int32, address: ptr<Darwin/SockAddr>,
+                     length: UInt32) : Int32 {
+    return Darwin/Net/Bind(descriptor, address, length)
+}
+
+func Darwin/Net/listen(descriptor: Int32, backlog: Int32) : Int32 {
+    return Darwin/Net/Listen(descriptor, backlog)
+}
+
+func Darwin/Net/accept(descriptor: Int32, address: ptr<Darwin/SockAddr>,
+                       length: ptr<UInt32>) : Int32 {
+    return Darwin/Net/Accept(descriptor, address, length)
+}
+
+func Darwin/Net/connect(descriptor: Int32, address: ptr<Darwin/SockAddr>,
+                        length: UInt32) : Int32 {
+    return Darwin/Net/Connect(descriptor, address, length)
+}
+
+func Darwin/Net/send(descriptor: Int32, buffer: ptr<UInt8>, count: UInt64,
+                     flags: Int32) : Int64 {
+    return Darwin/Net/Send(descriptor, buffer, count, flags)
+}
+
+func Darwin/Net/recv(descriptor: Int32, buffer: ptr<UInt8>, count: UInt64,
+                     flags: Int32) : Int64 {
+    return Darwin/Net/Receive(descriptor, buffer, count, flags)
+}
+
+func Darwin/Net/set(descriptor: Int32, level: Int32, option: Int32,
+                    value: ptr<UInt8>, length: UInt32) : Int32 {
+    return Darwin/Net/Set/Option(descriptor, level, option, value, length)
+}
+
+func Darwin/Net/close(descriptor: Int32) : Int32 {
+    return Darwin/File/Close(descriptor)
+}
+
+func Darwin/Net/shutdown(descriptor: Int32, how: Int32) : Int32 {
+    return Darwin/Net/Shutdown(descriptor, how)
+}
+
+func Darwin/Net/nonblocking(descriptor: Int32, enabled: Bool) : Int32 {
+    let flags: Int32 = Darwin/File/Control(descriptor,
+                                           Darwin/File/Control/Get/Flags, 0)
+    if flags < 0 {
+        return -1
+    }
+    var wanted: Int32 = flags
+    if enabled {
+        wanted = flags | Darwin/File/No/Block/Flag
+    } else {
+        wanted = flags - (flags & Darwin/File/No/Block/Flag)
+    }
+    return Darwin/File/Control(descriptor, Darwin/File/Control/Set/Flags,
+                               cast<Int64>(wanted))
+}
+
+func Darwin/Net/resolve(host: ptr<UInt8>, service: ptr<UInt8>,
+                        out/result: ptr<ptr<Darwin/AddrInfo>>) : Int32 {
+    var hints: Darwin/AddrInfo
+    let base: ptr<UInt8> = cast<ptr<UInt8>>(&hints)
+    var index: UInt64 = 0
+    while index < 48 {
+        base[index] = 0
+        index = index + 1
+    }
+    hints\family = Darwin/Net/Family/Inet
+    hints\socket/type = Darwin/Net/Type/Stream
+    var found: ptr<Darwin/AddrInfo> = nil
+    let code: Int32 = Darwin/Net/Addr/Info(host, service, &hints, &found)
+    out/result[0] = found
+    return code
+}
+
+func Darwin/Net/In/Set(address: ptr<Darwin/SockAddr/In>, host: ptr<UInt8>,
+                       port: UInt16) : Bool {
+    address\length = 16
+    address\family = cast<UInt8>(Darwin/Net/Family/Inet)
+    address\port = Darwin/Net/Host/To/Network/Short(port)
+    var index: Int32 = 0
+    while index < 8 {
+        address\zero[index] = 0
+        index = index + 1
+    }
+    let target: ptr<UInt8> = cast<ptr<UInt8>>(&address\address)
+    return Darwin/Net/Inet/Pton(Darwin/Net/Family/Inet, host, target) == 1
+}
+
+func Darwin/Net/In6/Set(address: ptr<Darwin/SockAddr/In6>, host: ptr<UInt8>,
+                         port: UInt16) : Bool {
+    address\length = 28
+    address\family = cast<UInt8>(Darwin/Net/Family/Inet6)
+    address\port = Darwin/Net/Host/To/Network/Short(port)
+    address\flow = 0
+    address\scope = 0
+    let target: ptr<UInt8> = cast<ptr<UInt8>>(&address\address)
+    return Darwin/Net/Inet/Pton(Darwin/Net/Family/Inet6, host, target) == 1
+}
+
+func Darwin/Net/In/Port(address: ptr<Darwin/SockAddr/In>) : UInt16 {
+    return Darwin/Net/Network/To/Host/Short(address\port)
+}
+
+func Darwin/Net/In/Address/Text(address: ptr<Darwin/SockAddr/In>,
+                                buffer: ptr<UInt8>,
+                                capacity: UInt64) : ptr<UInt8> {
+    let source: ptr<UInt8> = cast<ptr<UInt8>>(&address\address)
+    return Darwin/Net/Inet/Ntop(Darwin/Net/Family/Inet, source, buffer,
+                                cast<UInt32>(capacity))
+}
+
+func Darwin/Net/Local/Port(descriptor: Int32) : UInt16 {
+    var address: Darwin/SockAddr/In
+    var length: UInt32 = 16
+    let target: ptr<Darwin/SockAddr> = cast<ptr<Darwin/SockAddr>>(&address)
+    if Darwin/Net/Local/Name(descriptor, target, &length) != 0 {
+        return 0
+    }
+    return Darwin/Net/In/Port(&address)
+}

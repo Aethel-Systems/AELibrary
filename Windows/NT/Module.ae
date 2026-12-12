@@ -1,0 +1,185 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Module - the hybrid escape hatch.
+//
+// Everything else in NT/* is a direct ntdll import bound at link time.  That is
+// the right default: the import table states exactly which cold API the image
+// needs and the loader resolves it before the first instruction runs.  Two
+// situations need something else:
+//
+//   * the API lives in a DLL the image does not import (a vendor driver DLL, a
+//     version-specific export, a private ntdll export);
+//   * the DLL must be chosen at run time.
+//
+// LdrLoadDll / LdrGetDllHandle / LdrGetProcedureAddress are the loader's own
+// primitives for exactly that.  They are also what LoadLibrary/GetProcAddress
+// are built from, so using them keeps the library CRT-free and Win32-free.
+//
+// The returned handle is a loader handle owned by the process: closing it with
+// LdrUnloadDll drops the reference Nt/Module/load took.  Resolving a symbol
+// never takes a reference, so the address stays valid only while some load
+// reference exists.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+
+use "../ABI/ntdll.aecb"
+
+// ANSI_STRING (x64): USHORT Length, USHORT MaximumLength, PCHAR Buffer.
+@packed
+struct Nt/Module/AnsiString {
+    length: UInt16
+    maximum/length: UInt16
+    pad: UInt32
+    buffer: ptr<UInt8>
+}
+
+@link(dll: \ntdll, symbol: "LdrLoadDll")
+extern func Nt/Module/ex/LoadDll(search/path: ptr<UInt16>, characteristics: ptr<UInt32>,
+                                 name: ptr<Nt/UnicodeString>,
+                                 handle/out: ptr<UInt64>) : UInt32
+
+@link(dll: \ntdll, symbol: "LdrGetDllHandle")
+extern func Nt/Module/ex/GetDllHandle(search/path: ptr<UInt16>, characteristics: ptr<UInt32>,
+                                      name: ptr<Nt/UnicodeString>,
+                                      handle/out: ptr<UInt64>) : UInt32
+
+@link(dll: \ntdll, symbol: "LdrGetProcedureAddress")
+extern func Nt/Module/ex/GetProcedureAddress(module: UInt64, name: ptr<Nt/Module/AnsiString>,
+                                             ordinal: UInt32,
+                                             address/out: ptr<UInt64>) : UInt32
+
+@link(dll: \ntdll, symbol: "LdrUnloadDll")
+extern func Nt/Module/ex/UnloadDll(module: UInt64) : UInt32
+
+@link(dll: \ntdll, symbol: "RtlInitAnsiString")
+extern func Nt/Module/ex/InitAnsiString(target: ptr<Nt/Module/AnsiString>,
+                                        source: ptr<UInt8>) : Void
+
+// ---------------------------------------------------------------------------
+// Module handles.
+// ---------------------------------------------------------------------------
+
+// Build a UNICODE_STRING over an ASCII module name.  Returns the unit count or
+// Nt/Text/Failed.
+func Nt/Module/wide(name: ptr<UInt8>, storage: ptr<UInt16>, capacity: UInt64,
+                    target: ptr<Nt/UnicodeString>) : UInt64 {
+    if name == nil || name[0] == 0 {
+        return Nt/Text/Failed
+    }
+    let units: UInt64 = Nt/Text/ascii/to/utf16(name, storage, capacity)
+    if units == Nt/Text/Failed {
+        return Nt/Text/Failed
+    }
+    Nt/UnicodeString/set(target, storage, units as UInt32)
+    return units
+}
+
+// Load (or reference) a module.  `name` is the file name, for example
+// `ntdll.dll` or `advapi32.dll`; the loader searches its normal path.
+func Nt/Module/load(name: ptr<UInt8>, handle/out: ptr<UInt64>) : UInt32 {
+    var storage: [256]UInt16
+    var module/name: Nt/UnicodeString
+    var handle: UInt64 = 0
+    if handle/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    handle/out[0] = 0
+    let units: UInt64 = Nt/Module/wide(name, &storage[0], 256, &module/name)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    let status: UInt32 = Nt/Module/ex/LoadDll(nil, nil, &module/name, &handle)
+    if Nt/Succeeded(status) {
+        handle/out[0] = handle
+    }
+    return status
+}
+
+// Find an already loaded module without taking a new reference.
+func Nt/Module/handle(name: ptr<UInt8>, out: ptr<UInt64>) : UInt32 {
+    var storage: [256]UInt16
+    var module/name: Nt/UnicodeString
+    var handle: UInt64 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    out[0] = 0
+    let units: UInt64 = Nt/Module/wide(name, &storage[0], 256, &module/name)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    let status: UInt32 = Nt/Module/ex/GetDllHandle(nil, nil, &module/name, &handle)
+    if Nt/Succeeded(status) {
+        out[0] = handle
+    }
+    return status
+}
+
+func Nt/Module/unload(handle: UInt64) : UInt32 {
+    if handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    return Nt/Module/ex/UnloadDll(handle)
+}
+
+// ---------------------------------------------------------------------------
+// Symbols.
+// ---------------------------------------------------------------------------
+
+// Resolve an exported symbol name to its address.
+func Nt/Module/symbol(handle: UInt64, name: ptr<UInt8>, address/out: ptr<UInt64>) : UInt32 {
+    var ansi: Nt/Module/AnsiString
+    var address: UInt64 = 0
+    if handle == 0 || name == nil || name[0] == 0 || address/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    address/out[0] = 0
+    ansi\length = 0
+    ansi\maximum/length = 0
+    ansi\pad = 0
+    ansi\buffer = nil
+    Nt/Module/ex/InitAnsiString(&ansi, name)
+    let status: UInt32 = Nt/Module/ex/GetProcedureAddress(handle, &ansi, 0, &address)
+    if Nt/Succeeded(status) {
+        address/out[0] = address
+    }
+    return status
+}
+
+// Resolve an export by ordinal.
+func Nt/Module/symbol/ordinal(handle: UInt64, ordinal: UInt32, address/out: ptr<UInt64>) : UInt32 {
+    var address: UInt64 = 0
+    if handle == 0 || ordinal == 0 || address/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    address/out[0] = 0
+    let status: UInt32 = Nt/Module/ex/GetProcedureAddress(handle, nil, ordinal, &address)
+    if Nt/Succeeded(status) {
+        address/out[0] = address
+    }
+    return status
+}
+
+// Load a module if needed and return one symbol from it in a single step.
+func Nt/Module/lookup(module: ptr<UInt8>, name: ptr<UInt8>, address/out: ptr<UInt64>,
+                      handle/out: ptr<UInt64>) : UInt32 {
+    var handle: UInt64 = 0
+    let load/status: UInt32 = Nt/Module/load(module, &handle)
+    if Nt/Failed(load/status) {
+        return load/status
+    }
+    let status: UInt32 = Nt/Module/symbol(handle, name, address/out)
+    if handle/out != nil {
+        if Nt/Succeeded(status) {
+            handle/out[0] = handle
+        } else {
+            handle/out[0] = 0
+        }
+    }
+    if Nt/Failed(status) {
+        Nt/Module/ex/UnloadDll(handle)
+    }
+    return status
+}

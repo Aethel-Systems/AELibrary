@@ -1,0 +1,390 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Pipe - named pipes through NPFS.
+//
+// The server side is NtCreateNamedPipeFile, the client side is an ordinary
+// NtCreateFile on the same object name, and cross-process traffic is
+// NtReadFile/NtWriteFile on the resulting file objects.  There is no Win32
+// CreateNamedPipe/ConnectNamedPipe in between.
+//
+// NAMING.  NPFS lives at `\Device\NamedPipe\`; the object manager exposes it as
+// the symbolic link `\??\pipe\`.  A pipe name therefore has to be a fully
+// qualified object path:
+//
+//     \??\pipe\MyPipe          <- what this module sends to the kernel
+//     \\.\pipe\MyPipe          <- the Win32 spelling, accepted here too
+//     \Device\NamedPipe\MyPipe <- the raw device spelling, accepted too
+//
+// Nt/Pipe/name/normalize converts any of the three into the first form.
+//
+// DEFAULT TIMEOUT.  NtCreateNamedPipeFile rejects a NULL DefaultTimeout with
+// STATUS_INVALID_PARAMETER on current builds, and it treats a non-negative
+// value the same way; only a *negative* (relative) LARGE_INTEGER is accepted.
+// Nt/Pipe/create/name therefore converts its millisecond argument to a
+// negative 100 ns interval and substitutes a 10 s default for 0.
+//
+// CONNECTION.  A freshly created server instance is already listening: opening
+// the name from a client completes the connection.  FSCTL_PIPE_LISTEN (what
+// ConnectNamedPipe sends) blocks until a client arrives and is exposed as
+// Nt/Pipe/connect for a server that wants to wait explicitly.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\Device
+
+use "../ABI/ntdll.aecb"
+
+// Pipe types.
+let Nt/Pipe/Type/Byte/Stream: UInt32 = 0
+let Nt/Pipe/Type/Message: UInt32 = 1
+
+// Read modes.
+let Nt/Pipe/Mode/Byte/Stream: UInt32 = 0
+let Nt/Pipe/Mode/Message: UInt32 = 1
+
+// Completion modes.
+let Nt/Pipe/Completion/Queue: UInt32 = 0
+let Nt/Pipe/Completion/Complete: UInt32 = 1
+
+// Unlimited instances.
+let Nt/Pipe/Instances/Unlimited: UInt32 = 0xFFFFFFFF
+
+// Pipe access mask (duplex, synchronous).
+let Nt/Pipe/Access/Duplex: UInt32 = 0x0012019F
+let Nt/Pipe/Access/Inbound: UInt32 = 0x00120089
+let Nt/Pipe/Access/Outbound: UInt32 = 0x00120116
+
+// NPFS statuses that describe the connection state.
+//   STATUS_PIPE_CONNECTED     the instance already has a client (LISTEN on it)
+//   STATUS_PIPE_NOT_CONNECTED the peer has gone away
+let Nt/Pipe/Status/Connected: UInt32 = 0xC00000B2
+let Nt/Pipe/Status/Not/Connected: UInt32 = 0xC00000AF
+
+// FSCTL codes for NPFS.  CTL_CODE(DeviceType, Function, Method, Access) packs
+// the function number at bits 2..13, so the stride between the NPFS codes is 4,
+// not 1 (0x00110002 would be function 0 with a bogus method and is rejected
+// with STATUS_NOT_SUPPORTED).
+let Nt/Pipe/Fsctl/Assign/Event: UInt32 = 0x00110000
+let Nt/Pipe/Fsctl/Disconnect: UInt32 = 0x00110004
+let Nt/Pipe/Fsctl/Listen: UInt32 = 0x00110008
+let Nt/Pipe/Fsctl/Peek: UInt32 = 0x0011400C
+let Nt/Pipe/Fsctl/Transceive: UInt32 = 0x00110013
+let Nt/Pipe/Fsctl/Wait: UInt32 = 0x00110014
+let Nt/Pipe/Fsctl/Impersonate: UInt32 = 0x00110018
+
+// Default server-side timeout used when the caller passes 0 (10 seconds).
+let Nt/Pipe/Default/Timeout: UInt32 = 10000
+
+@link(dll: \ntdll, symbol: "NtCreateNamedPipeFile")
+extern func Nt/Pipe/ex/Create(pipe/out: ptr<UInt64>, desired/access: UInt32,
+                              object/attributes: ptr<Nt/ObjectAttributes>,
+                              io/status: ptr<Nt/IoStatusBlock>, share/access: UInt32,
+                              create/disposition: UInt32, create/options: UInt32,
+                              pipe/type: UInt32, read/mode: UInt32, completion/mode: UInt32,
+                              maximum/instances: UInt32, in/size: UInt32, out/size: UInt32,
+                              default/timeout: ptr<Int64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtCreateFile")
+extern func Nt/Pipe/ex/OpenFile(file/out: ptr<UInt64>, desired/access: UInt32,
+                                object/attributes: ptr<Nt/ObjectAttributes>,
+                                io/status: ptr<Nt/IoStatusBlock>,
+                                allocation/size: ptr<Int64>, file/attributes: UInt32,
+                                share/access: UInt32, create/disposition: UInt32,
+                                create/options: UInt32, ea/buffer: ptr<Void>,
+                                ea/length: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtFsControlFile")
+extern func Nt/Pipe/ex/Fsctl(pipe/handle: UInt64, event: UInt64, apc: UInt64,
+                             apc/context: ptr<Void>, io/status: ptr<Nt/IoStatusBlock>,
+                             code: UInt32, in/buffer: ptr<Void>, in/length: UInt32,
+                             out/buffer: ptr<Void>, out/length: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtReadFile")
+extern func Nt/Pipe/ex/Read(file: UInt64, event: UInt64, apc: UInt64,
+                            apc/context: ptr<Void>, io/status: ptr<Nt/IoStatusBlock>,
+                            buffer: ptr<Void>, length: UInt32, offset: ptr<Int64>,
+                            key: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtWriteFile")
+extern func Nt/Pipe/ex/Write(file: UInt64, event: UInt64, apc: UInt64,
+                             apc/context: ptr<Void>, io/status: ptr<Nt/IoStatusBlock>,
+                             buffer: ptr<Void>, length: UInt32, offset: ptr<Int64>,
+                             key: ptr<UInt32>) : UInt32
+
+// ---------------------------------------------------------------------------
+// Names.
+// ---------------------------------------------------------------------------
+
+// True when the name starts with one of the three object prefixes.
+// Compared byte by byte because a `\\` sequence cannot appear in an
+// Aethelium string literal (backslash escapes are rejected by the lexer).
+func Nt/Pipe/name/prefixed(name: ptr<UInt8>) : UInt32 {
+    if name[0] != 92 {
+        return 0
+    }
+    if name[1] == 63 && name[2] == 63 && name[3] == 92 {
+        return 1
+    }
+    if name[1] == 92 && name[2] == 46 && name[3] == 92 {
+        return 2
+    }
+    if name[1] == 68 && name[2] == 101 && name[3] == 118 && name[4] == 105 &&
+       name[5] == 99 && name[6] == 101 && name[7] == 92 {
+        return 3
+    }
+    return 0
+}
+
+// Rewrite a pipe name into the fully qualified `\??\pipe\...` object path.
+// Returns the unit count, or Nt/Text/Failed.
+func Nt/Pipe/name/normalize(name: ptr<UInt8>, target: ptr<UInt16>, capacity: UInt64) : UInt64 {
+    var units: UInt64 = 0
+    if name == nil || name[0] == 0 {
+        return Nt/Text/Failed
+    }
+    let form: UInt32 = Nt/Pipe/name/prefixed(name)
+    if form == 2 {
+        // `\\.\pipe\x` -> `\??\pipe\x`: same four-character prefix.
+        target[0] = 92
+        target[1] = 63
+        target[2] = 63
+        target[3] = 92
+        var index: UInt64 = 4
+        while name[index] != 0 {
+            if index + 1 >= capacity {
+                return Nt/Text/Failed
+            }
+            target[index] = name[index] as UInt16
+            index = index + 1
+        }
+        target[index] = 0
+        return index
+    }
+    if form == 1 || form == 3 {
+        while name[units] != 0 {
+            if units + 1 >= capacity {
+                return Nt/Text/Failed
+            }
+            target[units] = name[units] as UInt16
+            units = units + 1
+        }
+        target[units] = 0
+        return units
+    }
+    let prefix/bytes: ptr<UInt8> = cast<ptr<UInt8>>("\??\pipe\")
+    var index: UInt64 = 0
+    while index < 9 {
+        target[index] = prefix/bytes[index] as UInt16
+        index = index + 1
+    }
+    while name[index - 9] != 0 {
+        if index + 1 >= capacity {
+            return Nt/Text/Failed
+        }
+        target[index] = name[index - 9] as UInt16
+        index = index + 1
+    }
+    target[index] = 0
+    return index
+}
+
+// Append one decimal number to `buffer` at `offset`, without a NUL.
+func Nt/Pipe/name/decimal(value: UInt32, buffer: ptr<UInt8>, offset: UInt64) : UInt64 {
+    var digits: [16]UInt8
+    var count: UInt64 = 0
+    var work: UInt32 = value
+    var position: UInt64 = offset
+    if work == 0 {
+        buffer[position] = 48
+        return position + 1
+    }
+    while work > 0 {
+        digits[count] = (48 + (work % 10)) as UInt8
+        work = work ÷ 10
+        count = count + 1
+    }
+    while count > 0 {
+        count = count - 1
+        buffer[position] = digits[count]
+        position = position + 1
+    }
+    return position
+}
+
+// Build the canonical name of a per-process pipe: `\??\pipe\Ael<id>`.
+// Returns the written length or Nt/Text/Failed when it does not fit.
+func Nt/Pipe/name(process/id: UInt32, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    let prefix: ptr<UInt8> = cast<ptr<UInt8>>("\??\pipe\Ael")
+    var index: UInt64 = 0
+    if buffer == nil || capacity < 16 {
+        return Nt/Text/Failed
+    }
+    while prefix[index] != 0 {
+        buffer[index] = prefix[index]
+        index = index + 1
+    }
+    index = Nt/Pipe/name/decimal(process/id, buffer, index)
+    buffer[index] = 0
+    return index
+}
+
+// ---------------------------------------------------------------------------
+// Server side.
+// ---------------------------------------------------------------------------
+
+// Create the first (or a further) instance of `name`.
+//   open/mode   desired access mask, for example Nt/Pipe/Access/Duplex
+//   pipe/mode   Nt/Pipe/Type/Byte/Stream or Nt/Pipe/Type/Message
+//   timeout     default instance timeout in milliseconds (0 = 10 s)
+// The instance is created already listening, so a client may connect at once.
+func Nt/Pipe/create/name(pipe/out: ptr<UInt64>, name: ptr<UInt8>, open/mode: UInt32,
+                         pipe/mode: UInt32, max/instances: UInt32, in/size: UInt32,
+                         out/size: UInt32, timeout: UInt32) : UInt32 {
+    var storage: [512]UInt16
+    var path: Nt/UnicodeString
+    var object: Nt/ObjectAttributes
+    var io/status: Nt/IoStatusBlock
+    var handle: UInt64 = 0
+    var millis: UInt32 = timeout
+    pipe/out[0] = 0
+    if name == nil || name[0] == 0 || max/instances == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    if in/size == 0 || out/size == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    let units: UInt64 = Nt/Pipe/name/normalize(name, &storage[0], 512)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    Nt/UnicodeString/set(&path, &storage[0], units as UInt32)
+    Nt/ObjectAttributes/init(&object, &path, Nt/Object/Case/Insensitive, 0)
+    Nt/IoStatusBlock/clear(&io/status)
+    if millis == 0 {
+        millis = Nt/Pipe/Default/Timeout
+    }
+    // Only a negative (relative) default timeout is accepted by the kernel.
+    var interval: Int64 = 0 - ((millis as Int64) * 10000)
+    let status: UInt32 = Nt/Pipe/ex/Create(&handle, open/mode, &object, &io/status,
+                                            Nt/Share/Read | Nt/Share/Write, Nt/Disposition/Open/If,
+                                            Nt/File/Option/Sync/Non/Alert, pipe/mode,
+                                            Nt/Pipe/Mode/Byte/Stream,
+                                            Nt/Pipe/Completion/Queue, max/instances,
+                                            in/size, out/size, &interval)
+    if Nt/Succeeded(status) {
+        pipe/out[0] = handle
+    }
+    return status
+}
+
+// Block until a client connects to this instance (FSCTL_PIPE_LISTEN).
+func Nt/Pipe/connect(pipe/handle: UInt64) : UInt32 {
+    var io/status: Nt/IoStatusBlock
+    if pipe/handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    Nt/IoStatusBlock/clear(&io/status)
+    return Nt/Pipe/ex/Fsctl(pipe/handle, 0, 0, nil, &io/status, Nt/Pipe/Fsctl/Listen,
+                            nil, 0, nil, 0)
+}
+
+// Wait for a client and hand the connected instance back through `client/out`.
+// NPFS connects the client to the *same* instance handle, so the handle is not
+// duplicated: the caller keeps owning it.
+func Nt/Pipe/accept(pipe/handle: UInt64, client/out: ptr<UInt64>) : UInt32 {
+    if client/out != nil {
+        client/out[0] = 0
+    }
+    let status: UInt32 = Nt/Pipe/connect(pipe/handle)
+    if Nt/Succeeded(status) && client/out != nil {
+        client/out[0] = pipe/handle
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Client side.
+// ---------------------------------------------------------------------------
+
+// Open the client end of `name`.  A synchronous handle (the default) makes
+// NtReadFile/NtWriteFile block; pass `synchronous` false for overlapped I/O
+// that can be bound to a completion port.
+func Nt/Pipe/client/open/ex(name: ptr<UInt8>, desired/access: UInt32, synchronous: Bool,
+                            pipe/out: ptr<UInt64>) : UInt32 {
+    var storage: [512]UInt16
+    var path: Nt/UnicodeString
+    var object: Nt/ObjectAttributes
+    var io/status: Nt/IoStatusBlock
+    var handle: UInt64 = 0
+    var options: UInt32 = 0
+    pipe/out[0] = 0
+    if name == nil || name[0] == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    if synchronous {
+        options = Nt/File/Option/Sync/Non/Alert
+    }
+    let units: UInt64 = Nt/Pipe/name/normalize(name, &storage[0], 512)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    Nt/UnicodeString/set(&path, &storage[0], units as UInt32)
+    Nt/ObjectAttributes/init(&object, &path, Nt/Object/Case/Insensitive, 0)
+    Nt/IoStatusBlock/clear(&io/status)
+    let status: UInt32 = Nt/Pipe/ex/OpenFile(&handle, desired/access, &object, &io/status,
+                                              nil, 0, Nt/Share/All, Nt/Disposition/Open,
+                                              options, nil, 0)
+    if Nt/Succeeded(status) {
+        pipe/out[0] = handle
+    }
+    return status
+}
+
+func Nt/Pipe/client/open(name: ptr<UInt8>, desired/access: UInt32, pipe/out: ptr<UInt64>) : UInt32 {
+    return Nt/Pipe/client/open/ex(name, desired/access, true, pipe/out)
+}
+
+// ---------------------------------------------------------------------------
+// Transfer.
+// ---------------------------------------------------------------------------
+
+func Nt/Pipe/read(pipe/handle: UInt64, buffer: ptr<Void>, length: UInt32, bytes/out: ptr<UInt64>) : UInt32 {
+    var io/status: Nt/IoStatusBlock
+    if pipe/handle == 0 || buffer == nil || length == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    Nt/IoStatusBlock/clear(&io/status)
+    let status: UInt32 = Nt/Pipe/ex/Read(pipe/handle, 0, 0, nil, &io/status, buffer, length, nil, nil)
+    if bytes/out != nil {
+        bytes/out[0] = io/status\information
+    }
+    return status
+}
+
+func Nt/Pipe/write(pipe/handle: UInt64, buffer: ptr<Void>, length: UInt32, bytes/out: ptr<UInt64>) : UInt32 {
+    var io/status: Nt/IoStatusBlock
+    if pipe/handle == 0 || buffer == nil || length == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    Nt/IoStatusBlock/clear(&io/status)
+    let status: UInt32 = Nt/Pipe/ex/Write(pipe/handle, 0, 0, nil, &io/status, buffer, length, nil, nil)
+    if bytes/out != nil {
+        bytes/out[0] = io/status\information
+    }
+    return status
+}
+
+func Nt/Pipe/disconnect(pipe/handle: UInt64) : UInt32 {
+    var io/status: Nt/IoStatusBlock
+    if pipe/handle == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    Nt/IoStatusBlock/clear(&io/status)
+    return Nt/Pipe/ex/Fsctl(pipe/handle, 0, 0, nil, &io/status, Nt/Pipe/Fsctl/Disconnect,
+                            nil, 0, nil, 0)
+}
+
+func Nt/Pipe/close(pipe/handle: UInt64) : Bool {
+    return Nt/Runtime/close(pipe/handle)
+}

@@ -1,0 +1,89 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Runtime - the irreducible ntdll surface.
+//
+// Only primitives that every other NT module needs live here: handle close,
+// status translation, version, wall clock, relative delay and the RTL path
+// converter.  All imports are real PE IAT entries (see Windows/ABI/ntdll.aecb).
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+
+use "../ABI/ntdll.aecb"
+
+@link(dll: \ntdll, symbol: "NtClose")
+extern func Nt/Close(handle: UInt64) : UInt32
+
+@link(dll: \ntdll, symbol: "NtDelayExecution")
+extern func Nt/DelayExecution(alertable: UInt8, interval: ptr<Int64>) : UInt32
+
+@link(dll: \ntdll, symbol: "RtlGetVersion")
+extern func Rtl/GetVersion(info: ptr<Nt/OsVersionInfo>) : UInt32
+
+@link(dll: \ntdll, symbol: "RtlNtStatusToDosError")
+extern func Rtl/NtStatusToDosError(status: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQuerySystemTime")
+extern func Nt/QuerySystemTime(now: ptr<Int64>) : UInt32
+
+@link(dll: \ntdll, symbol: "RtlFreeUnicodeString")
+extern func Rtl/FreeUnicodeString(target: ptr<Nt/UnicodeString>) : Void
+
+@link(dll: \ntdll, symbol: "RtlDosPathNameToNtPathName_U")
+extern func Rtl/DosPathToNtPath(dos: ptr<UInt16>, nt: ptr<Nt/UnicodeString>, part: ptr<ptr<UInt16>>, reserved: UInt64) : UInt8
+
+@link(dll: \ntdll, symbol: "RtlInitUnicodeString")
+extern func Rtl/InitUnicodeString(target: ptr<Nt/UnicodeString>, source: ptr<UInt16>) : Void
+
+func Nt/Runtime/close(handle: UInt64) : Bool {
+    if handle == 0 {
+        return true
+    }
+    return Nt/Succeeded(Nt/Close(handle))
+}
+
+// Relative sleep in milliseconds.  NT measures intervals in 100 ns units and a
+// negative value means "relative".
+func Nt/Runtime/delay(milliseconds: UInt64) : Bool {
+    if milliseconds == 0 {
+        return true
+    }
+    var interval: Int64 = 0 - ((milliseconds * 10000) as Int64)
+    return Nt/Succeeded(Nt/DelayExecution(0, &interval))
+}
+
+func Nt/Runtime/sleep/forever() : Void {
+    var interval: Int64 = 0
+    Nt/DelayExecution(0, &interval)
+}
+
+func Nt/Runtime/version(info: ptr<Nt/OsVersionInfo>) : Bool {
+    info\size = 276
+    info\major = 0
+    info\minor = 0
+    info\build = 0
+    info\platform = 0
+    info\service/pack[0] = 0
+    return Nt/Succeeded(Rtl/GetVersion(info))
+}
+
+func Nt/Runtime/status/to/win32(status: UInt32) : UInt32 {
+    return Rtl/NtStatusToDosError(status)
+}
+
+func Nt/Runtime/system/time(now: ptr<Int64>) : Bool {
+    return Nt/Succeeded(Nt/QuerySystemTime(now))
+}
+
+// 100 ns ticks since 1601-01-01 (the NT epoch).
+func Nt/Runtime/ticks() : Int64 {
+    var now: Int64 = 0
+    Nt/QuerySystemTime(&now)
+    return now
+}
+
+func Nt/Runtime/unicode/free(target: ptr<Nt/UnicodeString>) : Void {
+    if target\buffer != nil {
+        Rtl/FreeUnicodeString(target)
+    }
+    Nt/UnicodeString/clear(target)
+}

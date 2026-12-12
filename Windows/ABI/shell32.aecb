@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: shell32.dll
+// `use "../ABI/shell32.aecb"` + @link(dll: \shell32, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\shell32
+[Dll/shell32]: [shell32.dll]

@@ -1,0 +1,643 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Com - COM / ole32.dll for Windows x64.
+//
+// COM objects are raw interface pointers whose first word points at the vtable.
+// A vtable slot is a Microsoft x64 ABI entry point that takes `this` in RCX, so
+// this module ships two pieces:
+//
+//   * Win32/Com/invoke0..invoke7 - hardware bridges that place up to seven
+//     arguments in RCX/RDX/R8/R9 plus the stack and execute the call;
+//   * Win32/Com/call0..call6 - typed vtable dispatch that loads the slot and
+//     forwards `this` plus the caller's arguments.
+//
+// IUnknown is exposed directly (QueryInterface/AddRef/Release) and IShellLinkW
+// gets its basic mutators so the COM test can create a real shell-link object.
+//
+// GUID is 16 bytes.  The documented class/interface identifiers are provided as
+// initialiser functions rather than constants because the language has no
+// aggregate literal.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Text
+
+use "../ABI/ole32.aecb"
+
+let Win32/Com/S/OK: Int32 = 0
+let Win32/Com/S/FALSE: Int32 = 1
+let Win32/Com/RPC/E/CHANGED/MODE: Int32 = 0x80010106 as Int32
+let Win32/Com/E/NOINTERFACE: Int32 = 0x80004002 as Int32
+let Win32/Com/E/POINTER: Int32 = 0x80004003 as Int32
+
+let Win32/Com/CLSCTX/INPROC/SERVER: UInt32 = 0x00000001
+let Win32/Com/CLSCTX/INPROC/HANDLER: UInt32 = 0x00000002
+let Win32/Com/CLSCTX/LOCAL/SERVER: UInt32 = 0x00000004
+let Win32/Com/CLSCTX/REMOTE/SERVER: UInt32 = 0x00000010
+let Win32/Com/CLSCTX/ALL: UInt32 = 0x00000017
+
+let Win32/Com/INIT/APARTMENT/THREADED: UInt32 = 0x00000002
+let Win32/Com/INIT/MULTITHREADED: UInt32 = 0x00000000
+let Win32/Com/INIT/DISABLE/OLE1DDE: UInt32 = 0x00000004
+let Win32/Com/INIT/SPEED/OVER/MEMORY: UInt32 = 0x00000008
+
+let Win32/Com/COWAIT/DEFAULT: UInt32 = 0x00000000
+let Win32/Com/COWAIT/WAITALL: UInt32 = 0x00000001
+let Win32/Com/COWAIT/ALERTABLE: UInt32 = 0x00000002
+let Win32/Com/COWAIT/INPUTAVAILABLE: UInt32 = 0x00000004
+let Win32/Com/COWAIT/DISPATCH/CALLS: UInt32 = 0x00000008
+let Win32/Com/COWAIT/DISPATCH/WINDOW/MESSAGES: UInt32 = 0x00000010
+
+// IShellLinkW vtable slots (IUnknown occupies 0..2).
+let Win32/Com/SLOT/QUERY/INTERFACE: UInt32 = 0
+let Win32/Com/SLOT/ADD/REF: UInt32 = 1
+let Win32/Com/SLOT/RELEASE: UInt32 = 2
+let Win32/Com/SLOT/GET/PATH: UInt32 = 3
+let Win32/Com/SLOT/GET/ID/LIST: UInt32 = 4
+let Win32/Com/SLOT/SET/ID/LIST: UInt32 = 5
+let Win32/Com/SLOT/GET/DESCRIPTION: UInt32 = 6
+let Win32/Com/SLOT/SET/DESCRIPTION: UInt32 = 7
+let Win32/Com/SLOT/GET/WORKING/DIRECTORY: UInt32 = 8
+let Win32/Com/SLOT/SET/WORKING/DIRECTORY: UInt32 = 9
+let Win32/Com/SLOT/GET/ARGUMENTS: UInt32 = 10
+let Win32/Com/SLOT/SET/ARGUMENTS: UInt32 = 11
+let Win32/Com/SLOT/GET/HOTKEY: UInt32 = 12
+let Win32/Com/SLOT/SET/HOTKEY: UInt32 = 13
+let Win32/Com/SLOT/GET/SHOW: UInt32 = 14
+let Win32/Com/SLOT/SET/SHOW: UInt32 = 15
+let Win32/Com/SLOT/GET/ICON/LOCATION: UInt32 = 16
+let Win32/Com/SLOT/SET/ICON/LOCATION: UInt32 = 17
+let Win32/Com/SLOT/SET/RELATIVE/PATH: UInt32 = 18
+let Win32/Com/SLOT/RESOLVE: UInt32 = 19
+let Win32/Com/SLOT/SET/PATH: UInt32 = 20
+
+var Win32/Com/status/value: Int32 = 0
+var Win32/Com/instance/count: UInt64 = 0
+
+@packed
+struct Win32/Com/Guid {
+    data1: UInt32
+    data2: UInt16
+    data3: UInt16
+    data4: [8]UInt8
+}
+
+@packed
+struct Win32/Com/PropVariant {
+    data: [24]UInt8
+}
+
+@link(dll: "ole32", symbol: "CoInitializeEx")
+extern func Win32/Com/InitializeEx(reserved: ptr<Void>, mode: UInt32) : Int32
+
+@link(dll: "ole32", symbol: "CoUninitialize")
+extern func Win32/Com/UninitializeRaw() : Void
+
+@link(dll: "ole32", symbol: "CoCreateInstance")
+extern func Win32/Com/CreateInstance(clsid: ptr<Win32/Com/Guid>, outer: UInt64,
+                                     context: UInt32, iid: ptr<Win32/Com/Guid>,
+                                     out: ptr<UInt64>) : Int32
+
+@link(dll: "ole32", symbol: "CoGetClassObject")
+extern func Win32/Com/GetClassObject(clsid: ptr<Win32/Com/Guid>, context: UInt32,
+                                     server/info: ptr<Void>, iid: ptr<Win32/Com/Guid>,
+                                     out: ptr<UInt64>) : Int32
+
+@link(dll: "ole32", symbol: "CoTaskMemAlloc")
+extern func Win32/Com/AllocRaw(size: UInt64) : ptr<UInt8>
+
+@link(dll: "ole32", symbol: "CoTaskMemFree")
+extern func Win32/Com/FreeRaw(memory: ptr<Void>) : Void
+
+@link(dll: "ole32", symbol: "CoTaskMemRealloc")
+extern func Win32/Com/ReAllocRaw(memory: ptr<Void>, size: UInt64) : ptr<UInt8>
+
+@link(dll: "ole32", symbol: "IIDFromString")
+extern func Win32/Com/IIDFromStringRaw(text: ptr<UInt16>, guid: ptr<Win32/Com/Guid>) : Int32
+
+@link(dll: "ole32", symbol: "StringFromCLSID")
+extern func Win32/Com/StringFromCLSID(clsid: ptr<Win32/Com/Guid>,
+                                      out: ptr<ptr<UInt16>>) : Int32
+
+@link(dll: "ole32", symbol: "CLSIDFromString")
+extern func Win32/Com/CLSIDFromStringRaw(text: ptr<UInt16>, guid: ptr<Win32/Com/Guid>) : Int32
+
+@link(dll: "ole32", symbol: "CoWaitForMultipleHandles")
+extern func Win32/Com/WaitForMultiple(flags: UInt32, timeout: UInt32, count: UInt32,
+                                      handles: ptr<UInt64>, index: ptr<UInt32>) : Int32
+
+@link(dll: "ole32", symbol: "PropVariantClear")
+extern func Win32/Com/PropVariantClearRaw(variant: ptr<Win32/Com/PropVariant>) : Int32
+
+func Win32/Com/last/status() : Int32 {
+    return Win32/Com/status/value
+}
+
+// ---------------------------------------------------------------------------
+// Microsoft x64 ABI bridges (same shape as the old Win/ABI helpers but local so
+// this module stays independent of the Core IO layer).
+// ---------------------------------------------------------------------------
+
+hardware func Win32/Com/invoke0(target: UInt64) : UInt64 {
+    hardware {
+        var rax: reg<"rax", UInt64>
+        var rsp: reg<"rsp", UInt64>
+        let old/sp: UInt64 = rsp
+        let work/sp: UInt64 = (old/sp - 32) & 0xFFFFFFFFFFFFFFF0
+        rsp = work/sp
+        rax = target
+        hardware\isa\call()
+        let result: UInt64 = rax
+        rsp = old/sp
+        return result
+    }
+    return 0
+}
+
+hardware func Win32/Com/invoke1(target: UInt64, a0: UInt64) : UInt64 {
+    hardware {
+        var rax: reg<"rax", UInt64>
+        var rcx: reg<"rcx", UInt64>
+        var rsp: reg<"rsp", UInt64>
+        let old/sp: UInt64 = rsp
+        let work/sp: UInt64 = (old/sp - 32) & 0xFFFFFFFFFFFFFFF0
+        rsp = work/sp
+        rcx = a0
+        rax = target
+        hardware\isa\call()
+        let result: UInt64 = rax
+        rsp = old/sp
+        return result
+    }
+    return 0
+}
+
+hardware func Win32/Com/invoke2(target: UInt64, a0: UInt64, a1: UInt64) : UInt64 {
+    hardware {
+        var rax: reg<"rax", UInt64>
+        var rcx: reg<"rcx", UInt64>
+        var rdx: reg<"rdx", UInt64>
+        var rsp: reg<"rsp", UInt64>
+        let old/sp: UInt64 = rsp
+        let work/sp: UInt64 = (old/sp - 32) & 0xFFFFFFFFFFFFFFF0
+        rsp = work/sp
+        rcx = a0
+        rdx = a1
+        rax = target
+        hardware\isa\call()
+        let result: UInt64 = rax
+        rsp = old/sp
+        return result
+    }
+    return 0
+}
+
+hardware func Win32/Com/invoke3(target: UInt64, a0: UInt64, a1: UInt64, a2: UInt64) : UInt64 {
+    hardware {
+        var rax: reg<"rax", UInt64>
+        var rcx: reg<"rcx", UInt64>
+        var rdx: reg<"rdx", UInt64>
+        var r8: reg<"r8", UInt64>
+        var rsp: reg<"rsp", UInt64>
+        let old/sp: UInt64 = rsp
+        let work/sp: UInt64 = (old/sp - 32) & 0xFFFFFFFFFFFFFFF0
+        rsp = work/sp
+        rcx = a0
+        rdx = a1
+        r8 = a2
+        rax = target
+        hardware\isa\call()
+        let result: UInt64 = rax
+        rsp = old/sp
+        return result
+    }
+    return 0
+}
+
+hardware func Win32/Com/invoke4(target: UInt64, a0: UInt64, a1: UInt64, a2: UInt64,
+                                a3: UInt64) : UInt64 {
+    hardware {
+        var rax: reg<"rax", UInt64>
+        var rcx: reg<"rcx", UInt64>
+        var rdx: reg<"rdx", UInt64>
+        var r8: reg<"r8", UInt64>
+        var r9: reg<"r9", UInt64>
+        var rsp: reg<"rsp", UInt64>
+        let old/sp: UInt64 = rsp
+        let work/sp: UInt64 = (old/sp - 32) & 0xFFFFFFFFFFFFFFF0
+        rsp = work/sp
+        rcx = a0
+        rdx = a1
+        r8 = a2
+        r9 = a3
+        rax = target
+        hardware\isa\call()
+        let result: UInt64 = rax
+        rsp = old/sp
+        return result
+    }
+    return 0
+}
+
+hardware func Win32/Com/invoke5(target: UInt64, a0: UInt64, a1: UInt64, a2: UInt64,
+                                a3: UInt64, a4: UInt64) : UInt64 {
+    hardware {
+        var rax: reg<"rax", UInt64>
+        var rcx: reg<"rcx", UInt64>
+        var rdx: reg<"rdx", UInt64>
+        var r8: reg<"r8", UInt64>
+        var r9: reg<"r9", UInt64>
+        var rsp: reg<"rsp", UInt64>
+        let old/sp: UInt64 = rsp
+        let work/sp: UInt64 = (old/sp - 64) & 0xFFFFFFFFFFFFFFF0
+        rsp = work/sp
+        let stack: ptr<UInt64> = cast<ptr<UInt64>>(work/sp)
+        stack[4] = a4
+        rcx = a0
+        rdx = a1
+        r8 = a2
+        r9 = a3
+        rax = target
+        hardware\isa\call()
+        let result: UInt64 = rax
+        rsp = old/sp
+        return result
+    }
+    return 0
+}
+
+hardware func Win32/Com/invoke6(target: UInt64, a0: UInt64, a1: UInt64, a2: UInt64,
+                                a3: UInt64, a4: UInt64, a5: UInt64) : UInt64 {
+    hardware {
+        var rax: reg<"rax", UInt64>
+        var rcx: reg<"rcx", UInt64>
+        var rdx: reg<"rdx", UInt64>
+        var r8: reg<"r8", UInt64>
+        var r9: reg<"r9", UInt64>
+        var rsp: reg<"rsp", UInt64>
+        let old/sp: UInt64 = rsp
+        let work/sp: UInt64 = (old/sp - 64) & 0xFFFFFFFFFFFFFFF0
+        rsp = work/sp
+        let stack: ptr<UInt64> = cast<ptr<UInt64>>(work/sp)
+        stack[4] = a4
+        stack[5] = a5
+        rcx = a0
+        rdx = a1
+        r8 = a2
+        r9 = a3
+        rax = target
+        hardware\isa\call()
+        let result: UInt64 = rax
+        rsp = old/sp
+        return result
+    }
+    return 0
+}
+
+hardware func Win32/Com/invoke7(target: UInt64, a0: UInt64, a1: UInt64, a2: UInt64,
+                                a3: UInt64, a4: UInt64, a5: UInt64, a6: UInt64) : UInt64 {
+    hardware {
+        var rax: reg<"rax", UInt64>
+        var rcx: reg<"rcx", UInt64>
+        var rdx: reg<"rdx", UInt64>
+        var r8: reg<"r8", UInt64>
+        var r9: reg<"r9", UInt64>
+        var rsp: reg<"rsp", UInt64>
+        let old/sp: UInt64 = rsp
+        let work/sp: UInt64 = (old/sp - 80) & 0xFFFFFFFFFFFFFFF0
+        rsp = work/sp
+        let stack: ptr<UInt64> = cast<ptr<UInt64>>(work/sp)
+        stack[4] = a4
+        stack[5] = a5
+        stack[6] = a6
+        rcx = a0
+        rdx = a1
+        r8 = a2
+        r9 = a3
+        rax = target
+        hardware\isa\call()
+        let result: UInt64 = rax
+        rsp = old/sp
+        return result
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// GUID helpers.
+// ---------------------------------------------------------------------------
+
+func Win32/Com/guid/init(guid: ptr<Win32/Com/Guid>, data1: UInt32, data2: UInt16,
+                         data3: UInt16, b0: UInt8, b1: UInt8, b2: UInt8, b3: UInt8,
+                         b4: UInt8, b5: UInt8, b6: UInt8, b7: UInt8) : Void {
+    guid\data1 = data1
+    guid\data2 = data2
+    guid\data3 = data3
+    guid\data4[0] = b0
+    guid\data4[1] = b1
+    guid\data4[2] = b2
+    guid\data4[3] = b3
+    guid\data4[4] = b4
+    guid\data4[5] = b5
+    guid\data4[6] = b6
+    guid\data4[7] = b7
+}
+
+func Win32/Com/guid/zero(guid: ptr<Win32/Com/Guid>) : Void {
+    guid\data1 = 0
+    guid\data2 = 0
+    guid\data3 = 0
+    var i: UInt64 = 0
+    while i < 8 {
+        guid\data4[i] = 0
+        i = i + 1
+    }
+}
+
+func Win32/Com/guid/equal(a: ptr<Win32/Com/Guid>, b: ptr<Win32/Com/Guid>) : Bool {
+    if a == nil || b == nil {
+        return false
+    }
+    if a\data1 != b\data1 || a\data2 != b\data2 || a\data3 != b\data3 {
+        return false
+    }
+    var i: UInt64 = 0
+    while i < 8 {
+        if a\data4[i] != b\data4[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// CLSID_ShellLink {00021401-0000-0000-C000-000000000046}
+func Win32/Com/clsid/shell/link(guid: ptr<Win32/Com/Guid>) : Void {
+    Win32/Com/guid/init(guid, 0x00021401, 0x0000, 0x0000,
+                        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+}
+
+// IID_IUnknown {00000000-0000-0000-C000-000000000046}
+func Win32/Com/iid/unknown(guid: ptr<Win32/Com/Guid>) : Void {
+    Win32/Com/guid/init(guid, 0x00000000, 0x0000, 0x0000,
+                        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+}
+
+// IID_IShellLinkW {000214F9-0000-0000-C000-000000000046}
+func Win32/Com/iid/shell/link/w(guid: ptr<Win32/Com/Guid>) : Void {
+    Win32/Com/guid/init(guid, 0x000214F9, 0x0000, 0x0000,
+                        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+}
+
+// IID_IPersistFile {0000010B-0000-0000-C000-000000000046}
+func Win32/Com/iid/persist/file(guid: ptr<Win32/Com/Guid>) : Void {
+    Win32/Com/guid/init(guid, 0x0000010B, 0x0000, 0x0000,
+                        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+}
+
+func Win32/Com/guid/text(guid: ptr<Win32/Com/Guid>, text: ptr<UInt8>, capacity: UInt64) : Bool {
+    text[0] = 0
+    var list: ptr<UInt16> = nil
+    let status: Int32 = Win32/Com/StringFromCLSID(guid, &list)
+    Win32/Com/status/value = status
+    if status != 0 || list == nil {
+        return false
+    }
+    let copied: Bool = Nt/Text/utf16/to/utf8(list, text, capacity) != Nt/Text/Failed
+    Win32/Com/FreeRaw(cast<ptr<Void>>(list))
+    return copied
+}
+
+func Win32/Com/guid/parse(text: ptr<UInt8>, guid: ptr<Win32/Com/Guid>) : Bool {
+    var wide: [128]UInt16
+    if Nt/Text/utf8/to/utf16(text, &wide[0], 128) == Nt/Text/Failed {
+        return false
+    }
+    let status: Int32 = Win32/Com/IIDFromStringRaw(&wide[0], guid)
+    Win32/Com/status/value = status
+    return status == 0
+}
+
+func Win32/Com/guid/parse/wide(text: ptr<UInt16>, guid: ptr<Win32/Com/Guid>) : Bool {
+    let status: Int32 = Win32/Com/IIDFromStringRaw(text, guid)
+    Win32/Com/status/value = status
+    return status == 0
+}
+
+// ---------------------------------------------------------------------------
+// Process lifetime and object creation.
+// ---------------------------------------------------------------------------
+
+func Win32/Com/initialize(mode: UInt32) : Int32 {
+    let status: Int32 = Win32/Com/InitializeEx(nil, mode)
+    Win32/Com/status/value = status
+    return status
+}
+
+// True for S_OK and S_FALSE (already initialised with the same model).
+func Win32/Com/initialize/ok(status: Int32) : Bool {
+    return status == 0 || status == 1
+}
+
+func Win32/Com/uninitialize() : Void {
+    Win32/Com/UninitializeRaw()
+}
+
+func Win32/Com/create(clsid: ptr<Win32/Com/Guid>, iid: ptr<Win32/Com/Guid>,
+                      out: ptr<UInt64>) : Int32 {
+    return Win32/Com/create/context(clsid, Win32/Com/CLSCTX/ALL, iid, out)
+}
+
+func Win32/Com/create/context(clsid: ptr<Win32/Com/Guid>, context: UInt32,
+                              iid: ptr<Win32/Com/Guid>, out: ptr<UInt64>) : Int32 {
+    out[0] = 0
+    let status: Int32 = Win32/Com/CreateInstance(clsid, 0, context, iid, out)
+    Win32/Com/status/value = status
+    if status == 0 {
+        Win32/Com/instance/count = Win32/Com/instance/count + 1
+    }
+    return status
+}
+
+func Win32/Com/class/object(clsid: ptr<Win32/Com/Guid>, context: UInt32,
+                            iid: ptr<Win32/Com/Guid>, out: ptr<UInt64>) : Int32 {
+    out[0] = 0
+    let status: Int32 = Win32/Com/GetClassObject(clsid, context, nil, iid, out)
+    Win32/Com/status/value = status
+    return status
+}
+
+func Win32/Com/task/alloc(size: UInt64) : ptr<UInt8> {
+    return Win32/Com/AllocRaw(size)
+}
+
+func Win32/Com/task/free(memory: ptr<UInt8>) : Void {
+    if memory != nil {
+        Win32/Com/FreeRaw(cast<ptr<Void>>(memory))
+    }
+}
+
+func Win32/Com/task/realloc(memory: ptr<UInt8>, size: UInt64) : ptr<UInt8> {
+    return Win32/Com/ReAllocRaw(cast<ptr<Void>>(memory), size)
+}
+
+func Win32/Com/wait(flags: UInt32, timeout: UInt32, handles: ptr<UInt64>,
+                    count: UInt32, index: ptr<UInt32>) : Int32 {
+    let status: Int32 = Win32/Com/WaitForMultiple(flags, timeout, count, handles, index)
+    Win32/Com/status/value = status
+    return status
+}
+
+func Win32/Com/prop/variant/clear(variant: ptr<Win32/Com/PropVariant>) : Int32 {
+    let status: Int32 = Win32/Com/PropVariantClearRaw(variant)
+    Win32/Com/status/value = status
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Vtable dispatch.
+// ---------------------------------------------------------------------------
+
+func Win32/Com/vtable(this: UInt64) : ptr<UInt64> {
+    if this == 0 {
+        return nil
+    }
+    return cast<ptr<UInt64>>(cast<ptr<UInt64>>(this)[0])
+}
+
+func Win32/Com/slot(this: UInt64, index: UInt32) : UInt64 {
+    let table: ptr<UInt64> = Win32/Com/vtable(this)
+    if table == nil {
+        return 0
+    }
+    return table[index as UInt64]
+}
+
+func Win32/Com/call0(this: UInt64, index: UInt32) : UInt64 {
+    return Win32/Com/invoke1(Win32/Com/slot(this, index), this)
+}
+
+func Win32/Com/call1(this: UInt64, index: UInt32, a0: UInt64) : UInt64 {
+    return Win32/Com/invoke2(Win32/Com/slot(this, index), this, a0)
+}
+
+func Win32/Com/call2(this: UInt64, index: UInt32, a0: UInt64, a1: UInt64) : UInt64 {
+    return Win32/Com/invoke3(Win32/Com/slot(this, index), this, a0, a1)
+}
+
+func Win32/Com/call3(this: UInt64, index: UInt32, a0: UInt64, a1: UInt64,
+                     a2: UInt64) : UInt64 {
+    return Win32/Com/invoke4(Win32/Com/slot(this, index), this, a0, a1, a2)
+}
+
+func Win32/Com/call4(this: UInt64, index: UInt32, a0: UInt64, a1: UInt64,
+                     a2: UInt64, a3: UInt64) : UInt64 {
+    return Win32/Com/invoke5(Win32/Com/slot(this, index), this, a0, a1, a2, a3)
+}
+
+func Win32/Com/call5(this: UInt64, index: UInt32, a0: UInt64, a1: UInt64,
+                     a2: UInt64, a3: UInt64, a4: UInt64) : UInt64 {
+    return Win32/Com/invoke6(Win32/Com/slot(this, index), this, a0, a1, a2, a3, a4)
+}
+
+func Win32/Com/call6(this: UInt64, index: UInt32, a0: UInt64, a1: UInt64,
+                     a2: UInt64, a3: UInt64, a4: UInt64, a5: UInt64) : UInt64 {
+    return Win32/Com/invoke7(Win32/Com/slot(this, index), this, a0, a1, a2, a3, a4, a5)
+}
+
+// ---------------------------------------------------------------------------
+// IUnknown.
+// ---------------------------------------------------------------------------
+
+func Win32/Com/query/interface(this: UInt64, iid: ptr<Win32/Com/Guid>,
+                               out: ptr<UInt64>) : Int32 {
+    out[0] = 0
+    let status: Int32 = Win32/Com/call2(this, Win32/Com/SLOT/QUERY/INTERFACE,
+                                        cast<UInt64>(iid), cast<UInt64>(out)) as Int32
+    Win32/Com/status/value = status
+    return status
+}
+
+func Win32/Com/add/ref(this: UInt64) : UInt32 {
+    return Win32/Com/call0(this, Win32/Com/SLOT/ADD/REF) as UInt32
+}
+
+func Win32/Com/release(this: UInt64) : UInt32 {
+    if this == 0 {
+        return 0
+    }
+    let count: UInt32 = Win32/Com/call0(this, Win32/Com/SLOT/RELEASE) as UInt32
+    return count
+}
+
+// ---------------------------------------------------------------------------
+// IShellLinkW basic use.  All text parameters are UTF-16; wrapping helpers that
+// widen UTF-8 are provided below.
+// ---------------------------------------------------------------------------
+
+func Win32/Com/shell/link/set/path(shell/link: UInt64, path: ptr<UInt16>) : Int32 {
+    let status: Int32 = Win32/Com/call1(shell/link, Win32/Com/SLOT/SET/PATH,
+                                        cast<UInt64>(path)) as Int32
+    Win32/Com/status/value = status
+    return status
+}
+
+func Win32/Com/shell/link/set/arguments(shell/link: UInt64, arguments: ptr<UInt16>) : Int32 {
+    let status: Int32 = Win32/Com/call1(shell/link, Win32/Com/SLOT/SET/ARGUMENTS,
+                                        cast<UInt64>(arguments)) as Int32
+    Win32/Com/status/value = status
+    return status
+}
+
+func Win32/Com/shell/link/set/description(shell/link: UInt64, text: ptr<UInt16>) : Int32 {
+    let status: Int32 = Win32/Com/call1(shell/link, Win32/Com/SLOT/SET/DESCRIPTION,
+                                        cast<UInt64>(text)) as Int32
+    Win32/Com/status/value = status
+    return status
+}
+
+func Win32/Com/shell/link/set/working/directory(shell/link: UInt64, path: ptr<UInt16>) : Int32 {
+    let status: Int32 = Win32/Com/call1(shell/link, Win32/Com/SLOT/SET/WORKING/DIRECTORY,
+                                        cast<UInt64>(path)) as Int32
+    Win32/Com/status/value = status
+    return status
+}
+
+func Win32/Com/shell/link/set/show(shell/link: UInt64, command: Int32) : Int32 {
+    let status: Int32 = Win32/Com/call1(shell/link, Win32/Com/SLOT/SET/SHOW,
+                                        command as UInt64) as Int32
+    Win32/Com/status/value = status
+    return status
+}
+
+func Win32/Com/shell/link/resolve(shell/link: UInt64, hwnd: UInt64, flags: UInt32) : Int32 {
+    let status: Int32 = Win32/Com/call2(shell/link, Win32/Com/SLOT/RESOLVE, hwnd,
+                                        flags as UInt64) as Int32
+    Win32/Com/status/value = status
+    return status
+}
+
+// GetPath(pszFile, cch, WIN32_FIND_DATAW*).  `find/data` may be nil.
+func Win32/Com/shell/link/get/path(shell/link: UInt64, path: ptr<UInt16>, capacity: Int32,
+                                   find/data: ptr<Void>) : Int32 {
+    let status: Int32 = Win32/Com/call3(shell/link, Win32/Com/SLOT/GET/PATH,
+                                        cast<UInt64>(path), capacity as UInt64,
+                                        cast<UInt64>(find/data)) as Int32
+    Win32/Com/status/value = status
+    return status
+}
+
+// UTF-8 convenience wrappers.
+func Win32/Com/shell/link/set/path/text(shell/link: UInt64, path: ptr<UInt8>) : Int32 {
+    var wide: [1024]UInt16
+    if Nt/Text/utf8/to/utf16(path, &wide[0], 1024) == Nt/Text/Failed {
+        return Win32/Com/E/POINTER
+    }
+    return Win32/Com/shell/link/set/path(shell/link, &wide[0])
+}
+
+func Win32/Com/shell/link/set/arguments/text(shell/link: UInt64, arguments: ptr<UInt8>) : Int32 {
+    var wide: [1024]UInt16
+    if Nt/Text/utf8/to/utf16(arguments, &wide[0], 1024) == Nt/Text/Failed {
+        return Win32/Com/E/POINTER
+    }
+    return Win32/Com/shell/link/set/arguments(shell/link, &wide[0])
+}

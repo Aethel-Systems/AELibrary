@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: bcrypt.dll
+// `use "../ABI/bcrypt.aecb"` + @link(dll: \bcrypt, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\bcrypt
+[Dll/bcrypt]: [bcrypt.dll]

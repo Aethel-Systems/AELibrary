@@ -1,0 +1,454 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Crypto - CNG / bcrypt.dll for Windows x64.
+//
+// Everything goes through the documented BCrypt surface (bcrypt.aecb): real PE
+// IAT imports, NTSTATUS returns, caller-owned buffers.  The module exposes the
+// raw primitives (provider/hash/key/random/PBKDF2) and a small set of one-shot
+// helpers whose output is checked against published vectors:
+//
+//   SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+//   SHA-1("abc")   = a9993e364706816aba3e25717850c26c9cd0d89d
+//   MD5("abc")     = 900150983cd24fb0d6963f7d28e17f72
+//
+// Algorithm identifiers are NUL-terminated UTF-16 strings ("SHA256", "SHA1",
+// "MD5", "HMAC", "RNG"); the UTF-8 helpers copy them into a local wide buffer,
+// so callers may keep using Aethelium string literals.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Text
+
+use "../ABI/bcrypt.aecb"
+
+let Win32/Crypto/SUCCESS: Int32 = 0
+let Win32/Crypto/STATUS/INVALID/PARAMETER: Int32 = -1073741811
+
+let Win32/Crypto/ALG/HANDLE/HMAC: UInt32 = 0x00000008
+let Win32/Crypto/ALG/HANDLE/HASH/REUSABLE: UInt32 = 0x00000004
+let Win32/Crypto/USE/SYSTEM/PREFERRED/RNG: UInt32 = 0x00000002
+let Win32/Crypto/DIGEST/SHA256: UInt32 = 32
+let Win32/Crypto/DIGEST/SHA1: UInt32 = 20
+let Win32/Crypto/DIGEST/MD5: UInt32 = 16
+let Win32/Crypto/BLOCK/SHA256: UInt32 = 64
+let Win32/Crypto/BLOCK/SHA1: UInt32 = 64
+let Win32/Crypto/BLOCK/MD5: UInt32 = 64
+
+var Win32/Crypto/status/value: Int32 = 0
+
+@link(dll: "bcrypt", symbol: "BCryptOpenAlgorithmProvider")
+extern func Win32/Crypto/Open(provider: ptr<UInt64>, algorithm: ptr<UInt16>,
+                              implementation: ptr<UInt16>, flags: UInt32) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptCloseAlgorithmProvider")
+extern func Win32/Crypto/CloseProvider(provider: UInt64, flags: UInt32) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptGetProperty")
+extern func Win32/Crypto/GetProperty(target: UInt64, property: ptr<UInt16>,
+                                     output: ptr<UInt8>, output/length: UInt32,
+                                     written: ptr<UInt32>, flags: UInt32) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptSetProperty")
+extern func Win32/Crypto/SetProperty(target: UInt64, property: ptr<UInt16>,
+                                     input: ptr<UInt8>, input/length: UInt32,
+                                     flags: UInt32) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptCreateHash")
+extern func Win32/Crypto/CreateHash(provider: UInt64, hash: ptr<UInt64>,
+                                    object: ptr<UInt8>, object/length: UInt32,
+                                    secret: ptr<UInt8>, secret/length: UInt32,
+                                    flags: UInt32) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptHashData")
+extern func Win32/Crypto/HashData(hash: UInt64, data: ptr<UInt8>,
+                                  length: UInt32, flags: UInt32) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptFinishHash")
+extern func Win32/Crypto/FinishHash(hash: UInt64, digest: ptr<UInt8>,
+                                    length: UInt32, flags: UInt32) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptDestroyHash")
+extern func Win32/Crypto/DestroyHash(hash: UInt64) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptGenerateSymmetricKey")
+extern func Win32/Crypto/GenerateKey(provider: UInt64, key: ptr<UInt64>,
+                                     object: ptr<UInt8>, object/length: UInt32,
+                                     secret: ptr<UInt8>, secret/length: UInt32,
+                                     flags: UInt32) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptDestroyKey")
+extern func Win32/Crypto/DestroyKey(key: UInt64) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptEncrypt")
+extern func Win32/Crypto/EncryptRaw(key: UInt64, input: ptr<UInt8>, input/length: UInt32,
+                                    padding: ptr<Void>, iv: ptr<UInt8>, iv/length: UInt32,
+                                    output: ptr<UInt8>, output/length: UInt32,
+                                    written: ptr<UInt32>, flags: UInt32) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptDecrypt")
+extern func Win32/Crypto/DecryptRaw(key: UInt64, input: ptr<UInt8>, input/length: UInt32,
+                                    padding: ptr<Void>, iv: ptr<UInt8>, iv/length: UInt32,
+                                    output: ptr<UInt8>, output/length: UInt32,
+                                    written: ptr<UInt32>, flags: UInt32) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptGenRandom")
+extern func Win32/Crypto/GenRandom(provider: UInt64, buffer: ptr<UInt8>,
+                                   length: UInt32, flags: UInt32) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptDeriveKeyPBKDF2")
+extern func Win32/Crypto/DerivePBKDF2(provider: UInt64,
+                                      password: ptr<UInt8>, password/length: UInt32,
+                                      salt: ptr<UInt8>, salt/length: UInt32,
+                                      iterations: UInt64,
+                                      derived: ptr<UInt8>, derived/length: UInt32,
+                                      flags: UInt32) : Int32
+
+@link(dll: "bcrypt", symbol: "BCryptHash")
+extern func Win32/Crypto/HashOneShot(provider: UInt64,
+                                     secret: ptr<UInt8>, secret/length: UInt32,
+                                     input: ptr<UInt8>, input/length: UInt32,
+                                     digest: ptr<UInt8>, digest/length: UInt32) : Int32
+
+func Win32/Crypto/last/status() : Int32 {
+    return Win32/Crypto/status/value
+}
+
+// Copy an ASCII algorithm/property name into a wide (UTF-16) buffer.
+func Win32/Crypto/wide(source: ptr<UInt8>, target: ptr<UInt16>, capacity: UInt64) : Bool {
+    let units: UInt64 = Nt/Text/utf8/to/utf16(source, target, capacity)
+    return units != Nt/Text/Failed
+}
+
+func Win32/Crypto/name/equals(target: ptr<UInt16>, text: ptr<UInt8>) : Bool {
+    if target == nil || text == nil {
+        return false
+    }
+    var i: UInt64 = 0
+    while target[i] != 0 || text[i] != 0 {
+        if (target[i] as UInt32) != (text[i] as UInt32) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Providers.
+// ---------------------------------------------------------------------------
+
+func Win32/Crypto/provider/open(algorithm: ptr<UInt8>, flags: UInt32, out: ptr<UInt64>) : Bool {
+    out[0] = 0
+    var wide: [64]UInt16
+    if !Win32/Crypto/wide(algorithm, &wide[0], 64) {
+        Win32/Crypto/status/value = Win32/Crypto/STATUS/INVALID/PARAMETER
+        return false
+    }
+    var handle: UInt64 = 0
+    let status: Int32 = Win32/Crypto/Open(&handle, &wide[0], nil, flags)
+    Win32/Crypto/status/value = status
+    if status != 0 || handle == 0 {
+        return false
+    }
+    out[0] = handle
+    return true
+}
+
+func Win32/Crypto/provider/close(provider: UInt64) : Bool {
+    if provider == 0 {
+        return true
+    }
+    let status: Int32 = Win32/Crypto/CloseProvider(provider, 0)
+    Win32/Crypto/status/value = status
+    return status == 0
+}
+
+func Win32/Crypto/provider/length(provider: UInt64, property: ptr<UInt8>, out: ptr<UInt32>) : Bool {
+    var wide: [64]UInt16
+    if !Win32/Crypto/wide(property, &wide[0], 64) {
+        return false
+    }
+    var value: UInt32 = 0
+    var written: UInt32 = 0
+    let status: Int32 = Win32/Crypto/GetProperty(provider, &wide[0],
+                                                 cast<ptr<UInt8>>(&value), 4,
+                                                 &written, 0)
+    Win32/Crypto/status/value = status
+    if status != 0 || written != 4 {
+        return false
+    }
+    out[0] = value
+    return true
+}
+
+// Convenience: the provider's ObjectLength (bytes needed for BCryptCreateHash /
+// BCryptGenerateSymmetricKey object buffers).
+func Win32/Crypto/provider/object/length(provider: UInt64, out: ptr<UInt32>) : Bool {
+    var property: [16]UInt8
+    property[0] = 79
+    property[1] = 98
+    property[2] = 106
+    property[3] = 101
+    property[4] = 99
+    property[5] = 116
+    property[6] = 76
+    property[7] = 101
+    property[8] = 110
+    property[9] = 103
+    property[10] = 116
+    property[11] = 104
+    property[12] = 0
+    return Win32/Crypto/provider/length(provider, &property[0], out)
+}
+
+// ---------------------------------------------------------------------------
+// Hashes.
+// ---------------------------------------------------------------------------
+
+func Win32/Crypto/hash/create(provider: UInt64, secret: ptr<UInt8>, secret/length: UInt32,
+                              out: ptr<UInt64>, object: ptr<UInt8>, object/length: UInt32) : Bool {
+    out[0] = 0
+    var hash: UInt64 = 0
+    let status: Int32 = Win32/Crypto/CreateHash(provider, &hash, object, object/length,
+                                                secret, secret/length, 0)
+    Win32/Crypto/status/value = status
+    if status != 0 || hash == 0 {
+        return false
+    }
+    out[0] = hash
+    return true
+}
+
+func Win32/Crypto/hash/update(hash: UInt64, data: ptr<UInt8>, length: UInt32) : Bool {
+    let status: Int32 = Win32/Crypto/HashData(hash, data, length, 0)
+    Win32/Crypto/status/value = status
+    return status == 0
+}
+
+func Win32/Crypto/hash/finish(hash: UInt64, digest: ptr<UInt8>, length: UInt32) : Bool {
+    let status: Int32 = Win32/Crypto/FinishHash(hash, digest, length, 0)
+    Win32/Crypto/status/value = status
+    return status == 0
+}
+
+func Win32/Crypto/hash/destroy(hash: UInt64) : Bool {
+    if hash == 0 {
+        return true
+    }
+    let status: Int32 = Win32/Crypto/DestroyHash(hash)
+    Win32/Crypto/status/value = status
+    return status == 0
+}
+
+// Hash `data` with a named algorithm ("SHA256", "SHA1", "MD5") into `digest`.
+// `digest/length` is both the capacity and the expected digest size.
+func Win32/Crypto/hash(algorithm: ptr<UInt8>, data: ptr<UInt8>, length: UInt32,
+                       digest: ptr<UInt8>, digest/length: UInt32) : Bool {
+    var provider: UInt64 = 0
+    if !Win32/Crypto/provider/open(algorithm, 0, &provider) {
+        return false
+    }
+    var hash: UInt64 = 0
+    var object: [512]UInt8
+    if !Win32/Crypto/hash/create(provider, nil, 0, &hash, &object[0], 512) {
+        Win32/Crypto/provider/close(provider)
+        return false
+    }
+    var ok: Bool = Win32/Crypto/hash/update(hash, data, length)
+    if ok {
+        ok = Win32/Crypto/hash/finish(hash, digest, digest/length)
+    }
+    Win32/Crypto/hash/destroy(hash)
+    Win32/Crypto/provider/close(provider)
+    return ok
+}
+
+func Win32/Crypto/sha256(data: ptr<UInt8>, length: UInt32, digest: ptr<UInt8>) : Bool {
+    var name: [8]UInt8
+    name[0] = 83
+    name[1] = 72
+    name[2] = 65
+    name[3] = 50
+    name[4] = 53
+    name[5] = 54
+    name[6] = 0
+    return Win32/Crypto/hash(&name[0], data, length, digest, Win32/Crypto/DIGEST/SHA256)
+}
+
+func Win32/Crypto/sha1(data: ptr<UInt8>, length: UInt32, digest: ptr<UInt8>) : Bool {
+    var name: [8]UInt8
+    name[0] = 83
+    name[1] = 72
+    name[2] = 65
+    name[3] = 49
+    name[4] = 0
+    return Win32/Crypto/hash(&name[0], data, length, digest, Win32/Crypto/DIGEST/SHA1)
+}
+
+func Win32/Crypto/md5(data: ptr<UInt8>, length: UInt32, digest: ptr<UInt8>) : Bool {
+    var name: [8]UInt8
+    name[0] = 77
+    name[1] = 68
+    name[2] = 53
+    name[3] = 0
+    return Win32/Crypto/hash(&name[0], data, length, digest, Win32/Crypto/DIGEST/MD5)
+}
+
+// HMAC-SHA256: open "HMAC" with BCRYPT_ALG_HANDLE_HMAC_FLAG and pass the key as
+// the hash secret, which is how CNG models MAC keys.
+func Win32/Crypto/hmac/sha256(key: ptr<UInt8>, key/length: UInt32,
+                              data: ptr<UInt8>, length: UInt32,
+                              digest: ptr<UInt8>) : Bool {
+    // CNG derives an HMAC by opening the *hash* provider with the HMAC flag;
+    // BCryptCreateHash then consumes the key as the MAC secret.
+    var name: [8]UInt8
+    name[0] = 83
+    name[1] = 72
+    name[2] = 65
+    name[3] = 50
+    name[4] = 53
+    name[5] = 54
+    name[6] = 0
+    var provider: UInt64 = 0
+    if !Win32/Crypto/provider/open(&name[0], Win32/Crypto/ALG/HANDLE/HMAC, &provider) {
+        return false
+    }
+    var hash: UInt64 = 0
+    var object: [512]UInt8
+    if !Win32/Crypto/hash/create(provider, key, key/length, &hash, &object[0], 512) {
+        Win32/Crypto/provider/close(provider)
+        return false
+    }
+    var ok: Bool = Win32/Crypto/hash/update(hash, data, length)
+    if ok {
+        ok = Win32/Crypto/hash/finish(hash, digest, Win32/Crypto/DIGEST/SHA256)
+    }
+    Win32/Crypto/hash/destroy(hash)
+    Win32/Crypto/provider/close(provider)
+    return ok
+}
+
+// Win10 one-shot BCryptHash through an already-open provider handle.  Opening a
+// provider with BCRYPT_ALG_HANDLE_HMAC_FLAG turns this into HMAC.
+func Win32/Crypto/hash/one/shot(provider: UInt64, secret: ptr<UInt8>, secret/length: UInt32,
+                                data: ptr<UInt8>, length: UInt32,
+                                digest: ptr<UInt8>, digest/length: UInt32) : Bool {
+    let status: Int32 = Win32/Crypto/HashOneShot(provider, secret, secret/length,
+                                                 data, length, digest, digest/length)
+    Win32/Crypto/status/value = status
+    return status == 0
+}
+
+func Win32/Crypto/sha256/one/shot(data: ptr<UInt8>, length: UInt32, digest: ptr<UInt8>) : Bool {
+    var name: [8]UInt8
+    name[0] = 83
+    name[1] = 72
+    name[2] = 65
+    name[3] = 50
+    name[4] = 53
+    name[5] = 54
+    name[6] = 0
+    var provider: UInt64 = 0
+    if !Win32/Crypto/provider/open(&name[0], 0, &provider) {
+        return false
+    }
+    let ok: Bool = Win32/Crypto/hash/one/shot(provider, nil, 0, data, length,
+                                             digest, Win32/Crypto/DIGEST/SHA256)
+    Win32/Crypto/provider/close(provider)
+    return ok
+}
+
+// ---------------------------------------------------------------------------
+// Random.
+// ---------------------------------------------------------------------------
+
+func Win32/Crypto/random(buffer: ptr<UInt8>, length: UInt32) : Bool {
+    if buffer == nil || length == 0 {
+        return false
+    }
+    let status: Int32 = Win32/Crypto/GenRandom(0, buffer, length,
+                                               Win32/Crypto/USE/SYSTEM/PREFERRED/RNG)
+    Win32/Crypto/status/value = status
+    return status == 0
+}
+
+// ---------------------------------------------------------------------------
+// Symmetric keys and PBKDF2.
+// ---------------------------------------------------------------------------
+
+func Win32/Crypto/key/generate(provider: UInt64, secret: ptr<UInt8>, secret/length: UInt32,
+                               object: ptr<UInt8>, object/length: UInt32,
+                               out: ptr<UInt64>) : Bool {
+    out[0] = 0
+    var key: UInt64 = 0
+    let status: Int32 = Win32/Crypto/GenerateKey(provider, &key, object, object/length,
+                                                 secret, secret/length, 0)
+    Win32/Crypto/status/value = status
+    if status != 0 || key == 0 {
+        return false
+    }
+    out[0] = key
+    return true
+}
+
+func Win32/Crypto/key/destroy(key: UInt64) : Bool {
+    if key == 0 {
+        return true
+    }
+    let status: Int32 = Win32/Crypto/DestroyKey(key)
+    Win32/Crypto/status/value = status
+    return status == 0
+}
+
+func Win32/Crypto/key/encrypt(key: UInt64, input: ptr<UInt8>, input/length: UInt32,
+                              iv: ptr<UInt8>, iv/length: UInt32,
+                              output: ptr<UInt8>, output/length: UInt32,
+                              written: ptr<UInt32>) : Bool {
+    let status: Int32 = Win32/Crypto/EncryptRaw(key, input, input/length, nil,
+                                                iv, iv/length, output, output/length,
+                                                written, 0)
+    Win32/Crypto/status/value = status
+    return status == 0
+}
+
+func Win32/Crypto/key/decrypt(key: UInt64, input: ptr<UInt8>, input/length: UInt32,
+                              iv: ptr<UInt8>, iv/length: UInt32,
+                              output: ptr<UInt8>, output/length: UInt32,
+                              written: ptr<UInt32>) : Bool {
+    let status: Int32 = Win32/Crypto/DecryptRaw(key, input, input/length, nil,
+                                                iv, iv/length, output, output/length,
+                                                written, 0)
+    Win32/Crypto/status/value = status
+    return status == 0
+}
+
+// PBKDF2 over the provider's PRF (open "SHA256" for a SHA-256 PRF).
+func Win32/Crypto/pbkdf2(provider: UInt64, password: ptr<UInt8>, password/length: UInt32,
+                         salt: ptr<UInt8>, salt/length: UInt32, iterations: UInt64,
+                         derived: ptr<UInt8>, derived/length: UInt32) : Bool {
+    let status: Int32 = Win32/Crypto/DerivePBKDF2(provider, password, password/length,
+                                                  salt, salt/length, iterations,
+                                                  derived, derived/length, 0)
+    Win32/Crypto/status/value = status
+    return status == 0
+}
+
+func Win32/Crypto/pbkdf2/sha256(password: ptr<UInt8>, password/length: UInt32,
+                                salt: ptr<UInt8>, salt/length: UInt32, iterations: UInt64,
+                                derived: ptr<UInt8>, derived/length: UInt32) : Bool {
+    var name: [8]UInt8
+    name[0] = 83
+    name[1] = 72
+    name[2] = 65
+    name[3] = 50
+    name[4] = 53
+    name[5] = 54
+    name[6] = 0
+    var provider: UInt64 = 0
+    if !Win32/Crypto/provider/open(&name[0], Win32/Crypto/ALG/HANDLE/HMAC, &provider) {
+        return false
+    }
+    let ok: Bool = Win32/Crypto/pbkdf2(provider, password, password/length,
+                                       salt, salt/length, iterations,
+                                       derived, derived/length)
+    Win32/Crypto/provider/close(provider)
+    return ok
+}

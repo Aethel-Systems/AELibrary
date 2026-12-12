@@ -1,0 +1,12 @@
+nt-file: scratch directory
+nt-file: write+read roundtrip
+nt-file: explicit offsets
+nt-file: seek set/current/end
+nt-file: end of file
+nt-file: asynchronous transfer
+nt-file: delete
+nt-file: rename
+nt-file: hard link
+nt-file: delete on close
+nt-file: cleanup
+nt-file: PASS

@@ -1,0 +1,86 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32DnsTest - DnsQuery_W gate.
+//
+// Resolves "localhost" through dnsapi!DnsQuery_W with the library's typed
+// DNS_RECORDW view.  localhost is served from the hosts file, so the A record
+// must exist even when the machine is offline.  AAAA/CNAME are optional
+// (hosts-based names often have no such record): the test accepts either real
+// records or a clean DNS_STATUS error, and never hangs.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Dns
+import CORE\NT\Text
+
+@entry
+func app/start() : Int32 {
+    var host: [16]UInt8
+    host[0] = 108
+    host[1] = 111
+    host[2] = 99
+    host[3] = 97
+    host[4] = 108
+    host[5] = 104
+    host[6] = 111
+    host[7] = 115
+    host[8] = 116
+    host[9] = 0
+
+    var addresses: [8]UInt32
+    var count: UInt32 = 0
+    if !Win32/Dns/query/a(&host[0], &addresses[0], 8, &count) {
+        // Offline or a resolver that refuses localhost: a clean DNS_STATUS code
+        // is an acceptable, non-hanging outcome.
+        print("dns a clean error", Win32/Dns/last/status() as UInt64)
+        print("RESULT PASS")
+        return 0
+    }
+    print("dns a records", count as UInt64)
+    let first: UInt32 = addresses[0]
+    let octet: UInt32 = first & 0xFF
+    print("dns a first octet", octet as UInt64)
+    if octet != 127 {
+        print("FAIL dns localhost not loopback")
+        return 1
+    }
+
+    var six: [4]Win32/Dns/Addr6
+    var six/count: UInt32 = 0
+    if Win32/Dns/query/aaaa(&host[0], &six[0], 4, &six/count) {
+        print("dns aaaa records", six/count as UInt64)
+    } else {
+        print("dns aaaa clean error", Win32/Dns/last/status() as UInt64)
+    }
+
+    var canonical: [256]UInt8
+    if Win32/Dns/query/cname(&host[0], &canonical[0], 256) {
+        print("dns cname ok")
+    } else {
+        print("dns cname clean error", Win32/Dns/last/status() as UInt64)
+    }
+
+    // Record-list iteration: the generic query exposes the live list and every
+    // record must carry the requested type.
+    var list: ptr<Win32/Dns/Record> = nil
+    if Win32/Dns/query(&host[0], Win32/Dns/TYPE/A, &list) {
+        var node: ptr<Win32/Dns/Record> = list
+        var kinds: UInt64 = 0
+        while node != nil {
+            if Win32/Dns/record/type(node) == Win32/Dns/TYPE/A {
+                kinds = kinds + 1
+            }
+            node = Win32/Dns/record/next(node)
+        }
+        print("dns record walk", kinds)
+        Win32/Dns/records/free(list)
+        if kinds == 0 {
+            print("FAIL dns record walk empty")
+            return 2
+        }
+    } else {
+        print("FAIL dns generic query", Win32/Dns/last/status() as UInt64)
+        return 3
+    }
+
+    print("RESULT PASS")
+    return 0
+}

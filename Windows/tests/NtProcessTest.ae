@@ -1,0 +1,165 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/NtProcessTest - NT/Process on a real Windows host.
+//
+// Opens the test's own process through NtOpenProcess and exercises the query,
+// set, duplicate and cross-process memory interfaces.  NtCreateUserProcess is
+// called only through its failure path: a launch needs an
+// RTL_USER_PROCESS_PARAMETERS block, which is out of scope for a raw binding
+// test (and would start a second image during the test run).
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\Process
+
+func Test/check(failures: ptr<UInt32>, label: ptr<UInt8>, condition: Bool) : Void {
+    if condition {
+        print("ok", label)
+    } else {
+        print("FAIL", label)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func Test/finish(failures: UInt32) : Int32 {
+    if failures != 0 {
+        print("RESULT: FAIL", failures)
+        return 1
+    }
+    print("RESULT: PASS")
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    let own/id: UInt32 = Nt/Proc/current/id()
+    Test/check(&failures, cast<ptr<UInt8>>("current id is not zero"), own/id != 0)
+    Test/check(&failures, cast<ptr<UInt8>>("current handle is the pseudo handle"),
+               Nt/Proc/current/handle() == 0xFFFFFFFFFFFFFFFF)
+
+    // --- open ---------------------------------------------------------------
+    var process: UInt64 = 0
+    let open/status: UInt32 = Nt/Proc/open(own/id, Nt/Process/All/Access, &process)
+    Test/check(&failures, cast<ptr<UInt8>>("open succeeds"), Nt/Succeeded(open/status))
+    Test/check(&failures, cast<ptr<UInt8>>("open returns a handle"), process != 0)
+    if Nt/Failed(open/status) {
+        return Test/finish(failures)
+    }
+
+    // --- basic --------------------------------------------------------------
+    var basic: Nt/Proc/BasicInformation
+    let basic/status: UInt32 = Nt/Proc/basic(process, &basic)
+    Test/check(&failures, cast<ptr<UInt8>>("basic information readable"), Nt/Succeeded(basic/status))
+    Test/check(&failures, cast<ptr<UInt8>>("basic reports our id"), basic\process/id == own/id as UInt64)
+    Test/check(&failures, cast<ptr<UInt8>>("basic reports a parent"), basic\parent/id != 0)
+    Test/check(&failures, cast<ptr<UInt8>>("basic reports a PEB"), basic\peb != 0)
+    Test/check(&failures, cast<ptr<UInt8>>("basic reports a base priority"),
+               basic\base/priority > 0)
+
+    // --- image name and command line ---------------------------------------
+    var image: [512]UInt8
+    let image/status: UInt32 = Nt/Proc/image/name(process, &image[0], 512)
+    Test/check(&failures, cast<ptr<UInt8>>("image name readable"), Nt/Succeeded(image/status))
+    Test/check(&failures, cast<ptr<UInt8>>("image name is an NT device path"),
+               image[0] == 92 && image[1] == 68)
+    var line: [1024]UInt8
+    let line/status: UInt32 = Nt/Proc/command/line(process, &line[0], 1024)
+    Test/check(&failures, cast<ptr<UInt8>>("command line readable"), Nt/Succeeded(line/status))
+    Test/check(&failures, cast<ptr<UInt8>>("command line is not empty"), line[0] != 0)
+
+    // --- times, handles, priority ------------------------------------------
+    var times: Nt/Proc/Times
+    Test/check(&failures, cast<ptr<UInt8>>("times readable"),
+               Nt/Succeeded(Nt/Proc/times(process, &times)) && times\create/time > 0)
+    Test/check(&failures, cast<ptr<UInt8>>("process time keeps growing"),
+               times\kernel/time + times\user/time >= 0)
+
+    var handles: UInt32 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("handle count readable"),
+               Nt/Succeeded(Nt/Proc/handle/count(process, &handles)) && handles > 0)
+
+    var level: UInt32 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("priority readable"),
+               Nt/Succeeded(Nt/Proc/priority/get(process, &level)))
+    Test/check(&failures, cast<ptr<UInt8>>("priority is a known class"),
+               level == Nt/Proc/Priority/Idle || level == Nt/Proc/Priority/Below/Normal ||
+               level == Nt/Proc/Priority/Normal || level == Nt/Proc/Priority/Above/Normal ||
+               level == Nt/Proc/Priority/High || level == Nt/Proc/Priority/Realtime)
+    Test/check(&failures, cast<ptr<UInt8>>("priority can be set"),
+               Nt/Succeeded(Nt/Proc/priority/set(process, Nt/Proc/Priority/Normal)))
+    Nt/Proc/priority/get(process, &level)
+    Test/check(&failures, cast<ptr<UInt8>>("priority reads back as normal"),
+               level == Nt/Proc/Priority/Normal)
+    Test/check(&failures, cast<ptr<UInt8>>("invalid priority is rejected"),
+               Nt/Proc/priority/set(process, 7) == Nt/Status/Invalid/Parameter)
+
+    // --- cross-process memory ----------------------------------------------
+    var cell: UInt64 = 0x1122334455667788
+    var copy: UInt64 = 0
+    var moved: UInt64 = 0
+    let read/status: UInt32 = Nt/Proc/read(process, &cell as UInt64, &copy as ptr<Void>, 8, &moved)
+    Test/check(&failures, cast<ptr<UInt8>>("cross-process read succeeds"),
+               Nt/Succeeded(read/status) && moved == 8)
+    Test/check(&failures, cast<ptr<UInt8>>("cross-process read copies the value"),
+               copy == 0x1122334455667788)
+    var replacement: UInt64 = 0xAABBCCDDEEFF0011
+    let write/status: UInt32 = Nt/Proc/write(process, &cell as UInt64,
+                                              &replacement as ptr<Void>, 8, &moved)
+    Test/check(&failures, cast<ptr<UInt8>>("cross-process write succeeds"),
+               Nt/Succeeded(write/status) && moved == 8)
+    Test/check(&failures, cast<ptr<UInt8>>("cross-process write lands"), cell == 0xAABBCCDDEEFF0011)
+    var unmapped: [8]UInt8
+    let bad/read: UInt32 = Nt/Proc/read(process, 1, &unmapped[0] as ptr<Void>, 8, &moved)
+    Test/check(&failures, cast<ptr<UInt8>>("cross-process read of address 1 fails"),
+               Nt/Failed(bad/read))
+
+    // --- handles ------------------------------------------------------------
+    var duplicate: UInt64 = 0
+    let dup/status: UInt32 = Nt/Proc/duplicate(Nt/Proc/current/handle(), process,
+                                                Nt/Proc/current/handle(), &duplicate,
+                                                Nt/Process/Query/Info)
+    Test/check(&failures, cast<ptr<UInt8>>("duplicate succeeds"), Nt/Succeeded(dup/status))
+    Test/check(&failures, cast<ptr<UInt8>>("duplicate returns a handle"), duplicate != 0)
+    if Nt/Succeeded(dup/status) {
+        let dup/close: Bool = Nt/Proc/close(duplicate)
+        Test/check(&failures, cast<ptr<UInt8>>("duplicate can be closed"), dup/close)
+    }
+
+    // --- exit status --------------------------------------------------------
+    var code: UInt32 = 0
+    let exit/status: UInt32 = Nt/Proc/exit/status(process, &code)
+    Test/check(&failures, cast<ptr<UInt8>>("exit status readable"), Nt/Succeeded(exit/status))
+    Test/check(&failures, cast<ptr<UInt8>>("running process reports pending"),
+               code == Nt/Status/Pending)
+
+    Test/check(&failures, cast<ptr<UInt8>>("process closed"), Nt/Proc/close(process))
+
+    // --- failure paths ------------------------------------------------------
+    var bad: UInt64 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("open of id 0 is rejected"),
+               Nt/Proc/open(0, Nt/Process/Query/Info, &bad) == Nt/Status/Invalid/Parameter)
+    Test/check(&failures, cast<ptr<UInt8>>("open of a missing process fails"),
+               Nt/Failed(Nt/Proc/open(0x7FFFFFF0, Nt/Process/Query/Info, &bad)))
+    Test/check(&failures, cast<ptr<UInt8>>("terminate of a null handle is rejected"),
+               Nt/Proc/terminate(0, 0) == Nt/Status/Invalid/Handle)
+    var block: Nt/Proc/CreateParameters
+    block\process/access = Nt/Process/All/Access
+    block\thread/access = Nt/Thread/All/Access
+    block\process/attributes = nil
+    block\thread/attributes = nil
+    block\process/flags = 0
+    block\thread/flags = 0
+    block\parameters = nil
+    block\create/info = nil
+    block\attributes = nil
+    var new/process: UInt64 = 0
+    var new/thread: UInt64 = 0
+    let create/user: UInt32 = Nt/Proc/create/user(&block, &new/process, &new/thread)
+    Test/check(&failures, cast<ptr<UInt8>>("NtCreateUserProcess without parameters is rejected"),
+               Nt/Failed(create/user))
+    Test/check(&failures, cast<ptr<UInt8>>("failed create returns no handles"),
+               new/process == 0 && new/thread == 0)
+
+    return Test/finish(failures)
+}

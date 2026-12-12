@@ -1,0 +1,36 @@
+ok basic information readable
+ok page size is 4 KiB
+ok allocation granularity is 64 KiB
+ok physical pages are reported
+ok at least one processor is reported
+ok processor count agrees with the basic block
+ok memory counters readable
+ok total memory is positive
+ok available memory is positive
+ok available memory fits in total
+ok memory totals more than 256 MiB
+ok wall clock is set
+ok boot time is before now
+ok uptime is positive
+ok time of day readable
+ok time of day reports boot and now
+ok setting a zero clock time is rejected
+ok timer resolution readable
+ok timer resolution bounds are ordered
+ok current timer resolution is within bounds
+ok timer resolution can be requested
+ok power information readable
+ok version readable
+ok version is NT 6 or newer
+ok version build is reported
+ok process table readable
+ok process table has a size
+ok process table can be walked
+ok process table lists the system process
+ok handle table can be sized
+ok handle table reports a large need
+ok a too-small process table is rejected
+ok a too-small process table reports the need
+ok a null process buffer is rejected
+ok a null handle buffer is rejected
+RESULT: PASS

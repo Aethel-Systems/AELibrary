@@ -1,0 +1,176 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32SystemTest - win32 machine information gate.
+//
+// Covers GetSystemInfo/GetNativeSystemInfo, GlobalMemoryStatusEx, the computer
+// and user names, GetVersionExW (plus the "major.minor.build" formatter),
+// IsWow64Process2, the logical processor topology (two-call size probe followed
+// by a heap buffer), GetSystemTimes and ExpandEnvironmentStringsW.
+//
+// SetComputerNameW is declared for completeness but is never called: renaming a
+// host needs administrator rights and a reboot.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Base
+import CORE\Win32\System
+
+func System/Test/equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while true {
+        if a[i] != b[i] {
+            return false
+        }
+        if a[i] == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func System/Test/contains(text: ptr<UInt8>, needle: UInt8) : Bool {
+    var i: UInt64 = 0
+    while text[i] != 0 {
+        if text[i] == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var text: [512]UInt8
+
+    // --- processor topology ------------------------------------------------
+    var info: Win32/System/SystemInfo
+    let info/ok: Bool = Win32/System/info(&info)
+    if info/ok && info\architecture == Win32/System/Architecture/Amd64 && info\page/size == 4096 && info\processor/count >= 1 && info\allocation/granularity == 65536 {
+        print("ok system info")
+    } else {
+        print("FAIL system info")
+        failures = failures + 1
+    }
+    var native: Win32/System/SystemInfo
+    let native/ok: Bool = Win32/System/native/info(&native)
+    if native/ok && native\architecture == Win32/System/Architecture/Amd64 {
+        print("ok native info")
+    } else {
+        print("FAIL native info")
+        failures = failures + 1
+    }
+    if Win32/System/page/size() == 4096 && Win32/System/processor/count() >= 1 &&
+       Win32/System/allocation/granularity() == 65536 {
+        print("ok info helpers")
+    } else {
+        print("FAIL info helpers")
+        failures = failures + 1
+    }
+
+    // --- memory ------------------------------------------------------------
+    var status: Win32/System/MemoryStatusEx
+    let memory/ok: Bool = Win32/System/memory(&status)
+    if memory/ok && status\memory/load <= 100 && status\total/phys > 1000000000 && status\available/phys > 0 && status\length == 64 {
+        print("ok memory")
+    } else {
+        print("FAIL memory")
+        failures = failures + 1
+    }
+
+    // --- names -------------------------------------------------------------
+    let computer/units: UInt64 = Win32/System/computer/name/utf8(&text[0], 512)
+    if computer/units > 0 {
+        print("ok computer name")
+    } else {
+        print("FAIL computer name")
+        failures = failures + 1
+    }
+    let user/units: UInt64 = Win32/System/user/name/utf8(&text[0], 512)
+    if user/units > 0 {
+        print("ok user name")
+    } else {
+        print("FAIL user name")
+        failures = failures + 1
+    }
+
+    // --- version -----------------------------------------------------------
+    var version: Win32/System/OsVersionInfoW
+    let version/ok: Bool = Win32/System/version(&version)
+    if version/ok && version\size == 276 && version\major >= 6 && version\platform == Win32/System/Platform/Nt {
+        print("ok version")
+    } else {
+        print("FAIL version")
+        failures = failures + 1
+    }
+    let version/units: UInt64 = Win32/System/version/utf8(&text[0], 512)
+    let has/dot: Bool = System/Test/contains(&text[0], 46)
+    if version/units >= 5 && has/dot {
+        print("ok version text")
+    } else {
+        print("FAIL version text")
+        failures = failures + 1
+    }
+
+    // --- WOW64 state -------------------------------------------------------
+    let process: UInt64 = Win32/Base/current/process()
+    var process/machine: UInt16 = 0
+    var native/machine: UInt16 = 0
+    if Win32/System/wow64/process(process, &process/machine, &native/machine) &&
+       process/machine == Win32/System/Machine/Unknown && native/machine == Win32/System/Machine/Amd64 {
+        print("ok wow64")
+    } else {
+        print("FAIL wow64")
+        failures = failures + 1
+    }
+
+    // --- logical processor topology (size probe, then heap buffer) ---------
+    var required: UInt32 = 0
+    Win32/System/logical/processors(nil, &required)
+    if required >= 32 && required ÷ 32 >= 1 {
+        let block: UInt64 = Win32/Base/heap/alloc(required as UInt64)
+        var used: UInt32 = required
+        let topology/ok: Bool = Win32/System/logical/processors(cast<ptr<Win32/System/LogicalProcessorInformation>>(block), &used)
+        let cores: UInt32 = Win32/System/logical/processor/cores(cast<ptr<Win32/System/LogicalProcessorInformation>>(block), used)
+        let released: Bool = Win32/Base/heap/release(block)
+        if topology/ok && cores >= 1 && released {
+            print("ok topology")
+        } else {
+            print("FAIL topology")
+            failures = failures + 1
+        }
+    } else {
+        print("FAIL topology size")
+        failures = failures + 1
+    }
+
+    // --- system times ------------------------------------------------------
+    var idle: Int64 = 0
+    var kernel: Int64 = 0
+    var user/time: Int64 = 0
+    let times/ok: Bool = Win32/System/times(&idle, &kernel, &user/time)
+    if times/ok && idle > 0 && kernel > 0 && user/time > 0 {
+        print("ok system times")
+    } else {
+        print("FAIL system times")
+        failures = failures + 1
+    }
+
+    // --- environment expansion --------------------------------------------
+    let expanded: UInt64 = Win32/System/expand/utf8(cast<ptr<UInt8>>("%SystemRoot%\System32"), &text[0], 512)
+    let source/same: Bool = System/Test/equal(&text[0], cast<ptr<UInt8>>("%SystemRoot%\System32"))
+    let has/colon: Bool = System/Test/contains(&text[0], 58)
+    if expanded > 0 && !source/same && has/colon {
+        print("ok expand")
+    } else {
+        print("FAIL expand")
+        failures = failures + 1
+    }
+
+    if failures == 0 {
+        print("RESULT: PASS")
+        return 0
+    }
+    print("RESULT: FAIL", failures as UInt64)
+    return 1
+}

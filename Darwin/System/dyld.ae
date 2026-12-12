@@ -1,0 +1,92 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/System/Dyld - dlopen/dlsym and dyld image introspection.
+//
+// RTLD_DEFAULT / RTLD_SELF / RTLD_NEXT are pseudo-handles; they are the
+// sign-extended small integers dyld documents (-2, -3, -1).
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+
+const Darwin/Module/Lazy:       Int32 = 0x1
+const Darwin/Module/Now:        Int32 = 0x2
+const Darwin/Module/Local:      Int32 = 0x4
+const Darwin/Module/Global:     Int32 = 0x8
+
+const Darwin/Module/Default:    UInt64 = 0xFFFFFFFFFFFFFFFE
+const Darwin/Module/Self:       UInt64 = 0xFFFFFFFFFFFFFFFD
+const Darwin/Module/Next:       UInt64 = 0xFFFFFFFFFFFFFFFF
+
+@link(dylib: \System, symbol: \dlopen)
+extern func Darwin/Module/Dl/Open(path: ptr<UInt8>, mode: Int32) : ptr<UInt8>
+
+@link(dylib: \System, symbol: \dlsym)
+extern func Darwin/Module/Dl/Symbol(handle: ptr<UInt8>,
+                                    name: ptr<UInt8>) : ptr<UInt8>
+
+@link(dylib: \System, symbol: \dlclose)
+extern func Darwin/Module/Dl/Close(handle: ptr<UInt8>) : Int32
+
+@link(dylib: \System, symbol: \dlerror)
+extern func Darwin/Module/Dl/Error() : ptr<UInt8>
+
+// The dyld introspection entry points are C names beginning with '_', so their
+// Mach-O symbols carry a second underscore; the quoted spellings are exact.
+@link(dylib: \System, symbol: "__dyld_image_count")
+extern func Darwin/Module/Image/Count() : UInt32
+
+@link(dylib: \System, symbol: "__dyld_get_image_header")
+extern func Darwin/Module/Image/Header(index: UInt32) : ptr<UInt8>
+
+@link(dylib: \System, symbol: "__dyld_get_image_name")
+extern func Darwin/Module/Image/Name(index: UInt32) : ptr<UInt8>
+
+@link(dylib: \System, symbol: "__dyld_get_image_vmaddr_slide")
+extern func Darwin/Module/Image/Slide(index: UInt32) : Int64
+
+// ---------------------------------------------------------------------------
+// High-level helpers
+// ---------------------------------------------------------------------------
+
+func Darwin/Module/load(path: ptr<UInt8>, out/handle: ptr<UInt64>) : Int32 {
+    let raw: ptr<UInt8> = Darwin/Module/Dl/Open(path,
+                                                Darwin/Module/Now | Darwin/Module/Local)
+    out/handle[0] = cast<UInt64>(raw)
+    if raw == nil {
+        return -1
+    }
+    return 0
+}
+
+func Darwin/Module/symbol(handle: UInt64, name: ptr<UInt8>,
+                          out/address: ptr<UInt64>) : Int32 {
+    let raw: ptr<UInt8> = Darwin/Module/Dl/Symbol(cast<ptr<UInt8>>(handle), name)
+    out/address[0] = cast<UInt64>(raw)
+    if raw == nil {
+        return -1
+    }
+    return 0
+}
+
+func Darwin/Module/unload(handle: UInt64) : Int32 {
+    return Darwin/Module/Dl/Close(cast<ptr<UInt8>>(handle))
+}
+
+func Darwin/Module/error() : ptr<UInt8> {
+    return Darwin/Module/Dl/Error()
+}
+
+func Darwin/Module/image/count() : UInt32 {
+    return Darwin/Module/Image/Count()
+}
+
+func Darwin/Module/image/name(index: UInt32) : ptr<UInt8> {
+    return Darwin/Module/Image/Name(index)
+}
+
+func Darwin/Module/image/header(index: UInt32) : UInt64 {
+    return cast<UInt64>(Darwin/Module/Image/Header(index))
+}
+
+func Darwin/Module/image/slide(index: UInt32) : Int64 {
+    return Darwin/Module/Image/Slide(index)
+}

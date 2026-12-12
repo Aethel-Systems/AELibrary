@@ -1,166 +1,179 @@
-// -----------------------------------------------------------------------------
-// Core/IO/winSync - 内核级并发与线程同步原语
-// Architecture: Native NT Mutants & Events (Zero kernel32.dll wrappers)
-// -----------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Core/IO/winSync - Windows synchronization compatibility layer.
+//
+// Public names and signatures (Sync/MutexC, MutexR, EventC, EventS, EventR) are
+// unchanged; the bodies forward to NT/Sync, and the duplicated Core/IO/UnicodeString
+// and Core/IO/ObjectAttributes structs are gone.
+//
+// Name mapping: NT/Sync takes a full object path, while the original module was
+// called with Win32-style names (`Global\name`, `Local\name` or a bare name).
+// This layer normalises those into `\BaseNamedObjects\name`, which is the object
+// directory behind the Win32 namespace, so existing callers keep working.  A
+// name that already starts with a backslash is passed through untouched as a
+// full NT path.  A nil name still means "unnamed object".
+// ---------------------------------------------------------------------------
 
-@packed
-struct Core/IO/UnicodeString {
-    length: UInt16
-    maximum/length: UInt16
-    pad: UInt32
-    buffer: ptr<UInt16>
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\Sync
+
+// Longest object name this layer will build, in UTF-16 units.
+let Legacy/Sync/Name/Units: UInt64 = 512
+
+// Case-insensitive ASCII comparison of `text` against name[offset..].
+func Legacy/Sync/matches(name: ptr<UInt16>, offset: UInt64, text: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while text[i] != 0 {
+        var actual: UInt16 = name[offset + i]
+        if actual >= 65 && actual <= 90 {
+            actual = actual + 32
+        }
+        var expected: UInt16 = text[i] as UInt16
+        if expected >= 65 && expected <= 90 {
+            expected = expected + 32
+        }
+        if actual != expected {
+            return false
+        }
+        i = i + 1
+    }
+    return true
 }
 
-@packed
-struct Core/IO/ObjectAttributes {
-    length: UInt32
-    pad1: UInt32
-    root/directory: ptr<Void>
-    object/name: ptr<Core/IO/UnicodeString>
-    attributes: UInt32
-    pad2: UInt32
-    security/descriptor: ptr<Void>
-    security/quality/of/service: ptr<Void>
+// Copy name[offset..] into `storage`, NUL terminated.  Fails when it does not fit.
+func Legacy/Sync/copy(name: ptr<UInt16>, offset: UInt64, storage: ptr<UInt16>, capacity: UInt64) : Bool {
+    var i: UInt64 = 0
+    while name[offset + i] != 0 {
+        if i + 1 >= capacity {
+            storage[0] = 0
+            return false
+        }
+        storage[i] = name[offset + i]
+        i = i + 1
+    }
+    storage[i] = 0
+    return true
 }
 
-// 创建一个具名内核互斥体 (Mutant)，用于全局进程同步或关键区隔离
+// Win32-style name -> full NT object name in the caller's storage buffer.
+// Returns false (with an empty buffer) when the name does not fit or is empty.
+func Legacy/Sync/resolve(name: ptr<UInt16>, storage: ptr<UInt16>, capacity: UInt64) : Bool {
+    if name == nil || storage == nil {
+        return false
+    }
+    if name[0] == 0 {
+        storage[0] = 0
+        return false
+    }
+    // A leading backslash already is a full NT path.
+    if name[0] == 92 {
+        return Legacy/Sync/copy(name, 0, storage, capacity)
+    }
+    // Strip the Win32 `Global\` / `Local\` namespace prefixes.
+    var offset: UInt64 = 0
+    if Legacy/Sync/matches(name, 0, cast<ptr<UInt8>>("Global")) && name[6] == 92 {
+        offset = 7
+    } else if Legacy/Sync/matches(name, 0, cast<ptr<UInt8>>("Local")) && name[5] == 92 {
+        offset = 6
+    }
+    if name[offset] == 0 {
+        storage[0] = 0
+        return false
+    }
+    // "\BaseNamedObjects\" + name[offset..] + NUL.
+    var used: UInt64 = 0
+    if capacity < 2 {
+        storage[0] = 0
+        return false
+    }
+    storage[used] = 92 as UInt16
+    used = used + 1
+    let prefix: ptr<UInt8> = cast<ptr<UInt8>>("BaseNamedObjects")
+    var i: UInt64 = 0
+    while prefix[i] != 0 {
+        if used + 2 >= capacity {
+            storage[0] = 0
+            return false
+        }
+        storage[used] = prefix[i] as UInt16
+        used = used + 1
+        i = i + 1
+    }
+    storage[used] = 92 as UInt16
+    used = used + 1
+    i = offset
+    while name[i] != 0 {
+        if used + 1 >= capacity {
+            storage[0] = 0
+            return false
+        }
+        storage[used] = name[i]
+        used = used + 1
+        i = i + 1
+    }
+    storage[used] = 0
+    return true
+}
+
+// Create a named (or unnamed when `name` is nil) mutant.  `initial` makes the
+// calling thread its owner.  Returns 0 on failure, like the original module.
 func Sync/MutexC(name: ptr<UInt16>, initial: Bool) : UInt64 {
+    var storage: [512]UInt16
     var handle: UInt64 = 0
-    var ustr: Core/IO/UnicodeString
-    var p/ustr: ptr<Core/IO/UnicodeString> = nil
-    
+    var working: ptr<UInt16> = nil
     if name != nil {
-        var len: UInt64 = 0
-        while name[len] != 0 {
-            len = len + 1
+        if name[0] != 0 {
+            if !Legacy/Sync/resolve(name, &storage[0], Legacy/Sync/Name/Units) {
+                return 0
+            }
+            working = &storage[0]
         }
-        let char/len: UInt16 = (len * 2) as UInt16
-        ustr\length = char/len
-        ustr\maximum/length = char/len
-        ustr\pad = 0
-        ustr\buffer = name
-        p/ustr = &ustr
     }
-    
-    var obj/attrs: Core/IO/ObjectAttributes
-    obj/attrs\length = 48
-    obj/attrs\pad1 = 0
-    obj/attrs\root/directory = nil
-    obj/attrs\object/name = p/ustr
-    obj/attrs\attributes = 0x00000040 // OBJ_CASE_INSENSITIVE
-    obj/attrs\pad2 = 0
-    obj/attrs\security/descriptor = nil
-    obj/attrs\security/quality/of/service = nil
-    
-    var init/owner: UInt8 = 0
-    if initial {
-        init/owner = 1
-    }
-    
-    var status: UInt32 = 0
-    win {
-        // MUTANT_ALL_ACCESS = 0x001F0001
-        status = ntdll/NtCreateMutant(&handle, 0x001F0001, &obj/attrs, init/owner) as UInt32
-    }
-    if status != 0 {
+    let status: UInt32 = Nt/Sync/Mutant/Create(&handle, working, initial)
+    if !Nt/Succeeded(status) {
         return 0
     }
     return handle
 }
 
-// 主动释放在手内核互斥体的所有权
+// Release one level of mutant ownership.
 func Sync/MutexR(handle: UInt64) : Bool {
-    if handle == 0 {
-        return false
-    }
-    var prev/count: Int32 = 0
-    var status: UInt32 = 0
-    win {
-        status = ntdll/NtReleaseMutant(handle, &prev/count) as UInt32
-    }
-    return status == 0
+    return Nt/Succeeded(Nt/Sync/Mutant/Release(handle, nil))
 }
 
-// 创建一个同步内核事件 (NotificationEvent 对应 manual reset, SynchronizationEvent 对应 auto reset)
+// Create an event: `manual` selects a notification (manual reset) event,
+// otherwise a synchronization (auto reset) event.  It starts non-signalled,
+// matching the original module.
 func Sync/EventC(name: ptr<UInt16>, manual: Bool) : UInt64 {
+    var storage: [512]UInt16
     var handle: UInt64 = 0
-    var ustr: Core/IO/UnicodeString
-    var p/ustr: ptr<Core/IO/UnicodeString> = nil
-    
+    var working: ptr<UInt16> = nil
     if name != nil {
-        var len: UInt64 = 0
-        while name[len] != 0 {
-            len = len + 1
+        if name[0] != 0 {
+            if !Legacy/Sync/resolve(name, &storage[0], Legacy/Sync/Name/Units) {
+                return 0
+            }
+            working = &storage[0]
         }
-        let char/len: UInt16 = (len * 2) as UInt16
-        ustr\length = char/len
-        ustr\maximum/length = char/len
-        ustr\pad = 0
-        ustr\buffer = name
-        p/ustr = &ustr
     }
-    
-    var obj/attrs: Core/IO/ObjectAttributes
-    obj/attrs\length = 48
-    obj/attrs\pad1 = 0
-    obj/attrs\root/directory = nil
-    obj/attrs\object/name = p/ustr
-    obj/attrs\attributes = 0x00000040 // OBJ_CASE_INSENSITIVE
-    obj/attrs\pad2 = 0
-    obj/attrs\security/descriptor = nil
-    obj/attrs\security/quality/of/service = nil
-    
-    var event/type: UInt32 = 1 // SynchronizationEvent (AutoReset)
+    var kind: UInt32 = Nt/Wait/Type/Synchronization
     if manual {
-        event/type = 0 // NotificationEvent (ManualReset)
+        kind = Nt/Wait/Type/Notification
     }
-    
-    var status: UInt32 = 0
-    win {
-        // EVENT_ALL_ACCESS = 0x001F0003
-        status = ntdll/NtCreateEvent(&handle, 0x001F0003, &obj/attrs, event/type, 0) as UInt32
-    }
-    if status != 0 {
+    let status: UInt32 = Nt/Sync/Event/Create(&handle, working, kind, false)
+    if !Nt/Succeeded(status) {
         return 0
     }
     return handle
 }
 
-// 将内核事件对象激发，激活等待线程
+// Signal an event.
 func Sync/EventS(handle: UInt64) : Bool {
-    if handle == 0 {
-        return false
-    }
-    var prev/state: Int32 = 0
-    var status: UInt32 = 0
-    win {
-        status = ntdll/NtSetEvent(handle, &prev/state) as UInt32
-    }
-    return status == 0
+    return Nt/Succeeded(Nt/Sync/Event/Set(handle, nil))
 }
 
-// 重置事件状态至非激发
-func Sync/EventS(handle: UInt64) : Bool {
-    if handle == 0 {
-        return false
-    }
-    var prev/state: Int32 = 0
-    var status: UInt32 = 0
-    win {
-        status = ntdll/NtSetEvent(handle, &prev/state) as UInt32
-    }
-    return status == 0
-}
-
-// 重置事件状态至非激发
+// Reset an event to the non-signalled state.
 func Sync/EventR(handle: UInt64) : Bool {
-    if handle == 0 {
-        return false
-    }
-    var prev/state: Int32 = 0
-    var status: UInt32 = 0
-    win {
-        status = ntdll/NtResetEvent(handle, &prev/state) as UInt32
-    }
-    return status == 0
+    return Nt/Succeeded(Nt/Sync/Event/Reset(handle, nil))
 }

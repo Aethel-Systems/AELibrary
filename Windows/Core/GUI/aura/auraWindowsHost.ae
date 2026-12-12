@@ -1,6 +1,21 @@
 // -----------------------------------------------------------------------------
 // Aura Windows Host / Desktop Window Manager Integration
+//
+// The typed Win32 layer (Win32/Gui, Win32/Gdi, Win32/Dwm) is the only place that
+// talks to user32/gdi32/dwmapi.  This file keeps the historical Aura function
+// names and signatures so the rest of Aura (and the examples) compile unchanged,
+// but every call now goes through a PE import declared in Win32/*.ae: no `win`
+// blocks and no runtime symbol resolution remain here.
+//
+// Class names and window titles arrive as UTF-8 (the ANSI-shaped Aura API);
+// Win32/Gui/class/register/utf8 and Win32/Gui/window/create/utf8 widen them and
+// call the W entry points.  A WNDPROC is an ordinary Aethelium function: taking
+// its address emits the Microsoft x64 ABI thunk Windows calls.
 // -----------------------------------------------------------------------------
+
+import CORE\Win32\Gui
+import CORE\Win32\Gdi
+import CORE\Win32\Dwm
 
 struct Aura/Host/Point {
     x: Int32
@@ -49,41 +64,50 @@ let Aura/Host/WS/OVERLAPPED/WINDOW = 0x10CF0000
 let Aura/Host/WS/CHILD/VISIBLE = 0x50000000
 let Aura/Host/ACCENT/PANEL = 0x50000000
 
+// The module instance is the EXE image base.  GetModuleHandleW(NULL) is the
+// documented way to obtain it; the old TEB-in-a-named-register trick depended on
+// the entry stub's register allocation and is not portable across calls.
 func Aura/Host/current/module() : UInt64 {
-    var teb/reg: reg<"r14", UInt64>
-    let teb: UInt64 = teb/reg
-    let peb: UInt64 = cast<ptr<UInt64>>(teb + 0x60)[0]
-    return cast<ptr<UInt64>>(peb + 0x10)[0]
+    return Win32/Gui/module/handle()
 }
 
 func Aura/Host/dwm/set/window/attribute(hwnd: UInt64, attr: UInt64, value: UInt64, size: UInt64) : UInt64 {
-    win {
-        return dwmapi/DwmSetWindowAttribute(hwnd, attr, value, size)
+    let ok: Bool = Win32/Dwm/attribute/set(hwnd, attr as UInt32,
+                                           cast<ptr<Void>>(value), size as UInt32)
+    if ok {
+        return 0
     }
+    return Win32/Dwm/last/status() as UInt64
 }
 
 func Aura/Host/dwm/extend/frame(hwnd: UInt64, margins: UInt64) : UInt64 {
-    win {
-        return dwmapi/DwmExtendFrameIntoClientArea(hwnd, margins)
+    let ok: Bool = Win32/Dwm/extend/frame(hwnd,
+                                          cast<ptr<Win32/Dwm/Margins>>(margins))
+    if ok {
+        return 0
     }
+    return Win32/Dwm/last/status() as UInt64
 }
 
 func Aura/Host/user32/load/cursor(instance: UInt64, cursor/id: UInt64) : UInt64 {
-    win {
-        return user32/LoadCursorA(instance, cursor/id)
-    }
+    return Win32/Gui/cursor/load(cursor/id as Int32)
 }
 
 func Aura/Host/gdi32/create/solid/brush(color: UInt64) : UInt64 {
-    win {
-        return gdi32/CreateSolidBrush(color)
-    }
+    return Win32/Gdi/brush/create(color as UInt32)
 }
 
 func Aura/Host/user32/register/class(target: ptr<Aura/Host/WndClassA>) : UInt64 {
-    win {
-        return user32/RegisterClassA(target)
+    if target == nil {
+        return 0
     }
+    let atom: UInt16 = Win32/Gui/class/register/utf8(target\style,
+                                                     target\lpfnWndProc,
+                                                     target\hInstance,
+                                                     target\hCursor,
+                                                     target\hbrBackground,
+                                                     cast<ptr<UInt8>>(target\lpszClassName))
+    return atom as UInt64
 }
 
 func Aura/Host/user32/create/window/ex(ex/style: UInt64,
@@ -98,122 +122,97 @@ func Aura/Host/user32/create/window/ex(ex/style: UInt64,
                                         menu: UInt64,
                                         instance: UInt64,
                                         param: UInt64) : UInt64 {
-    win {
-        return user32/CreateWindowExA(ex/style,
-                                      cast<ptr<UInt8>>(class/name),
-                                      cast<ptr<UInt8>>(window/title),
-                                      style,
-                                      x,
-                                      y,
-                                      width,
-                                      height,
-                                      parent,
-                                      menu,
-                                      instance,
-                                      param)
-    }
+    return Win32/Gui/window/create/utf8(ex/style as UInt32,
+                                        cast<ptr<UInt8>>(class/name),
+                                        cast<ptr<UInt8>>(window/title),
+                                        style as UInt32,
+                                        x, y, width, height,
+                                        parent, menu, instance,
+                                        cast<ptr<Void>>(param))
 }
 
 func Aura/Host/user32/show/window(hwnd: UInt64, cmd: UInt64) : UInt64 {
-    win {
-        return user32/ShowWindow(hwnd, cmd)
+    if Win32/Gui/window/show(hwnd, cmd as UInt32) {
+        return 1
     }
+    return 0
 }
 
 func Aura/Host/user32/update/window(hwnd: UInt64) : UInt64 {
-    win {
-        return user32/UpdateWindow(hwnd)
+    if Win32/Gui/window/update(hwnd) {
+        return 1
     }
+    return 0
 }
 
 func Aura/Host/user32/send/message(hwnd: UInt64, msg: UInt64, wparam: UInt64, lparam: UInt64) : UInt64 {
-    win {
-        return user32/SendMessageA(hwnd, msg, wparam, lparam)
-    }
+    return Win32/Gui/SendMessageW(hwnd, msg as UInt32, wparam, lparam as Int64) as UInt64
 }
 
 func Aura/Host/user32/get/prop(hwnd: UInt64, name: UInt64) : UInt64 {
-    win {
-        return user32/GetPropA(hwnd, cast<ptr<UInt8>>(name))
-    }
+    return Win32/Gui/prop/get(hwnd, cast<ptr<UInt8>>(name))
 }
 
 func Aura/Host/user32/set/prop(hwnd: UInt64, name: UInt64, value: UInt64) : UInt64 {
-    win {
-        return user32/SetPropA(hwnd, cast<ptr<UInt8>>(name), value)
-    }
+    return Win32/Gui/prop/set(hwnd, cast<ptr<UInt8>>(name), value)
 }
 
 func Aura/Host/user32/get/message(msg: ptr<Aura/Host/Msg>,
                                   hwnd: UInt64,
                                   min/msg: UInt64,
                                   max/msg: UInt64) : Int64 {
-    win {
-        return user32/GetMessageA(msg, hwnd, min/msg, max/msg)
-    }
+    return Win32/Gui/GetMessageW(cast<ptr<Win32/Gui/Msg>>(msg), hwnd,
+                                 min/msg as UInt32, max/msg as UInt32) as Int64
 }
 
 func Aura/Host/user32/translate/message(msg: ptr<Aura/Host/Msg>) : UInt64 {
-    win {
-        return user32/TranslateMessage(msg)
+    if Win32/Gui/TranslateMessage(cast<ptr<Win32/Gui/Msg>>(msg)) != 0 {
+        return 1
     }
+    return 0
 }
 
 func Aura/Host/user32/dispatch/message(msg: ptr<Aura/Host/Msg>) : Int64 {
-    win {
-        return user32/DispatchMessageA(msg)
-    }
+    return Win32/Gui/DispatchMessageW(cast<ptr<Win32/Gui/Msg>>(msg))
 }
 
 func Aura/Host/user32/post/quit(code: UInt64) : UInt64 {
-    win {
-        return user32/PostQuitMessage(code)
-    }
+    Win32/Gui/PostQuitMessage(code as Int32)
+    return 0
 }
 
 func Aura/Host/gdi32/set/bk/mode(hdc: UInt64, mode: UInt64) : UInt64 {
-    win {
-        return gdi32/SetBkMode(hdc, mode)
-    }
+    return Win32/Gdi/SetBkMode(hdc, mode as Int32) as UInt64
 }
 
 func Aura/Host/gdi32/set/text/color(hdc: UInt64, color: UInt64) : UInt64 {
-    win {
-        return gdi32/SetTextColor(hdc, color)
-    }
+    return Win32/Gdi/SetTextColor(hdc, color as UInt32) as UInt64
 }
 
 func Aura/Host/gdi32/get/stock/object(object/id: UInt64) : UInt64 {
-    win {
-        return gdi32/GetStockObject(object/id)
-    }
+    return Win32/Gdi/stock/object(object/id as Int32)
 }
 
 func Aura/Host/user32/def/window/proc(hwnd: UInt64, msg: UInt32, wparam: UInt64, lparam: Int64) : Int64 {
-    win {
-        return user32/DefWindowProcA(hwnd, msg, wparam, lparam)
-    }
+    return Win32/Gui/default/window/proc(hwnd, msg, wparam, lparam)
 }
 
 func Aura/Host/user32/message/box(hwnd: UInt64, body: UInt64, title: UInt64, style: UInt64) : UInt64 {
-    win {
-        return user32/MessageBoxA(hwnd,
-                                  cast<ptr<UInt8>>(body),
-                                  cast<ptr<UInt8>>(title),
-                                  style)
-    }
+    return Win32/Gui/message/box/utf8(hwnd,
+                                      cast<ptr<UInt8>>(body),
+                                      cast<ptr<UInt8>>(title),
+                                      style as UInt32) as UInt64
 }
 
 func Aura/Host/user32/set/timer(hwnd: UInt64, timer/id: UInt64, timer/ms: UInt64, callback: UInt64) : UInt64 {
-    win {
-        return user32/SetTimer(hwnd, timer/id, timer/ms, callback)
-    }
+    return Win32/Gui/timer/set(hwnd, timer/id, timer/ms as UInt32, callback)
 }
 
 func Aura/Host/user32/kill/timer(hwnd: UInt64, timer/id: UInt64) : UInt64 {
-    win {
-        return user32/KillTimer(hwnd, timer/id)
+    if Win32/Gui/timer/kill(hwnd, timer/id) {
+        return 1
     }
+    return 0
 }
 
 func Aura/Host/gdi32/create/font(height: Int32,
@@ -230,28 +229,23 @@ func Aura/Host/gdi32/create/font(height: Int32,
                                  quality: UInt64,
                                  pitch/family: UInt64,
                                  face/name: UInt64) : UInt64 {
-    win {
-        return gdi32/CreateFontA(height,
-                                 width,
-                                 escapement,
-                                 orientation,
-                                 weight,
-                                 italic,
-                                 underline,
-                                 strike/out,
-                                 charset,
-                                 out/precision,
-                                 clip/precision,
-                                 quality,
-                                 pitch/family,
-                                 cast<ptr<UInt8>>(face/name))
+    var wide/face: [128]UInt16
+    if !Win32/Gui/text/wide(cast<ptr<UInt8>>(face/name), &wide/face[0], 128) {
+        return 0
     }
+    return Win32/Gdi/CreateFontW(height, width, escapement, orientation, weight,
+                                 italic as UInt32, underline as UInt32,
+                                 strike/out as UInt32, charset as UInt32,
+                                 out/precision as UInt32, clip/precision as UInt32,
+                                 quality as UInt32, pitch/family as UInt32,
+                                 &wide/face[0])
 }
 
 func Aura/Host/user32/set/window/text(hwnd: UInt64, title: UInt64) : UInt64 {
-    win {
-        return user32/SetWindowTextA(hwnd, cast<ptr<UInt8>>(title))
+    if Win32/Gui/window/text/set(hwnd, cast<ptr<UInt8>>(title)) {
+        return 1
     }
+    return 0
 }
 
 func Aura/Host/apply/glass/frame(hwnd: UInt64) : UInt64 {
@@ -261,21 +255,21 @@ func Aura/Host/apply/glass/frame(hwnd: UInt64) : UInt64 {
                                        Aura/Host/DWMWA/USE/IMMERSIVE/DARK/MODE,
                                        cast<UInt64>(&dark/mode),
                                        4)
-    
+
     // 2. Enable Windows 11 Mica Backdrop (Liquid Glass)
     var mica/type: Int32 = Aura/Host/DWMSBT/MAINWINDOW
     Aura/Host/dwm/set/window/attribute(hwnd,
                                        Aura/Host/DWMWA/SYSTEMBACKDROP/TYPE,
                                        cast<UInt64>(&mica/type),
                                        4)
-    
+
     // 3. Force Elegant Rounded Corners
     var corners: Int32 = Aura/Host/DWMWCP/ROUND
     Aura/Host/dwm/set/window/attribute(hwnd,
                                        Aura/Host/DWMWA/WINDOW/CORNER/PREFERENCE,
                                        cast<UInt64>(&corners),
                                        4)
-    
+
     // 4. Extend Frame to allow Mica to bleed into client area
     var margins: Aura/Host/Margins
     margins\cxLeftWidth = -1
@@ -294,10 +288,10 @@ func Aura/Host/class/init(target: ptr<Aura/Host/WndClassA>, class/name: UInt64, 
     target\hInstance = Aura/Host/current/module()
     target\hIcon = 0
     target\hCursor = Aura/Host/user32/load/cursor(0, Aura/Host/CURSOR/ARROW)
-    
+
     // Base window background set to deeply transparent/dark brush to let Mica show through
     target\hbrBackground = Aura/Host/gdi32/create/solid/brush(Aura/Theme/Color/DeepAbyss)
-    
+
     target\lpszMenuName = 0
     target\lpszClassName = class/name
     return Aura/Host/user32/register/class(target)
@@ -483,7 +477,7 @@ func Aura/Host/create/titlebar(parent: UInt64,
                                                     26,
                                                     376,
                                                     18)
-    
+
     // Bottom border for the title bar
     chrome\divider = Aura/Host/create/divider(parent, 0, 63, width, 1)
 
@@ -511,14 +505,14 @@ func Aura/Host/wndproc/default(hwnd: UInt64, msg: UInt32, wparam: UInt64, lparam
         Aura/Host/user32/post/quit(0)
         return 0
     }
-    
+
     // Industrial Theming Engine: Intercept Static Control Rendering
     if msg == Aura/Host/WM/CTLCOLORSTATIC {
         let hdc: UInt64 = wparam
         let hwnd/child: UInt64 = cast<UInt64>(lparam)
-        
+
         Aura/Host/gdi32/set/bk/mode(hdc, Aura/Host/TRANSPARENT/MODE)
-        
+
         let is/divider: UInt64 = Aura/Host/user32/get/prop(hwnd/child, cast<UInt64>("AuraTheme_Divider"))
         if is/divider != 0 {
             return cast<Int64>(Aura/Host/user32/get/prop(hwnd, cast<UInt64>("AuraBrush_Divider")))
@@ -529,7 +523,7 @@ func Aura/Host/wndproc/default(hwnd: UInt64, msg: UInt32, wparam: UInt64, lparam
             Aura/Host/gdi32/set/text/color(hdc, Aura/Theme/Color/TextPrimary)
             return cast<Int64>(Aura/Host/user32/get/prop(hwnd, cast<UInt64>("AuraBrush_Surface")))
         }
-        
+
         let is/panel: UInt64 = Aura/Host/user32/get/prop(hwnd/child, cast<UInt64>("AuraTheme_Panel"))
         if is/panel != 0 {
             Aura/Host/gdi32/set/text/color(hdc, Aura/Theme/Color/TextSecondary)
@@ -538,7 +532,7 @@ func Aura/Host/wndproc/default(hwnd: UInt64, msg: UInt32, wparam: UInt64, lparam
 
         // Default Label coloring based on position heuristics or raw text nature
         Aura/Host/gdi32/set/text/color(hdc, Aura/Theme/Color/TextPrimary)
-        
+
         // Return Hollow/Null Brush so the text renders perfectly on top of the liquid glass background
         return cast<Int64>(Aura/Host/gdi32/get/stock/object(5))
     }

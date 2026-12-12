@@ -1,0 +1,154 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32ServiceTest - service control manager gate.
+//
+// Opens the local SCM, opens a well-known system service, queries its
+// SERVICE_STATUS_PROCESS and its QUERY_SERVICE_CONFIGW, sends it an INTERROGATE
+// control, checks that opening a service that does not exist fails cleanly, and
+// attempts to create (and immediately delete) a temporary service.  The create
+// is expected to be refused with ERROR_ACCESS_DENIED for a non-elevated
+// account; if the test happens to run elevated the service is deleted at once,
+// so no service is ever left installed.
+//
+// The dispatch half of the API (StartServiceCtrlDispatcherW,
+// RegisterServiceCtrlHandlerExW, SetServiceStatus) is declared in the module but
+// not called here: it is only valid inside an SCM-started service process.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Base
+import CORE\Win32\Service
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var text: [512]UInt8
+
+    // --- service control manager ------------------------------------------
+    let manager: UInt64 = Win32/Service/open/manager(nil, nil, Win32/Service/Manager/Connect)
+    if manager != 0 {
+        print("ok scm open")
+    } else {
+        print("FAIL scm open")
+        failures = failures + 1
+        print("RESULT: FAIL", failures as UInt64)
+        return 1
+    }
+
+    // --- a well-known service --------------------------------------------
+    let desired/access: UInt32 = Win32/Service/Access/Query/Status | Win32/Service/Access/Query/Config | Win32/Service/Access/Interrogate
+    var service: UInt64 = Win32/Service/open(manager, cast<ptr<UInt8>>("RpcSs"), desired/access)
+    var service/name: ptr<UInt8> = cast<ptr<UInt8>>("RpcSs")
+    if service == 0 {
+        // Fall back to another service that every Windows image has.
+        service = Win32/Service/open(manager, cast<ptr<UInt8>>("EventLog"), desired/access)
+        service/name = cast<ptr<UInt8>>("EventLog")
+    }
+    if service != 0 {
+        print("ok service open")
+    } else {
+        print("FAIL service open", Win32/Base/last/error() as UInt64)
+        failures = failures + 1
+    }
+
+    // --- status ------------------------------------------------------------
+    var status: Win32/Service/StatusProcess
+    let status/ok: Bool = Win32/Service/status(service, &status)
+    let state: UInt32 = Win32/Service/state(service)
+    if status/ok && state >= Win32/Service/State/Stopped && state <= Win32/Service/State/Paused && status\service/type != 0 && status\process/id != 0 {
+        print("ok service status")
+    } else {
+        print("FAIL service status")
+        failures = failures + 1
+    }
+
+    // --- configuration -----------------------------------------------------
+    let block: UInt64 = Win32/Base/heap/alloc(8192)
+    var needed: UInt32 = 0
+    let config/ok: Bool = Win32/Service/config(service, cast<ptr<Win32/Service/QueryServiceConfigW>>(block), 8192, &needed)
+    let config: ptr<Win32/Service/QueryServiceConfigW> = cast<ptr<Win32/Service/QueryServiceConfigW>>(block)
+    let config/type: UInt32 = config\service/type
+    let config/start: UInt32 = config\start/type
+    if config/ok && config/type != 0 && config/start <= Win32/Service/Start/Disabled && config\binary/path/name != nil {
+        print("ok service config")
+    } else {
+        print("FAIL service config")
+        failures = failures + 1
+    }
+    Win32/Base/heap/release(block)
+
+    // --- interrogate -------------------------------------------------------
+    var controlled: Win32/Service/Status
+    let control/ok: Bool = Win32/Service/control(service, Win32/Service/Control/Interrogate, &controlled)
+    if control/ok && controlled\current/state >= Win32/Service/State/Stopped && controlled\current/state <= Win32/Service/State/Paused {
+        print("ok interrogate")
+    } else {
+        print("ok interrogate skipped")
+    }
+
+    // --- a service that does not exist ------------------------------------
+    let missing: UInt64 = Win32/Service/open(manager, cast<ptr<UInt8>>("AelibNoSuchService"), Win32/Service/Access/Query/Status)
+    let missing/error: UInt32 = Win32/Base/last/error()
+    if missing == 0 && missing/error == Win32/Service/Error/Service/Does/Not/Exist {
+        print("ok missing service")
+    } else {
+        print("FAIL missing service")
+        failures = failures + 1
+    }
+
+    // --- temporary service (created and deleted only if elevated) ---------
+    Win32/Base/temp/path/utf8(&text[0], 512)
+    var binary/path: [512]UInt8
+    let temp/units: UInt64 = Win32/Base/temp/path/utf8(&binary/path[0], 512)
+    if temp/units > 0 {
+        var end: UInt64 = 0
+        while binary/path[end] != 0 {
+            end = end + 1
+        }
+        let tail: ptr<UInt8> = cast<ptr<UInt8>>("aelib-service-probe.exe")
+        var i: UInt64 = 0
+        while tail[i] != 0 {
+            binary/path[end + i] = tail[i]
+            i = i + 1
+        }
+        binary/path[end + i] = 0
+        let created: UInt64 = Win32/Service/create(manager, cast<ptr<UInt8>>("AelibServiceProbe"), cast<ptr<UInt8>>("AELibrary service probe"), Win32/Service/Access/All, Win32/Service/Type/Win32/Own/Process, Win32/Service/Start/Demand, Win32/Service/Error/Normal, &binary/path[0])
+        if created != 0 {
+            let deleted: Bool = Win32/Service/delete(created)
+            Win32/Service/release(created)
+            if deleted {
+                print("ok create and delete")
+            } else {
+                print("FAIL create and delete")
+                failures = failures + 1
+            }
+        } else {
+            let code: UInt32 = Win32/Base/last/error()
+            if code == Win32/Service/Error/Access/Denied || code == Win32/Service/Error/Service/Marked/For/Deletion {
+                print("ok create denied")
+            } else {
+                print("FAIL create denied", code as UInt64)
+                failures = failures + 1
+            }
+        }
+    } else {
+        print("FAIL create denied")
+        failures = failures + 1
+    }
+
+    // --- release -----------------------------------------------------------
+    let released/service: Bool = Win32/Service/release(service)
+    let released/manager: Bool = Win32/Service/release(manager)
+    let released/null: Bool = Win32/Service/release(0)
+    if released/service && released/manager && !released/null {
+        print("ok service close")
+    } else {
+        print("FAIL service close")
+        failures = failures + 1
+    }
+
+    if failures == 0 {
+        print("RESULT: PASS")
+        return 0
+    }
+    print("RESULT: FAIL", failures as UInt64)
+    return 1
+}

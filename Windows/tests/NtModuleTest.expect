@@ -1,0 +1,24 @@
+ok advapi32 loaded
+ok load returns a module handle
+ok GetUserNameW resolved
+ok resolved address is not null
+ok LookupPrivilegeValueW resolved
+ok ntdll handle found
+ok ntdll handle is not null
+ok ntdll handle differs from advapi32
+ok RtlGetVersion resolved
+ok RtlGetVersion address is not null
+ok kernel32 lookup succeeds
+ok kernel32 symbol is not null
+ok lookup returns the module handle
+ok kernel32 unloaded
+ok loading a missing DLL fails
+ok a failed load returns no handle
+ok resolving a missing export fails
+ok resolving from a null module is rejected
+ok resolving an empty name is rejected
+ok unloading a null handle is rejected
+ok loading an empty name is rejected
+ok finding a missing module fails
+ok advapi32 unloaded
+RESULT: PASS

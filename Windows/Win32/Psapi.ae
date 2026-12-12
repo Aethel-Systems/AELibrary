@@ -1,0 +1,261 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Psapi - process and module enumeration (psapi.dll).
+//
+// psapi uses byte counts for every array parameter and WCHAR counts for string
+// buffers, so the wrappers below keep those units explicit:
+//   * Win32/Psapi/processes ....... `amount` in bytes, `returned` in bytes
+//   * Win32/Psapi/modules ......... `amount` in bytes, `returned` in bytes
+//   * .../name, .../path .......... `units` in UTF-16 code units
+//
+// The convenience helpers (Win32/Psapi/process/count, module/count, .../utf8)
+// allocate a bounded scratch buffer on the process heap and release it before
+// returning, so callers never manage the two-call size protocol by hand.
+//
+// PROCESS_MEMORY_COUNTERS is defined as Win32/Psapi/ProcessMemoryCounters
+// (72 bytes; `cb` must be set to 72 before the call).
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\Win32\Base
+
+use "../ABI/psapi.aecb"
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+let Win32/Psapi/Error/Insufficient/Buffer: UInt32 = 122
+let Win32/Psapi/Error/Invalid/Handle: UInt32 = 6
+let Win32/Psapi/Error/Access/Denied: UInt32 = 5
+let Win32/Psapi/Max/Processes: UInt64 = 8192
+let Win32/Psapi/Max/Modules: UInt64 = 1024
+
+// ---------------------------------------------------------------------------
+// PROCESS_MEMORY_COUNTERS (72 bytes).
+// ---------------------------------------------------------------------------
+
+@packed
+struct Win32/Psapi/ProcessMemoryCounters {
+    cb: UInt32
+    page/fault/count: UInt32
+    peak/working/set: UInt64
+    working/set: UInt64
+    quota/peak/paged/pool: UInt64
+    quota/paged/pool: UInt64
+    quota/peak/non/paged/pool: UInt64
+    quota/non/paged/pool: UInt64
+    pagefile/usage: UInt64
+    peak/pagefile/usage: UInt64
+}
+
+func Win32/Psapi/ProcessMemoryCounters/size() : UInt64 {
+    return 72
+}
+
+// ---------------------------------------------------------------------------
+// psapi.dll externs (real PE IAT imports).
+// ---------------------------------------------------------------------------
+
+@link(dll: \psapi, symbol: "EnumProcesses")
+extern func Win32/Psapi/EnumProcesses(ids: ptr<UInt32>, amount: UInt32, returned: ptr<UInt32>) : UInt32
+
+@link(dll: \psapi, symbol: "EnumProcessModules")
+extern func Win32/Psapi/EnumProcessModules(process: UInt64, modules: ptr<UInt64>, amount: UInt32, returned: ptr<UInt32>) : UInt32
+
+@link(dll: \psapi, symbol: "GetModuleBaseNameW")
+extern func Win32/Psapi/GetModuleBaseNameW(process: UInt64, module: UInt64, buffer: ptr<UInt16>, units: UInt32) : UInt32
+
+@link(dll: \psapi, symbol: "GetModuleFileNameExW")
+extern func Win32/Psapi/GetModuleFileNameExW(process: UInt64, module: UInt64, buffer: ptr<UInt16>, units: UInt32) : UInt32
+
+@link(dll: \psapi, symbol: "GetProcessMemoryInfo")
+extern func Win32/Psapi/GetProcessMemoryInfo(process: UInt64, counters: ptr<Win32/Psapi/ProcessMemoryCounters>, amount: UInt32) : UInt32
+
+@link(dll: \psapi, symbol: "GetProcessImageFileNameW")
+extern func Win32/Psapi/GetProcessImageFileNameW(process: UInt64, buffer: ptr<UInt16>, units: UInt32) : UInt32
+
+// ---------------------------------------------------------------------------
+// Process list.
+// ---------------------------------------------------------------------------
+
+func Win32/Psapi/processes(ids: ptr<UInt32>, amount: UInt32, returned: ptr<UInt32>) : Bool {
+    if ids == nil || returned == nil || amount == 0 {
+        return false
+    }
+    returned[0] = 0
+    return Win32/Psapi/EnumProcesses(ids, amount, returned) != 0
+}
+
+// Number of process ids the system reports.  `ids` may be nil to only count.
+func Win32/Psapi/process/count() : UInt32 {
+    var ids: [512]UInt32
+    var returned: UInt32 = 0
+    if !Win32/Psapi/processes(&ids[0], 2048, &returned) {
+        return 0
+    }
+    return returned ÷ 4
+}
+
+// True when `process/id` appears in the system process list.
+func Win32/Psapi/process/listed(process/id: UInt32) : Bool {
+    var ids: [2048]UInt32
+    var returned: UInt32 = 0
+    if !Win32/Psapi/processes(&ids[0], 8192, &returned) {
+        return false
+    }
+    let count: UInt32 = returned ÷ 4
+    var i: UInt32 = 0
+    while i < count {
+        if ids[i] == process/id {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Module list.
+// ---------------------------------------------------------------------------
+
+func Win32/Psapi/modules(process: UInt64, modules: ptr<UInt64>, amount: UInt32, returned: ptr<UInt32>) : Bool {
+    if process == 0 || modules == nil || returned == nil || amount == 0 {
+        return false
+    }
+    returned[0] = 0
+    return Win32/Psapi/EnumProcessModules(process, modules, amount, returned) != 0
+}
+
+// Number of modules loaded in `process` (0 when the process cannot be queried).
+func Win32/Psapi/module/count(process: UInt64) : UInt32 {
+    if process == 0 {
+        return 0
+    }
+    var modules: [512]UInt64
+    var returned: UInt32 = 0
+    if !Win32/Psapi/modules(process, &modules[0], 4096, &returned) {
+        return 0
+    }
+    return returned ÷ 8
+}
+
+// Module handle `index` of `process` (0 when out of range).
+func Win32/Psapi/module/handle(process: UInt64, index: UInt32) : UInt64 {
+    if process == 0 || index >= 512 {
+        return 0
+    }
+    var modules: [512]UInt64
+    var returned: UInt32 = 0
+    if !Win32/Psapi/modules(process, &modules[0], 4096, &returned) {
+        return 0
+    }
+    if (index as UInt64) * 8 >= returned as UInt64 {
+        return 0
+    }
+    return modules[index]
+}
+
+// ---------------------------------------------------------------------------
+// Module names.
+// ---------------------------------------------------------------------------
+
+func Win32/Psapi/module/base/name/wide(process: UInt64, module: UInt64, buffer: ptr<UInt16>, units: UInt32) : UInt32 {
+    if process == 0 || module == 0 || buffer == nil || units == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    return Win32/Psapi/GetModuleBaseNameW(process, module, buffer, units)
+}
+
+// File name (base name) of a module as UTF-8.  Returns the byte count.
+func Win32/Psapi/module/base/name/utf8(process: UInt64, module: UInt64, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [1024]UInt16
+    let units: UInt32 = Win32/Psapi/module/base/name/wide(process, module, &wide[0], 1024)
+    if units == 0 {
+        return 0
+    }
+    wide[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+func Win32/Psapi/module/path/wide(process: UInt64, module: UInt64, buffer: ptr<UInt16>, units: UInt32) : UInt32 {
+    if process == 0 || module == 0 || buffer == nil || units == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    return Win32/Psapi/GetModuleFileNameExW(process, module, buffer, units)
+}
+
+// Full path of a module as UTF-8.  Returns the byte count.
+func Win32/Psapi/module/path/utf8(process: UInt64, module: UInt64, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [2048]UInt16
+    let units: UInt32 = Win32/Psapi/module/path/wide(process, module, &wide[0], 2048)
+    if units == 0 || (units as UInt64) >= 2048 {
+        return 0
+    }
+    wide[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// NT image path of a process (`\Device\HarddiskVolumeX\...`) as UTF-8.
+func Win32/Psapi/image/path/utf8(process: UInt64, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if process == 0 || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    var wide: [2048]UInt16
+    let units: UInt32 = Win32/Psapi/GetProcessImageFileNameW(process, &wide[0], 2048)
+    if units == 0 || (units as UInt64) >= 2048 {
+        return 0
+    }
+    wide[units] = 0
+    let written: UInt64 = Win32/Base/utf8/from/wide(&wide[0], buffer, capacity)
+    if written == Win32/Base/Text/Failed {
+        buffer[0] = 0
+        return 0
+    }
+    return written
+}
+
+// ---------------------------------------------------------------------------
+// Memory counters.
+// ---------------------------------------------------------------------------
+
+func Win32/Psapi/memory(process: UInt64, counters: ptr<Win32/Psapi/ProcessMemoryCounters>) : Bool {
+    if process == 0 || counters == nil {
+        return false
+    }
+    counters\cb = 72
+    counters\page/fault/count = 0
+    counters\peak/working/set = 0
+    counters\working/set = 0
+    counters\quota/peak/paged/pool = 0
+    counters\quota/paged/pool = 0
+    counters\quota/peak/non/paged/pool = 0
+    counters\quota/non/paged/pool = 0
+    counters\pagefile/usage = 0
+    counters\peak/pagefile/usage = 0
+    if Win32/Psapi/GetProcessMemoryInfo(process, counters, 72) == 0 {
+        return false
+    }
+    return counters\cb == 72
+}

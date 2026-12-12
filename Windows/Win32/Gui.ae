@@ -1,0 +1,1183 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Gui - user32.dll windowing for Windows x64.
+//
+// This is the documented Win32 window layer behind the Aura/Flux consumers: a
+// caller registers a class with `Win32/Gui/register/class`, creates a window
+// with `Win32/Gui/window/create`, pumps messages with `Win32/Gui/message/get`
+// plus `Win32/Gui/message/dispatch`, and draws with the GDI module.
+//
+// Callback ABI: passing `&SomeFunction` to an import makes the compiler emit a
+// Microsoft x64 ABI thunk, so a WNDPROC / TIMERPROC / EnumWindows callback is an
+// ordinary Aethelium function with the documented Windows parameters.  Windows
+// calls the thunk; the thunk forwards to the SysV body.  A WNDPROC must return
+// Int64 (LRESULT), a TIMERPROC Void, and an EnumWindows callback Int32 (BOOL).
+//
+// All structure layouts are byte-exact for x64: WNDCLASSEXW 80, MSG 48,
+// PAINTSTRUCT 72, WINDOWPLACEMENT 44, MONITORINFO 40, CREATESTRUCTW 80,
+// WINDOWCOMPOSITIONATTRIBDATA 24, POINT 8, RECT 16, MARGINS 16.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Text
+
+use "../ABI/user32.aecb"
+use "../ABI/kernel32.aecb"
+
+let Win32/Gui/HWND/MESSAGE: UInt64 = 0xFFFFFFFFFFFFFFFD
+let Win32/Gui/HWND/TOPMOST: UInt64 = 0xFFFFFFFFFFFFFFFF
+let Win32/Gui/HWND/NOTOPMOST: UInt64 = 0xFFFFFFFFFFFFFFFE
+let Win32/Gui/HWND/TOP: UInt64 = 0
+let Win32/Gui/HWND/BOTTOM: UInt64 = 1
+let Win32/Gui/HWND/BROADCAST: UInt64 = 0x000000000000FFFF
+
+let Win32/Gui/CW/USEDEFAULT: Int32 = 0x80000000 as Int32
+
+let Win32/Gui/TRUE: Int32 = 1
+let Win32/Gui/FALSE: Int32 = 0
+let Win32/Gui/INFINITE: UInt32 = 0xFFFFFFFF
+
+// ---------------------------------------------------------------------------
+// Structures.
+// ---------------------------------------------------------------------------
+
+@packed
+struct Win32/Gui/Point {
+    x: Int32
+    y: Int32
+}
+
+@packed
+struct Win32/Gui/Size {
+    cx: Int32
+    cy: Int32
+}
+
+@packed
+struct Win32/Gui/Rect {
+    left: Int32
+    top: Int32
+    right: Int32
+    bottom: Int32
+}
+
+@packed
+struct Win32/Gui/Margins {
+    left: Int32
+    right: Int32
+    top: Int32
+    bottom: Int32
+}
+
+@packed
+struct Win32/Gui/WndClassEx {
+    size: UInt32
+    style: UInt32
+    wndproc: UInt64
+    cls/extra: Int32
+    wnd/extra: Int32
+    instance: UInt64
+    icon: UInt64
+    cursor: UInt64
+    background: UInt64
+    menu/name: UInt64
+    class/name: UInt64
+    icon/small: UInt64
+}
+
+@packed
+struct Win32/Gui/Msg {
+    hwnd: UInt64
+    message: UInt32
+    pad: UInt32
+    wparam: UInt64
+    lparam: Int64
+    stamp: UInt32
+    pt: Win32/Gui/Point
+    private: UInt32
+}
+
+@packed
+struct Win32/Gui/PaintStruct {
+    dc: UInt64
+    erase: Int32
+    paint: Win32/Gui/Rect
+    restore: Int32
+    inc/update: Int32
+    reserved: [32]UInt8
+    pad: [4]UInt8
+}
+
+@packed
+struct Win32/Gui/WindowPlacement {
+    length: UInt32
+    flags: UInt32
+    show: UInt32
+    min/position: Win32/Gui/Point
+    max/position: Win32/Gui/Point
+    normal/position: Win32/Gui/Rect
+}
+
+@packed
+struct Win32/Gui/MonitorInfo {
+    size: UInt32
+    monitor: Win32/Gui/Rect
+    work: Win32/Gui/Rect
+    flags: UInt32
+}
+
+@packed
+struct Win32/Gui/CreateStruct {
+    create/params: ptr<Void>
+    instance: UInt64
+    menu: UInt64
+    parent: UInt64
+    height: Int32
+    width: Int32
+    y: Int32
+    x: Int32
+    style: Int32
+    ex/style: Int32
+    name: ptr<UInt16>
+    class/name: ptr<UInt16>
+}
+
+@packed
+struct Win32/Gui/WindowCompositionData {
+    attrib: UInt32
+    pad: UInt32
+    data: ptr<Void>
+    data/size: UInt64
+}
+
+@packed
+struct Win32/Gui/MinMaxInfo {
+    reserved: Win32/Gui/Point
+    max/size: Win32/Gui/Point
+    max/position: Win32/Gui/Point
+    min/track: Win32/Gui/Point
+    max/track: Win32/Gui/Point
+}
+
+// ---------------------------------------------------------------------------
+// Constants (documented Win32 values).
+// ---------------------------------------------------------------------------
+
+let Win32/Gui/CS/VREDRAW: UInt32 = 0x0001
+let Win32/Gui/CS/HREDRAW: UInt32 = 0x0002
+let Win32/Gui/CS/DBLCLKS: UInt32 = 0x0008
+let Win32/Gui/CS/OWNDC: UInt32 = 0x0020
+let Win32/Gui/CS/CLASSDC: UInt32 = 0x0040
+let Win32/Gui/CS/PARENTDC: UInt32 = 0x0080
+let Win32/Gui/CS/NOCLOSE: UInt32 = 0x0200
+let Win32/Gui/CS/SAVEBITS: UInt32 = 0x0800
+let Win32/Gui/CS/BYTEALIGNCLIENT: UInt32 = 0x1000
+let Win32/Gui/CS/BYTEALIGNWINDOW: UInt32 = 0x2000
+let Win32/Gui/CS/GLOBALCLASS: UInt32 = 0x4000
+let Win32/Gui/CS/DROPSHADOW: UInt32 = 0x00020000
+
+let Win32/Gui/WS/OVERLAPPED: UInt32 = 0x00000000
+let Win32/Gui/WS/POPUP: UInt32 = 0x80000000
+let Win32/Gui/WS/CHILD: UInt32 = 0x40000000
+let Win32/Gui/WS/MINIMIZE: UInt32 = 0x20000000
+let Win32/Gui/WS/VISIBLE: UInt32 = 0x10000000
+let Win32/Gui/WS/DISABLED: UInt32 = 0x08000000
+let Win32/Gui/WS/CLIPSIBLINGS: UInt32 = 0x04000000
+let Win32/Gui/WS/CLIPCHILDREN: UInt32 = 0x02000000
+let Win32/Gui/WS/MAXIMIZE: UInt32 = 0x01000000
+let Win32/Gui/WS/CAPTION: UInt32 = 0x00C00000
+let Win32/Gui/WS/BORDER: UInt32 = 0x00800000
+let Win32/Gui/WS/DLGFRAME: UInt32 = 0x00400000
+let Win32/Gui/WS/VSCROLL: UInt32 = 0x00200000
+let Win32/Gui/WS/HSCROLL: UInt32 = 0x00100000
+let Win32/Gui/WS/SYSMENU: UInt32 = 0x00080000
+let Win32/Gui/WS/THICKFRAME: UInt32 = 0x00040000
+let Win32/Gui/WS/MINIMIZEBOX: UInt32 = 0x00020000
+let Win32/Gui/WS/MAXIMIZEBOX: UInt32 = 0x00010000
+let Win32/Gui/WS/TABSTOP: UInt32 = 0x00010000
+let Win32/Gui/WS/GROUP: UInt32 = 0x00020000
+let Win32/Gui/WS/OVERLAPPEDWINDOW: UInt32 = 0x00CF0000
+let Win32/Gui/WS/POPUPWINDOW: UInt32 = 0x80880000
+
+let Win32/Gui/WS/EX/DLGMODALFRAME: UInt32 = 0x00000001
+let Win32/Gui/WS/EX/NOPARENTNOTIFY: UInt32 = 0x00000004
+let Win32/Gui/WS/EX/TOPMOST: UInt32 = 0x00000008
+let Win32/Gui/WS/EX/TRANSPARENT: UInt32 = 0x00000020
+let Win32/Gui/WS/EX/TOOLWINDOW: UInt32 = 0x00000080
+let Win32/Gui/WS/EX/WINDOWEDGE: UInt32 = 0x00000100
+let Win32/Gui/WS/EX/CLIENTEDGE: UInt32 = 0x00000200
+let Win32/Gui/WS/EX/CONTEXTHELP: UInt32 = 0x00000400
+let Win32/Gui/WS/EX/RIGHT: UInt32 = 0x00001000
+let Win32/Gui/WS/EX/RTLREADING: UInt32 = 0x00002000
+let Win32/Gui/WS/EX/LEFTSCROLLBAR: UInt32 = 0x00004000
+let Win32/Gui/WS/EX/CONTROLPARENT: UInt32 = 0x00010000
+let Win32/Gui/WS/EX/STATICEDGE: UInt32 = 0x00020000
+let Win32/Gui/WS/EX/APPWINDOW: UInt32 = 0x00040000
+let Win32/Gui/WS/EX/LAYERED: UInt32 = 0x00080000
+let Win32/Gui/WS/EX/NOINHERITLAYOUT: UInt32 = 0x00100000
+let Win32/Gui/WS/EX/NOREDIRECTIONBITMAP: UInt32 = 0x00200000
+let Win32/Gui/WS/EX/LAYOUTRTL: UInt32 = 0x00400000
+let Win32/Gui/WS/EX/COMPOSITED: UInt32 = 0x02000000
+let Win32/Gui/WS/EX/NOACTIVATE: UInt32 = 0x08000000
+
+let Win32/Gui/SW/HIDE: UInt32 = 0
+let Win32/Gui/SW/SHOWNORMAL: UInt32 = 1
+let Win32/Gui/SW/SHOWMINIMIZED: UInt32 = 2
+let Win32/Gui/SW/SHOWMAXIMIZED: UInt32 = 3
+let Win32/Gui/SW/SHOWNOACTIVATE: UInt32 = 4
+let Win32/Gui/SW/SHOW: UInt32 = 5
+let Win32/Gui/SW/MINIMIZE: UInt32 = 6
+let Win32/Gui/SW/SHOWMINNOACTIVE: UInt32 = 7
+let Win32/Gui/SW/SHOWNA: UInt32 = 8
+let Win32/Gui/SW/RESTORE: UInt32 = 9
+let Win32/Gui/SW/SHOWDEFAULT: UInt32 = 10
+let Win32/Gui/SW/FORCEMINIMIZE: UInt32 = 11
+
+let Win32/Gui/WM/NULL: UInt32 = 0x0000
+let Win32/Gui/WM/CREATE: UInt32 = 0x0001
+let Win32/Gui/WM/DESTROY: UInt32 = 0x0002
+let Win32/Gui/WM/MOVE: UInt32 = 0x0003
+let Win32/Gui/WM/SIZE: UInt32 = 0x0005
+let Win32/Gui/WM/ACTIVATE: UInt32 = 0x0006
+let Win32/Gui/WM/SETFOCUS: UInt32 = 0x0007
+let Win32/Gui/WM/KILLFOCUS: UInt32 = 0x0008
+let Win32/Gui/WM/ENABLE: UInt32 = 0x000A
+let Win32/Gui/WM/SETTEXT: UInt32 = 0x000C
+let Win32/Gui/WM/GETTEXT: UInt32 = 0x000D
+let Win32/Gui/WM/PAINT: UInt32 = 0x000F
+let Win32/Gui/WM/CLOSE: UInt32 = 0x0010
+let Win32/Gui/WM/QUIT: UInt32 = 0x0012
+let Win32/Gui/WM/ERASEBKGND: UInt32 = 0x0014
+let Win32/Gui/WM/SHOWWINDOW: UInt32 = 0x0018
+let Win32/Gui/WM/SETTINGCHANGE: UInt32 = 0x001A
+let Win32/Gui/WM/CTLCOLORMSGBOX: UInt32 = 0x0132
+let Win32/Gui/WM/CTLCOLOREDIT: UInt32 = 0x0133
+let Win32/Gui/WM/CTLCOLORLISTBOX: UInt32 = 0x0134
+let Win32/Gui/WM/CTLCOLORBTN: UInt32 = 0x0135
+let Win32/Gui/WM/CTLCOLORDLG: UInt32 = 0x0136
+let Win32/Gui/WM/CTLCOLORSCROLLBAR: UInt32 = 0x0137
+let Win32/Gui/WM/CTLCOLORSTATIC: UInt32 = 0x0138
+let Win32/Gui/WM/SETFONT: UInt32 = 0x0030
+let Win32/Gui/WM/COMMAND: UInt32 = 0x0111
+let Win32/Gui/WM/SYSCOMMAND: UInt32 = 0x0112
+let Win32/Gui/WM/TIMER: UInt32 = 0x0113
+let Win32/Gui/WM/HSCROLL: UInt32 = 0x0114
+let Win32/Gui/WM/VSCROLL: UInt32 = 0x0115
+let Win32/Gui/WM/MOUSEMOVE: UInt32 = 0x0200
+let Win32/Gui/WM/LBUTTONDOWN: UInt32 = 0x0201
+let Win32/Gui/WM/LBUTTONUP: UInt32 = 0x0202
+let Win32/Gui/WM/LBUTTONDBLCLK: UInt32 = 0x0203
+let Win32/Gui/WM/RBUTTONDOWN: UInt32 = 0x0204
+let Win32/Gui/WM/RBUTTONUP: UInt32 = 0x0205
+let Win32/Gui/WM/RBUTTONDBLCLK: UInt32 = 0x0206
+let Win32/Gui/WM/MBUTTONDOWN: UInt32 = 0x0207
+let Win32/Gui/WM/MBUTTONUP: UInt32 = 0x0208
+let Win32/Gui/WM/MOUSEWHEEL: UInt32 = 0x020A
+let Win32/Gui/WM/KEYDOWN: UInt32 = 0x0100
+let Win32/Gui/WM/KEYUP: UInt32 = 0x0101
+let Win32/Gui/WM/CHAR: UInt32 = 0x0102
+let Win32/Gui/WM/DEADCHAR: UInt32 = 0x0103
+let Win32/Gui/WM/SYSKEYDOWN: UInt32 = 0x0104
+let Win32/Gui/WM/SYSKEYUP: UInt32 = 0x0105
+let Win32/Gui/WM/SYSCHAR: UInt32 = 0x0106
+let Win32/Gui/WM/DPICHANGED: UInt32 = 0x02E0
+let Win32/Gui/WM/HOTKEY: UInt32 = 0x0312
+let Win32/Gui/WM/APP: UInt32 = 0x8000
+let Win32/Gui/WM/NCCREATE: UInt32 = 0x0081
+let Win32/Gui/WM/NCDESTROY: UInt32 = 0x0082
+let Win32/Gui/WM/NCCALCSIZE: UInt32 = 0x0083
+let Win32/Gui/WM/NCPAINT: UInt32 = 0x0085
+let Win32/Gui/WM/NCACTIVATE: UInt32 = 0x0086
+let Win32/Gui/WM/GETMINMAXINFO: UInt32 = 0x0024
+
+let Win32/Gui/GWL/WNDPROC: Int32 = -4
+let Win32/Gui/GWL/HINSTANCE: Int32 = -6
+let Win32/Gui/GWL/HWNDPARENT: Int32 = -8
+let Win32/Gui/GWL/ID: Int32 = -12
+let Win32/Gui/GWL/STYLE: Int32 = -16
+let Win32/Gui/GWL/EXSTYLE: Int32 = -20
+let Win32/Gui/GWL/USERDATA: Int32 = -21
+
+let Win32/Gui/SWP/NOSIZE: UInt32 = 0x0001
+let Win32/Gui/SWP/NOMOVE: UInt32 = 0x0002
+let Win32/Gui/SWP/NOZORDER: UInt32 = 0x0004
+let Win32/Gui/SWP/NOREDRAW: UInt32 = 0x0008
+let Win32/Gui/SWP/NOACTIVATE: UInt32 = 0x0010
+let Win32/Gui/SWP/FRAMECHANGED: UInt32 = 0x0020
+let Win32/Gui/SWP/SHOWWINDOW: UInt32 = 0x0040
+let Win32/Gui/SWP/HIDEWINDOW: UInt32 = 0x0080
+let Win32/Gui/SWP/NOCOPYBITS: UInt32 = 0x0100
+let Win32/Gui/SWP/NOOWNERZORDER: UInt32 = 0x0200
+let Win32/Gui/SWP/NOSENDCHANGING: UInt32 = 0x0400
+let Win32/Gui/SWP/ASYNCWINDOWPOS: UInt32 = 0x4000
+
+let Win32/Gui/CURSOR/ARROW: Int32 = 32512
+let Win32/Gui/CURSOR/IBEAM: Int32 = 32513
+let Win32/Gui/CURSOR/WAIT: Int32 = 32514
+let Win32/Gui/CURSOR/CROSS: Int32 = 32515
+let Win32/Gui/CURSOR/UPARROW: Int32 = 32516
+let Win32/Gui/CURSOR/SIZENWSE: Int32 = 32642
+let Win32/Gui/CURSOR/SIZENESW: Int32 = 32643
+let Win32/Gui/CURSOR/SIZEWE: Int32 = 32644
+let Win32/Gui/CURSOR/SIZENS: Int32 = 32645
+let Win32/Gui/CURSOR/SIZEALL: Int32 = 32646
+let Win32/Gui/CURSOR/NO: Int32 = 32648
+let Win32/Gui/CURSOR/HAND: Int32 = 32649
+let Win32/Gui/CURSOR/APPSTARTING: Int32 = 32650
+let Win32/Gui/CURSOR/HELP: Int32 = 32651
+
+let Win32/Gui/ICON/APPLICATION: Int32 = 32512
+let Win32/Gui/ICON/ERROR: Int32 = 32513
+let Win32/Gui/ICON/QUESTION: Int32 = 32514
+let Win32/Gui/ICON/WARNING: Int32 = 32515
+let Win32/Gui/ICON/INFORMATION: Int32 = 32516
+let Win32/Gui/ICON/SHIELD: Int32 = 32518
+
+let Win32/Gui/MB/OK: UInt32 = 0x00000000
+let Win32/Gui/MB/OKCANCEL: UInt32 = 0x00000001
+let Win32/Gui/MB/YESNO: UInt32 = 0x00000004
+let Win32/Gui/MB/YESNOCANCEL: UInt32 = 0x00000003
+let Win32/Gui/MB/ICONERROR: UInt32 = 0x00000010
+let Win32/Gui/MB/ICONQUESTION: UInt32 = 0x00000020
+let Win32/Gui/MB/ICONWARNING: UInt32 = 0x00000030
+let Win32/Gui/MB/ICONINFORMATION: UInt32 = 0x00000040
+let Win32/Gui/MB/DEFBUTTON2: UInt32 = 0x00000100
+let Win32/Gui/MB/SETFOREGROUND: UInt32 = 0x00010000
+let Win32/Gui/MB/TOPMOST: UInt32 = 0x00040000
+
+let Win32/Gui/SM/CXSCREEN: Int32 = 0
+let Win32/Gui/SM/CYSCREEN: Int32 = 1
+let Win32/Gui/SM/CXVSCROLL: Int32 = 2
+let Win32/Gui/SM/CYHSCROLL: Int32 = 3
+let Win32/Gui/SM/CYCAPTION: Int32 = 4
+let Win32/Gui/SM/CXBORDER: Int32 = 5
+let Win32/Gui/SM/CYBORDER: Int32 = 6
+let Win32/Gui/SM/CXDLGFRAME: Int32 = 7
+let Win32/Gui/SM/CYDLGFRAME: Int32 = 8
+let Win32/Gui/SM/CXICON: Int32 = 11
+let Win32/Gui/SM/CYICON: Int32 = 12
+let Win32/Gui/SM/CXCURSOR: Int32 = 13
+let Win32/Gui/SM/CYCURSOR: Int32 = 14
+let Win32/Gui/SM/CYMENU: Int32 = 15
+let Win32/Gui/SM/CXFULLSCREEN: Int32 = 16
+let Win32/Gui/SM/CYFULLSCREEN: Int32 = 17
+let Win32/Gui/SM/CXFRAME: Int32 = 32
+let Win32/Gui/SM/CYFRAME: Int32 = 33
+let Win32/Gui/SM/CXMINTRACK: Int32 = 34
+let Win32/Gui/SM/CYMINTRACK: Int32 = 35
+let Win32/Gui/SM/CXDOUBLECLK: Int32 = 36
+let Win32/Gui/SM/CYDOUBLECLK: Int32 = 37
+let Win32/Gui/SM/CMOUSEBUTTONS: Int32 = 43
+let Win32/Gui/SM/CXPADDEDBORDER: Int32 = 92
+
+// DPI_AWARENESS_CONTEXT values are pre-defined pseudo handles.
+let Win32/Gui/DPI/UNAWARE: UInt64 = 0xFFFFFFFFFFFFFFFF
+let Win32/Gui/DPI/SYSTEM/AWARE: UInt64 = 0xFFFFFFFFFFFFFFFE
+let Win32/Gui/DPI/PER/MONITOR: UInt64 = 0xFFFFFFFFFFFFFFFD
+let Win32/Gui/DPI/PER/MONITOR/V2: UInt64 = 0xFFFFFFFFFFFFFFFC
+let Win32/Gui/DPI/UNAWARE/GDISCALED: UInt64 = 0xFFFFFFFFFFFFFFFB
+
+let Win32/Gui/MONITOR/DEFAULT/TO/NULL: UInt32 = 0
+let Win32/Gui/MONITOR/DEFAULT/TO/PRIMARY: UInt32 = 1
+let Win32/Gui/MONITOR/DEFAULT/TO/NEAREST: UInt32 = 2
+let Win32/Gui/MONITOR/FLAG/PRIMARY: UInt32 = 1
+
+let Win32/Gui/MOD/ALT: UInt32 = 0x0001
+let Win32/Gui/MOD/CONTROL: UInt32 = 0x0002
+let Win32/Gui/MOD/SHIFT: UInt32 = 0x0004
+let Win32/Gui/MOD/WIN: UInt32 = 0x0008
+let Win32/Gui/MOD/NOREPEAT: UInt32 = 0x4000
+
+let Win32/Gui/WCA/USE/ACCENT/POLICY: UInt32 = 19
+let Win32/Gui/ACCENT/ENABLE/BLUR/BEHIND: UInt32 = 0x00000001
+let Win32/Gui/ACCENT/ENABLE/ACRYLIC/BLUR/BEHIND: UInt32 = 0x00000002
+let Win32/Gui/ACCENT/ENABLE/TRANSPARENT/GRADIENT: UInt32 = 0x00000004
+let Win32/Gui/ACCENT/FLAG/DRAW/BORDER: UInt32 = 0x00000020
+
+let Win32/Gui/PAINT/BACKGROUND: Int32 = 1
+let Win32/Gui/PAINT/PAINT: Int32 = 2
+
+let Win32/Gui/PM/REMOVE: UInt32 = 0x0001
+let Win32/Gui/PM/NOREMOVE: UInt32 = 0x0000
+let Win32/Gui/PM/NOYIELD: UInt32 = 0x0002
+let Win32/Gui/PM/QS/INPUT: UInt32 = 0x0004
+let Win32/Gui/PM/QS/POSTMESSAGE: UInt32 = 0x0008
+
+// ---------------------------------------------------------------------------
+// Imports.  user32 for windows/messages, kernel32 for the module handle.
+// ---------------------------------------------------------------------------
+
+@link(dll: "kernel32", symbol: "GetModuleHandleW")
+extern func Win32/Gui/GetModuleHandleW(name: ptr<UInt16>) : UInt64
+
+@link(dll: "kernel32", symbol: "GetLastError")
+extern func Win32/Gui/GetLastError() : UInt32
+
+@link(dll: "user32", symbol: "RegisterClassExW")
+extern func Win32/Gui/RegisterClassExW(desc: ptr<Win32/Gui/WndClassEx>) : UInt16
+
+@link(dll: "user32", symbol: "UnregisterClassW")
+extern func Win32/Gui/UnregisterClassW(name: ptr<UInt16>, instance: UInt64) : Int32
+
+@link(dll: "user32", symbol: "CreateWindowExW")
+extern func Win32/Gui/CreateWindowExW(ex/style: UInt32, class/name: ptr<UInt16>,
+                                      title: ptr<UInt16>, style: UInt32,
+                                      x: Int32, y: Int32, width: Int32, height: Int32,
+                                      parent: UInt64, menu: UInt64, instance: UInt64,
+                                      param: ptr<Void>) : UInt64
+
+@link(dll: "user32", symbol: "DestroyWindow")
+extern func Win32/Gui/DestroyWindow(hwnd: UInt64) : Int32
+
+@link(dll: "user32", symbol: "DefWindowProcW")
+extern func Win32/Gui/DefWindowProcW(hwnd: UInt64, msg: UInt32, wp: UInt64, lp: Int64) : Int64
+
+@link(dll: "user32", symbol: "ShowWindow")
+extern func Win32/Gui/ShowWindow(hwnd: UInt64, cmd: Int32) : Int32
+
+@link(dll: "user32", symbol: "ShowWindowAsync")
+extern func Win32/Gui/ShowWindowAsync(hwnd: UInt64, cmd: Int32) : Int32
+
+@link(dll: "user32", symbol: "UpdateWindow")
+extern func Win32/Gui/UpdateWindow(hwnd: UInt64) : Int32
+
+@link(dll: "user32", symbol: "GetMessageW")
+extern func Win32/Gui/GetMessageW(msg: ptr<Win32/Gui/Msg>, hwnd: UInt64,
+                                  min: UInt32, max: UInt32) : Int32
+
+@link(dll: "user32", symbol: "PeekMessageW")
+extern func Win32/Gui/PeekMessageW(msg: ptr<Win32/Gui/Msg>, hwnd: UInt64,
+                                   min: UInt32, max: UInt32, take: UInt32) : Int32
+
+@link(dll: "user32", symbol: "TranslateMessage")
+extern func Win32/Gui/TranslateMessage(msg: ptr<Win32/Gui/Msg>) : Int32
+
+@link(dll: "user32", symbol: "DispatchMessageW")
+extern func Win32/Gui/DispatchMessageW(msg: ptr<Win32/Gui/Msg>) : Int64
+
+@link(dll: "user32", symbol: "PostQuitMessage")
+extern func Win32/Gui/PostQuitMessage(code: Int32) : Void
+
+@link(dll: "user32", symbol: "SendMessageW")
+extern func Win32/Gui/SendMessageW(hwnd: UInt64, msg: UInt32, wp: UInt64, lp: Int64) : Int64
+
+@link(dll: "user32", symbol: "PostMessageW")
+extern func Win32/Gui/PostMessageW(hwnd: UInt64, msg: UInt32, wp: UInt64, lp: Int64) : Int32
+
+@link(dll: "user32", symbol: "SetWindowTextW")
+extern func Win32/Gui/SetWindowTextW(hwnd: UInt64, text: ptr<UInt16>) : Int32
+
+@link(dll: "user32", symbol: "GetWindowTextW")
+extern func Win32/Gui/GetWindowTextW(hwnd: UInt64, text: ptr<UInt16>, capacity: Int32) : Int32
+
+@link(dll: "user32", symbol: "GetWindowLongPtrW")
+extern func Win32/Gui/GetWindowLongPtrW(hwnd: UInt64, index: Int32) : Int64
+
+@link(dll: "user32", symbol: "SetWindowLongPtrW")
+extern func Win32/Gui/SetWindowLongPtrW(hwnd: UInt64, index: Int32, value: Int64) : Int64
+
+@link(dll: "user32", symbol: "GetClientRect")
+extern func Win32/Gui/GetClientRect(hwnd: UInt64, rect: ptr<Win32/Gui/Rect>) : Int32
+
+@link(dll: "user32", symbol: "GetWindowRect")
+extern func Win32/Gui/GetWindowRect(hwnd: UInt64, rect: ptr<Win32/Gui/Rect>) : Int32
+
+@link(dll: "user32", symbol: "ScreenToClient")
+extern func Win32/Gui/ScreenToClient(hwnd: UInt64, point: ptr<Win32/Gui/Point>) : Int32
+
+@link(dll: "user32", symbol: "ClientToScreen")
+extern func Win32/Gui/ClientToScreen(hwnd: UInt64, point: ptr<Win32/Gui/Point>) : Int32
+
+@link(dll: "user32", symbol: "InvalidateRect")
+extern func Win32/Gui/InvalidateRect(hwnd: UInt64, rect: ptr<Win32/Gui/Rect>, erase: Int32) : Int32
+
+@link(dll: "user32", symbol: "BeginPaint")
+extern func Win32/Gui/BeginPaint(hwnd: UInt64, paint: ptr<Win32/Gui/PaintStruct>) : UInt64
+
+@link(dll: "user32", symbol: "EndPaint")
+extern func Win32/Gui/EndPaint(hwnd: UInt64, paint: ptr<Win32/Gui/PaintStruct>) : Int32
+
+@link(dll: "user32", symbol: "GetDC")
+extern func Win32/Gui/GetDC(hwnd: UInt64) : UInt64
+
+@link(dll: "user32", symbol: "ReleaseDC")
+extern func Win32/Gui/ReleaseDC(hwnd: UInt64, dc: UInt64) : Int32
+
+@link(dll: "user32", symbol: "AdjustWindowRectEx")
+extern func Win32/Gui/AdjustWindowRectEx(rect: ptr<Win32/Gui/Rect>, style: UInt32,
+                                         menu: Int32, ex/style: UInt32) : Int32
+
+@link(dll: "user32", symbol: "LoadCursorW")
+extern func Win32/Gui/LoadCursorW(instance: UInt64, name: ptr<UInt16>) : UInt64
+
+@link(dll: "user32", symbol: "LoadIconW")
+extern func Win32/Gui/LoadIconW(instance: UInt64, name: ptr<UInt16>) : UInt64
+
+@link(dll: "user32", symbol: "MessageBoxW")
+extern func Win32/Gui/MessageBoxW(parent: UInt64, text: ptr<UInt16>,
+                                  title: ptr<UInt16>, flags: UInt32) : Int32
+
+@link(dll: "user32", symbol: "SetTimer")
+extern func Win32/Gui/SetTimer(hwnd: UInt64, id: UInt64, milliseconds: UInt32,
+                               callback: ptr<Void>) : UInt64
+
+@link(dll: "user32", symbol: "KillTimer")
+extern func Win32/Gui/KillTimer(hwnd: UInt64, id: UInt64) : Int32
+
+@link(dll: "user32", symbol: "GetCursorPos")
+extern func Win32/Gui/GetCursorPos(point: ptr<Win32/Gui/Point>) : Int32
+
+@link(dll: "user32", symbol: "SetCursorPos")
+extern func Win32/Gui/SetCursorPos(x: Int32, y: Int32) : Int32
+
+@link(dll: "user32", symbol: "SetWindowPos")
+extern func Win32/Gui/SetWindowPos(hwnd: UInt64, after: UInt64,
+                                   x: Int32, y: Int32, width: Int32, height: Int32,
+                                   flags: UInt32) : Int32
+
+@link(dll: "user32", symbol: "SetForegroundWindow")
+extern func Win32/Gui/SetForegroundWindow(hwnd: UInt64) : Int32
+
+@link(dll: "user32", symbol: "BringWindowToTop")
+extern func Win32/Gui/BringWindowToTop(hwnd: UInt64) : Int32
+
+@link(dll: "user32", symbol: "IsWindow")
+extern func Win32/Gui/IsWindow(hwnd: UInt64) : Int32
+
+@link(dll: "user32", symbol: "IsWindowVisible")
+extern func Win32/Gui/IsWindowVisible(hwnd: UInt64) : Int32
+
+@link(dll: "user32", symbol: "GetSystemMetrics")
+extern func Win32/Gui/GetSystemMetrics(index: Int32) : Int32
+
+@link(dll: "user32", symbol: "RegisterHotKey")
+extern func Win32/Gui/RegisterHotKey(hwnd: UInt64, id: Int32, modifiers: UInt32, key: UInt32) : Int32
+
+@link(dll: "user32", symbol: "UnregisterHotKey")
+extern func Win32/Gui/UnregisterHotKey(hwnd: UInt64, id: Int32) : Int32
+
+@link(dll: "user32", symbol: "SetWindowCompositionAttribute")
+extern func Win32/Gui/SetWindowCompositionAttribute(hwnd: UInt64,
+                                                    data: ptr<Win32/Gui/WindowCompositionData>) : Int32
+
+@link(dll: "user32", symbol: "GetDpiForWindow")
+extern func Win32/Gui/GetDpiForWindow(hwnd: UInt64) : UInt32
+
+@link(dll: "user32", symbol: "SetProcessDpiAwarenessContext")
+extern func Win32/Gui/SetProcessDpiAwarenessContext(context: UInt64) : Int32
+
+@link(dll: "user32", symbol: "MonitorFromWindow")
+extern func Win32/Gui/MonitorFromWindow(hwnd: UInt64, flags: UInt32) : UInt64
+
+@link(dll: "user32", symbol: "MonitorFromPoint")
+extern func Win32/Gui/MonitorFromPoint(point: Win32/Gui/Point, flags: UInt32) : UInt64
+
+@link(dll: "user32", symbol: "GetMonitorInfoW")
+extern func Win32/Gui/GetMonitorInfoW(monitor: UInt64, info: ptr<Win32/Gui/MonitorInfo>) : Int32
+
+@link(dll: "user32", symbol: "EnumWindows")
+extern func Win32/Gui/EnumWindows(callback: UInt64, param: UInt64) : Int32
+
+@link(dll: "user32", symbol: "GetWindowThreadProcessId")
+extern func Win32/Gui/GetWindowThreadProcessId(hwnd: UInt64, process: ptr<UInt32>) : UInt32
+
+@link(dll: "user32", symbol: "GetWindowPlacement")
+extern func Win32/Gui/GetWindowPlacement(hwnd: UInt64, placement: ptr<Win32/Gui/WindowPlacement>) : Int32
+
+@link(dll: "user32", symbol: "SetWindowPlacement")
+extern func Win32/Gui/SetWindowPlacement(hwnd: UInt64, placement: ptr<Win32/Gui/WindowPlacement>) : Int32
+
+@link(dll: "user32", symbol: "GetParent")
+extern func Win32/Gui/GetParent(hwnd: UInt64) : UInt64
+
+@link(dll: "user32", symbol: "SetFocus")
+extern func Win32/Gui/SetFocus(hwnd: UInt64) : UInt64
+
+@link(dll: "user32", symbol: "EnableWindow")
+extern func Win32/Gui/EnableWindow(hwnd: UInt64, enable: Int32) : Int32
+
+// ---------------------------------------------------------------------------
+// Small helpers.
+// ---------------------------------------------------------------------------
+
+func Win32/Gui/last/error() : UInt32 {
+    return Win32/Gui/GetLastError()
+}
+
+func Win32/Gui/module/handle() : UInt64 {
+    return Win32/Gui/GetModuleHandleW(nil)
+}
+
+func Win32/Gui/text/wide(source: ptr<UInt8>, target: ptr<UInt16>, capacity: UInt64) : Bool {
+    if source == nil || target == nil || capacity == 0 {
+        return false
+    }
+    return Nt/Text/utf8/to/utf16(source, target, capacity) != Nt/Text/Failed
+}
+
+func Win32/Gui/text/utf8(source: ptr<UInt16>, target: ptr<UInt8>, capacity: UInt64) : Bool {
+    if source == nil || target == nil || capacity == 0 {
+        return false
+    }
+    return Nt/Text/utf16/to/utf8(source, target, capacity) != Nt/Text/Failed
+}
+
+func Win32/Gui/rect/empty(rect: ptr<Win32/Gui/Rect>) : Void {
+    rect\left = 0
+    rect\top = 0
+    rect\right = 0
+    rect\bottom = 0
+}
+
+func Win32/Gui/rect/set(rect: ptr<Win32/Gui/Rect>, left: Int32, top: Int32,
+                        right: Int32, bottom: Int32) : Void {
+    rect\left = left
+    rect\top = top
+    rect\right = right
+    rect\bottom = bottom
+}
+
+func Win32/Gui/rect/width(rect: ptr<Win32/Gui/Rect>) : Int32 {
+    return rect\right - rect\left
+}
+
+func Win32/Gui/rect/height(rect: ptr<Win32/Gui/Rect>) : Int32 {
+    return rect\bottom - rect\top
+}
+
+// ---------------------------------------------------------------------------
+// Class registration and window creation.
+// ---------------------------------------------------------------------------
+
+// Fill a WNDCLASSEXW.  `class/name` must point at a NUL-terminated UTF-16 name
+// that stays alive for as long as the class is registered.
+func Win32/Gui/class/init(desc: ptr<Win32/Gui/WndClassEx>, class/name: ptr<UInt16>,
+                          wndproc: UInt64) : Void {
+    desc\size = 80
+    desc\style = 0
+    desc\wndproc = wndproc
+    desc\cls/extra = 0
+    desc\wnd/extra = 0
+    desc\instance = Win32/Gui/module/handle()
+    desc\icon = 0
+    desc\cursor = 0
+    desc\background = 0
+    desc\menu/name = 0
+    desc\class/name = cast<UInt64>(class/name)
+    desc\icon/small = 0
+}
+
+func Win32/Gui/class/init/full(desc: ptr<Win32/Gui/WndClassEx>, class/name: ptr<UInt16>,
+                               wndproc: UInt64, cursor: UInt64, background: UInt64) : Void {
+    Win32/Gui/class/init(desc, class/name, wndproc)
+    desc\cursor = cursor
+    desc\background = background
+}
+
+func Win32/Gui/register/class(desc: ptr<Win32/Gui/WndClassEx>) : Bool {
+    return Win32/Gui/RegisterClassExW(desc) != 0
+}
+
+func Win32/Gui/unregister/class(class/name: ptr<UInt16>, instance: UInt64) : Bool {
+    return Win32/Gui/UnregisterClassW(class/name, instance) != 0
+}
+
+func Win32/Gui/window/create(ex/style: UInt32, class/name: ptr<UInt16>, title: ptr<UInt16>,
+                             style: UInt32, x: Int32, y: Int32, width: Int32, height: Int32,
+                             parent: UInt64, menu: UInt64, instance: UInt64,
+                             param: ptr<Void>) : UInt64 {
+    return Win32/Gui/CreateWindowExW(ex/style, class/name, title, style, x, y, width, height,
+                                     parent, menu, instance, param)
+}
+
+// Create a top-level window with the module instance and CW_USEDEFAULT place.
+func Win32/Gui/window/create/top(class/name: ptr<UInt16>, title: ptr<UInt16>,
+                                 style: UInt32, ex/style: UInt32) : UInt64 {
+    return Win32/Gui/CreateWindowExW(ex/style, class/name, title, style,
+                                     Win32/Gui/CW/USEDEFAULT, Win32/Gui/CW/USEDEFAULT,
+                                     Win32/Gui/CW/USEDEFAULT, Win32/Gui/CW/USEDEFAULT,
+                                     0, 0, Win32/Gui/module/handle(), nil)
+}
+
+// Create a message-only window (HWND_MESSAGE parent).  It never becomes visible
+// and works in an SSH / non-interactive session.
+func Win32/Gui/window/create/message(class/name: ptr<UInt16>, title: ptr<UInt16>,
+                                     instance: UInt64) : UInt64 {
+    return Win32/Gui/CreateWindowExW(0, class/name, title, 0, 0, 0, 0, 0,
+                                     Win32/Gui/HWND/MESSAGE, 0, instance, nil)
+}
+
+func Win32/Gui/window/destroy(hwnd: UInt64) : Bool {
+    return Win32/Gui/DestroyWindow(hwnd) != 0
+}
+
+func Win32/Gui/window/valid(hwnd: UInt64) : Bool {
+    return Win32/Gui/IsWindow(hwnd) != 0
+}
+
+func Win32/Gui/window/visible(hwnd: UInt64) : Bool {
+    return Win32/Gui/IsWindowVisible(hwnd) != 0
+}
+
+func Win32/Gui/window/show(hwnd: UInt64, command: UInt32) : Bool {
+    return Win32/Gui/ShowWindow(hwnd, command as Int32) != 0
+}
+
+func Win32/Gui/window/show/async(hwnd: UInt64, command: UInt32) : Bool {
+    return Win32/Gui/ShowWindowAsync(hwnd, command as Int32) != 0
+}
+
+func Win32/Gui/window/update(hwnd: UInt64) : Bool {
+    return Win32/Gui/UpdateWindow(hwnd) != 0
+}
+
+func Win32/Gui/window/invalidate(hwnd: UInt64, erase: Bool) : Bool {
+    var flag: Int32 = 0
+    if erase {
+        flag = 1
+    }
+    return Win32/Gui/InvalidateRect(hwnd, nil, flag) != 0
+}
+
+func Win32/Gui/window/position(hwnd: UInt64, after: UInt64, x: Int32, y: Int32,
+                               width: Int32, height: Int32, flags: UInt32) : Bool {
+    return Win32/Gui/SetWindowPos(hwnd, after, x, y, width, height, flags) != 0
+}
+
+func Win32/Gui/window/foreground(hwnd: UInt64) : Bool {
+    return Win32/Gui/SetForegroundWindow(hwnd) != 0
+}
+
+func Win32/Gui/window/bring/top(hwnd: UInt64) : Bool {
+    return Win32/Gui/BringWindowToTop(hwnd) != 0
+}
+
+func Win32/Gui/window/parent(hwnd: UInt64) : UInt64 {
+    return Win32/Gui/GetParent(hwnd)
+}
+
+func Win32/Gui/window/enable(hwnd: UInt64, enable: Bool) : Bool {
+    var flag: Int32 = 0
+    if enable {
+        flag = 1
+    }
+    return Win32/Gui/EnableWindow(hwnd, flag) != 0
+}
+
+func Win32/Gui/window/focus(hwnd: UInt64) : UInt64 {
+    return Win32/Gui/SetFocus(hwnd)
+}
+
+func Win32/Gui/window/adjust/rect(rect: ptr<Win32/Gui/Rect>, style: UInt32,
+                                  menu: Bool, ex/style: UInt32) : Bool {
+    var flag: Int32 = 0
+    if menu {
+        flag = 1
+    }
+    return Win32/Gui/AdjustWindowRectEx(rect, style, flag, ex/style) != 0
+}
+
+func Win32/Gui/window/client/rect(hwnd: UInt64, rect: ptr<Win32/Gui/Rect>) : Bool {
+    return Win32/Gui/GetClientRect(hwnd, rect) != 0
+}
+
+func Win32/Gui/window/rect(hwnd: UInt64, rect: ptr<Win32/Gui/Rect>) : Bool {
+    return Win32/Gui/GetWindowRect(hwnd, rect) != 0
+}
+
+func Win32/Gui/window/screen/to/client(hwnd: UInt64, point: ptr<Win32/Gui/Point>) : Bool {
+    return Win32/Gui/ScreenToClient(hwnd, point) != 0
+}
+
+func Win32/Gui/window/client/to/screen(hwnd: UInt64, point: ptr<Win32/Gui/Point>) : Bool {
+    return Win32/Gui/ClientToScreen(hwnd, point) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Window text (UTF-8 at the API boundary).
+// ---------------------------------------------------------------------------
+
+func Win32/Gui/window/text/set(hwnd: UInt64, text: ptr<UInt8>) : Bool {
+    var wide: [2048]UInt16
+    if !Win32/Gui/text/wide(text, &wide[0], 2048) {
+        return false
+    }
+    return Win32/Gui/SetWindowTextW(hwnd, &wide[0]) != 0
+}
+
+func Win32/Gui/window/text/get(hwnd: UInt64, text: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    var wide: [2048]UInt16
+    let units: Int32 = Win32/Gui/GetWindowTextW(hwnd, &wide[0], 2048)
+    if units <= 0 {
+        if capacity > 0 {
+            text[0] = 0
+        }
+        return 0
+    }
+    let converted: UInt64 = Nt/Text/utf16/to/utf8(&wide[0], text, capacity)
+    if converted == Nt/Text/Failed {
+        if capacity > 0 {
+            text[0] = 0
+        }
+        return 0
+    }
+    return converted
+}
+
+func Win32/Gui/window/long/get(hwnd: UInt64, index: Int32) : Int64 {
+    return Win32/Gui/GetWindowLongPtrW(hwnd, index)
+}
+
+func Win32/Gui/window/long/set(hwnd: UInt64, index: Int32, value: Int64) : Int64 {
+    return Win32/Gui/SetWindowLongPtrW(hwnd, index, value)
+}
+
+// ---------------------------------------------------------------------------
+// Messages.
+// ---------------------------------------------------------------------------
+
+// GetMessageW: 1 for a message, 0 for WM_QUIT and -1 on error.
+func Win32/Gui/message/get(msg: ptr<Win32/Gui/Msg>, hwnd: UInt64) : Int32 {
+    return Win32/Gui/GetMessageW(msg, hwnd, 0, 0)
+}
+
+// PeekMessageW(PM_REMOVE): true when a message was taken.
+func Win32/Gui/message/peek(msg: ptr<Win32/Gui/Msg>, hwnd: UInt64) : Bool {
+    return Win32/Gui/PeekMessageW(msg, hwnd, 0, 0, Win32/Gui/PM/REMOVE) != 0
+}
+
+func Win32/Gui/message/peek/kind(msg: ptr<Win32/Gui/Msg>, hwnd: UInt64, kind: UInt32) : Bool {
+    return Win32/Gui/PeekMessageW(msg, hwnd, 0, 0, kind) != 0
+}
+
+func Win32/Gui/message/translate(msg: ptr<Win32/Gui/Msg>) : Bool {
+    return Win32/Gui/TranslateMessage(msg) != 0
+}
+
+func Win32/Gui/message/dispatch(msg: ptr<Win32/Gui/Msg>) : Int64 {
+    return Win32/Gui/DispatchMessageW(msg)
+}
+
+func Win32/Gui/message/send(hwnd: UInt64, msg: UInt32, wp: UInt64, lp: Int64) : Int64 {
+    return Win32/Gui/SendMessageW(hwnd, msg, wp, lp)
+}
+
+func Win32/Gui/message/post(hwnd: UInt64, msg: UInt32, wp: UInt64, lp: Int64) : Bool {
+    return Win32/Gui/PostMessageW(hwnd, msg, wp, lp) != 0
+}
+
+func Win32/Gui/message/quit(code: Int32) : Void {
+    Win32/Gui/PostQuitMessage(code)
+}
+
+// Standard message pump.  Returns the WM_QUIT exit code, or -1 when
+// GetMessageW fails.
+func Win32/Gui/message/loop(msg: ptr<Win32/Gui/Msg>) : Int32 {
+    loop {
+        let got: Int32 = Win32/Gui/GetMessageW(msg, 0, 0, 0)
+        if got == 0 {
+            return msg\wparam as Int32
+        }
+        if got < 0 {
+            return -1
+        }
+        Win32/Gui/TranslateMessage(msg)
+        Win32/Gui/DispatchMessageW(msg)
+    }
+    return 0
+}
+
+// Default processing for a class message.  Exposed because every consumer's
+// window procedure ends with this call.
+func Win32/Gui/default/window/proc(hwnd: UInt64, msg: UInt32, wp: UInt64, lp: Int64) : Int64 {
+    return Win32/Gui/DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+// ---------------------------------------------------------------------------
+// Painting and device contexts.
+// ---------------------------------------------------------------------------
+
+func Win32/Gui/paint/begin(hwnd: UInt64, paint: ptr<Win32/Gui/PaintStruct>) : UInt64 {
+    paint\dc = 0
+    paint\erase = 0
+    Win32/Gui/rect/empty(&paint\paint)
+    paint\restore = 0
+    paint\inc/update = 0
+    return Win32/Gui/BeginPaint(hwnd, paint)
+}
+
+func Win32/Gui/paint/end(hwnd: UInt64, paint: ptr<Win32/Gui/PaintStruct>) : Bool {
+    return Win32/Gui/EndPaint(hwnd, paint) != 0
+}
+
+func Win32/Gui/window/dc(hwnd: UInt64) : UInt64 {
+    return Win32/Gui/GetDC(hwnd)
+}
+
+func Win32/Gui/window/dc/release(hwnd: UInt64, dc: UInt64) : Bool {
+    return Win32/Gui/ReleaseDC(hwnd, dc) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Cursors, icons, timers, hotkeys, cursor position.
+// ---------------------------------------------------------------------------
+
+func Win32/Gui/cursor/load(cursor: Int32) : UInt64 {
+    return Win32/Gui/LoadCursorW(0, cast<ptr<UInt16>>(cursor as UInt64))
+}
+
+func Win32/Gui/icon/load(icon: Int32) : UInt64 {
+    return Win32/Gui/LoadIconW(0, cast<ptr<UInt16>>(icon as UInt64))
+}
+
+// `callback` is nil for a message-based timer (WM_TIMER) or a TIMERPROC address.
+func Win32/Gui/timer/set(hwnd: UInt64, id: UInt64, milliseconds: UInt32, callback: UInt64) : UInt64 {
+    return Win32/Gui/SetTimer(hwnd, id, milliseconds, cast<ptr<Void>>(callback))
+}
+
+func Win32/Gui/timer/kill(hwnd: UInt64, id: UInt64) : Bool {
+    return Win32/Gui/KillTimer(hwnd, id) != 0
+}
+
+func Win32/Gui/hotkey/register(hwnd: UInt64, id: Int32, modifiers: UInt32, key: UInt32) : Bool {
+    return Win32/Gui/RegisterHotKey(hwnd, id, modifiers, key) != 0
+}
+
+func Win32/Gui/hotkey/unregister(hwnd: UInt64, id: Int32) : Bool {
+    return Win32/Gui/UnregisterHotKey(hwnd, id) != 0
+}
+
+func Win32/Gui/cursor/position(point: ptr<Win32/Gui/Point>) : Bool {
+    return Win32/Gui/GetCursorPos(point) != 0
+}
+
+func Win32/Gui/cursor/move(x: Int32, y: Int32) : Bool {
+    return Win32/Gui/SetCursorPos(x, y) != 0
+}
+
+func Win32/Gui/system/metric(index: Int32) : Int32 {
+    return Win32/Gui/GetSystemMetrics(index)
+}
+
+// ---------------------------------------------------------------------------
+// Dialogs.
+// ---------------------------------------------------------------------------
+
+func Win32/Gui/message/box(parent: UInt64, text: ptr<UInt16>, title: ptr<UInt16>,
+                           flags: UInt32) : Int32 {
+    return Win32/Gui/MessageBoxW(parent, text, title, flags)
+}
+
+func Win32/Gui/message/box/utf8(parent: UInt64, text: ptr<UInt8>, title: ptr<UInt8>,
+                                flags: UInt32) : Int32 {
+    var wide/text: [2048]UInt16
+    var wide/title: [512]UInt16
+    if !Win32/Gui/text/wide(text, &wide/text[0], 2048) {
+        return 0
+    }
+    if !Win32/Gui/text/wide(title, &wide/title[0], 512) {
+        return 0
+    }
+    return Win32/Gui/MessageBoxW(parent, &wide/text[0], &wide/title[0], flags)
+}
+
+// ---------------------------------------------------------------------------
+// DPI.
+// ---------------------------------------------------------------------------
+
+func Win32/Gui/dpi/set/awareness(context: UInt64) : Bool {
+    return Win32/Gui/SetProcessDpiAwarenessContext(context) != 0
+}
+
+func Win32/Gui/dpi/window(hwnd: UInt64) : UInt32 {
+    return Win32/Gui/GetDpiForWindow(hwnd)
+}
+
+// ---------------------------------------------------------------------------
+// Monitors and window enumeration.
+// ---------------------------------------------------------------------------
+
+func Win32/Gui/monitor/from/window(hwnd: UInt64, flags: UInt32) : UInt64 {
+    return Win32/Gui/MonitorFromWindow(hwnd, flags)
+}
+
+func Win32/Gui/monitor/from/point(x: Int32, y: Int32, flags: UInt32) : UInt64 {
+    var point: Win32/Gui/Point
+    point\x = x
+    point\y = y
+    return Win32/Gui/MonitorFromPoint(point, flags)
+}
+
+func Win32/Gui/monitor/info(monitor: UInt64, info: ptr<Win32/Gui/MonitorInfo>) : Bool {
+    info\size = 40
+    Win32/Gui/rect/empty(&info\monitor)
+    Win32/Gui/rect/empty(&info\work)
+    info\flags = 0
+    return Win32/Gui/GetMonitorInfoW(monitor, info) != 0
+}
+
+// `callback` receives (hwnd, param) and returns non-zero to continue.
+func Win32/Gui/enum/windows(callback: UInt64, param: UInt64) : Bool {
+    return Win32/Gui/EnumWindows(callback, param) != 0
+}
+
+func Win32/Gui/window/thread/process(hwnd: UInt64, process: ptr<UInt32>) : UInt32 {
+    return Win32/Gui/GetWindowThreadProcessId(hwnd, process)
+}
+
+func Win32/Gui/window/placement/get(hwnd: UInt64, placement: ptr<Win32/Gui/WindowPlacement>) : Bool {
+    placement\length = 44
+    return Win32/Gui/GetWindowPlacement(hwnd, placement) != 0
+}
+
+func Win32/Gui/window/placement/set(hwnd: UInt64, placement: ptr<Win32/Gui/WindowPlacement>) : Bool {
+    placement\length = 44
+    return Win32/Gui/SetWindowPlacement(hwnd, placement) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Undocumented-but-stable composition hook used by Aura for Mica/acrylic.
+// ---------------------------------------------------------------------------
+
+func Win32/Gui/window/composition(hwnd: UInt64, attrib: UInt32, data: ptr<Void>,
+                                  size: UInt64) : Bool {
+    var payload: Win32/Gui/WindowCompositionData
+    payload\attrib = attrib
+    payload\pad = 0
+    payload\data = data
+    payload\data/size = size
+    return Win32/Gui/SetWindowCompositionAttribute(hwnd, &payload) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Window properties.  Aura stores theme objects on HWNDs by name; the ANSI
+// spelling is the public Aura API, so the helpers take UTF-8 and widen it.
+// ---------------------------------------------------------------------------
+
+let Win32/Gui/MEM/COMMIT: UInt32 = 0x00001000
+let Win32/Gui/MEM/RESERVE: UInt32 = 0x00002000
+let Win32/Gui/MEM/RELEASE: UInt32 = 0x00008000
+let Win32/Gui/PAGE/READWRITE: UInt32 = 0x04
+
+@link(dll: "kernel32", symbol: "VirtualAlloc")
+extern func Win32/Gui/VirtualAlloc(address: ptr<Void>, size: UInt64,
+                                   allocation/type: UInt32, protect: UInt32) : ptr<UInt8>
+
+@link(dll: "kernel32", symbol: "VirtualFree")
+extern func Win32/Gui/VirtualFree(address: ptr<Void>, size: UInt64,
+                                  free/type: UInt32) : Int32
+
+@link(dll: "user32", symbol: "SetPropW")
+extern func Win32/Gui/SetPropW(hwnd: UInt64, name: ptr<UInt16>, value: UInt64) : Int32
+
+@link(dll: "user32", symbol: "GetPropW")
+extern func Win32/Gui/GetPropW(hwnd: UInt64, name: ptr<UInt16>) : UInt64
+
+@link(dll: "user32", symbol: "RemovePropW")
+extern func Win32/Gui/RemovePropW(hwnd: UInt64, name: ptr<UInt16>) : UInt64
+
+// Process heap / private memory for UI objects and backing stores.  VirtualAlloc
+// is zero-filled and page-aligned, matching what the Flux node arena expects.
+func Win32/Gui/memory/alloc(size: UInt64) : ptr<UInt8> {
+    if size == 0 {
+        return nil
+    }
+    return Win32/Gui/VirtualAlloc(nil, size,
+                                  Win32/Gui/MEM/COMMIT | Win32/Gui/MEM/RESERVE,
+                                  Win32/Gui/PAGE/READWRITE)
+}
+
+func Win32/Gui/memory/release(memory: ptr<UInt8>, size: UInt64) : Bool {
+    if memory == nil {
+        return true
+    }
+    return Win32/Gui/VirtualFree(cast<ptr<Void>>(memory), 0,
+                                 Win32/Gui/MEM/RELEASE) != 0
+}
+
+func Win32/Gui/prop/set(hwnd: UInt64, name: ptr<UInt8>, value: UInt64) : UInt64 {
+    var wide: [256]UInt16
+    if !Win32/Gui/text/wide(name, &wide[0], 256) {
+        return 0
+    }
+    if Win32/Gui/SetPropW(hwnd, &wide[0], value) == 0 {
+        return 0
+    }
+    return value
+}
+
+func Win32/Gui/prop/set/wide(hwnd: UInt64, name: ptr<UInt16>, value: UInt64) : UInt64 {
+    if Win32/Gui/SetPropW(hwnd, name, value) == 0 {
+        return 0
+    }
+    return value
+}
+
+func Win32/Gui/prop/get(hwnd: UInt64, name: ptr<UInt8>) : UInt64 {
+    var wide: [256]UInt16
+    if !Win32/Gui/text/wide(name, &wide[0], 256) {
+        return 0
+    }
+    return Win32/Gui/GetPropW(hwnd, &wide[0])
+}
+
+func Win32/Gui/prop/get/wide(hwnd: UInt64, name: ptr<UInt16>) : UInt64 {
+    return Win32/Gui/GetPropW(hwnd, name)
+}
+
+func Win32/Gui/prop/remove(hwnd: UInt64, name: ptr<UInt8>) : Bool {
+    var wide: [256]UInt16
+    if !Win32/Gui/text/wide(name, &wide[0], 256) {
+        return false
+    }
+    return Win32/Gui/RemovePropW(hwnd, &wide[0]) != 0
+}
+
+// ---------------------------------------------------------------------------
+// ANSI-shaped convenience entry points.  They keep the old Aura/GUI code that
+// carries UTF-8 class/title strings working while every call lands on the W
+// entry point with a proper UTF-16 conversion.
+// ---------------------------------------------------------------------------
+
+func Win32/Gui/class/register/utf8(style: UInt32, wndproc: UInt64, instance: UInt64,
+                                   cursor: UInt64, background: UInt64,
+                                   class/name: ptr<UInt8>) : UInt16 {
+    var wide/name: [256]UInt16
+    if !Win32/Gui/text/wide(class/name, &wide/name[0], 256) {
+        return 0
+    }
+    var desc: Win32/Gui/WndClassEx
+    Win32/Gui/class/init/full(&desc, &wide/name[0], wndproc, cursor, background)
+    desc\style = style
+    desc\instance = instance
+    return Win32/Gui/RegisterClassExW(&desc)
+}
+
+func Win32/Gui/window/create/utf8(ex/style: UInt32, class/name: ptr<UInt8>,
+                                   title: ptr<UInt8>, style: UInt32,
+                                   x: Int32, y: Int32, width: Int32, height: Int32,
+                                   parent: UInt64, menu: UInt64, instance: UInt64,
+                                   param: ptr<Void>) : UInt64 {
+    var wide/class: [256]UInt16
+    var wide/title: [2048]UInt16
+    if !Win32/Gui/text/wide(class/name, &wide/class[0], 256) {
+        return 0
+    }
+    if title != nil {
+        if !Win32/Gui/text/wide(title, &wide/title[0], 2048) {
+            return 0
+        }
+    } else {
+        wide/title[0] = 0
+    }
+    var title/pointer: ptr<UInt16> = nil
+    if title != nil {
+        title/pointer = &wide/title[0]
+    }
+    return Win32/Gui/CreateWindowExW(ex/style, &wide/class[0], title/pointer, style,
+                                     x, y, width, height, parent, menu, instance, param)
+}
+
+func Win32/Gui/window/create/utf8/message(class/name: ptr<UInt8>, title: ptr<UInt8>,
+                                          instance: UInt64) : UInt64 {
+    return Win32/Gui/window/create/utf8(0, class/name, title, 0, 0, 0, 0, 0,
+                                        Win32/Gui/HWND/MESSAGE, 0, instance, nil)
+}

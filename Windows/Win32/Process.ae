@@ -1,0 +1,462 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Process - process, thread, handle and job objects.
+//
+// The Win32 process surface (kernel32).  Handles are plain UInt64 values, BOOL
+// results are UInt32 and must be tested against zero.  Every create-style call
+// hands its handles back through a caller-owned structure so ownership stays
+// explicit: the caller closes what it opened.
+//
+// Note on calling conventions: internal Aethelium functions do not follow the
+// Microsoft x64 convention that CreateThread expects of a thread procedure, so
+// Win32/Process exposes CreateThread as a raw import (start address plus an
+// opaque parameter) and does not manufacture a managed entry point for it.
+// Spawn a process instead when the work must run Aethelium code in another
+// image, or pass an address obtained from a DLL.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\Win32\Base
+
+use "../ABI/kernel32.aecb"
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+let Win32/Process/Infinite: UInt32 = 0xFFFFFFFF
+let Win32/Process/Wait/Object/0: UInt32 = 0x00000000
+let Win32/Process/Wait/Abandoned/0: UInt32 = 0x00000080
+let Win32/Process/Wait/Timeout: UInt32 = 0x00000102
+let Win32/Process/Wait/Failed: UInt32 = 0xFFFFFFFF
+
+let Win32/Process/Create/Breakaway/From/Job: UInt32 = 0x01000000
+let Win32/Process/Create/New/Console: UInt32 = 0x00000010
+let Win32/Process/Create/No/Window: UInt32 = 0x08000000
+let Win32/Process/Create/Suspended: UInt32 = 0x00000004
+let Win32/Process/Create/Unicode/Environment: UInt32 = 0x00000400
+
+let Win32/Process/Startf/Use/Show/Window: UInt32 = 0x00000001
+let Win32/Process/Startf/Use/Std/Handles: UInt32 = 0x00000100
+let Win32/Process/Startf/Use/Position: UInt32 = 0x00000200
+let Win32/Process/Startf/Use/Size: UInt32 = 0x00000002
+
+let Win32/Process/Priority/Idle: UInt32 = 0x00000040
+let Win32/Process/Priority/Below/Normal: UInt32 = 0x00004000
+let Win32/Process/Priority/Normal: UInt32 = 0x00000020
+let Win32/Process/Priority/Above/Normal: UInt32 = 0x00008000
+let Win32/Process/Priority/High: UInt32 = 0x00000080
+let Win32/Process/Priority/Realtime: UInt32 = 0x00000100
+
+let Win32/Process/Thread/Priority/Idle: Int32 = 0 - 15
+let Win32/Process/Thread/Priority/Lowest: Int32 = 0 - 2
+let Win32/Process/Thread/Priority/Below/Normal: Int32 = 0 - 1
+let Win32/Process/Thread/Priority/Normal: Int32 = 0
+let Win32/Process/Thread/Priority/Above/Normal: Int32 = 1
+let Win32/Process/Thread/Priority/Highest: Int32 = 2
+let Win32/Process/Thread/Priority/Time/Critical: Int32 = 15
+
+let Win32/Process/Access/Terminate: UInt32 = 0x0001
+let Win32/Process/Access/Create/Thread: UInt32 = 0x0002
+let Win32/Process/Access/Vm/Operation: UInt32 = 0x0008
+let Win32/Process/Access/Vm/Read: UInt32 = 0x0010
+let Win32/Process/Access/Vm/Write: UInt32 = 0x0020
+let Win32/Process/Access/Dup/Handle: UInt32 = 0x0040
+let Win32/Process/Access/Set/Information: UInt32 = 0x0200
+let Win32/Process/Access/Query/Information: UInt32 = 0x0400
+let Win32/Process/Access/Suspend/Resume: UInt32 = 0x0800
+let Win32/Process/Access/Query/Limited: UInt32 = 0x1000
+let Win32/Process/Access/Synchronize: UInt32 = 0x00100000
+let Win32/Process/Access/All: UInt32 = 0x001FFFFF
+
+let Win32/Process/Thread/Access/Terminate: UInt32 = 0x0001
+let Win32/Process/Thread/Access/Suspend/Resume: UInt32 = 0x0002
+let Win32/Process/Thread/Access/Get/Context: UInt32 = 0x0008
+let Win32/Process/Thread/Access/Set/Context: UInt32 = 0x0010
+let Win32/Process/Thread/Access/Query/Information: UInt32 = 0x0040
+let Win32/Process/Thread/Access/Set/Information: UInt32 = 0x0020
+let Win32/Process/Thread/Access/All: UInt32 = 0x001FFFFF
+
+let Win32/Process/Handle/Flag/Inherit: UInt32 = 0x00000001
+let Win32/Process/Duplicate/Same/Access: UInt32 = 0x00000002
+let Win32/Process/Duplicate/Close/Source: UInt32 = 0x00000001
+
+// ---------------------------------------------------------------------------
+// Structures (byte-exact for the Windows x64 ABI; @packed plus explicit pads).
+// ---------------------------------------------------------------------------
+
+// STARTUPINFOW - 104 bytes.  `cb` must be set to 104 before the call.
+@packed
+struct Win32/Process/StartupInfoW {
+    cb: UInt32
+    pad0: UInt32
+    reserved: ptr<UInt16>
+    desktop: ptr<UInt16>
+    title: ptr<UInt16>
+    x: UInt32
+    y: UInt32
+    x/size: UInt32
+    y/size: UInt32
+    x/count/chars: UInt32
+    y/count/chars: UInt32
+    fill/attribute: UInt32
+    flags: UInt32
+    show/window: UInt16
+    reserved2/size: UInt16
+    pad1: UInt32
+    reserved2: ptr<UInt8>
+    std/input: UInt64
+    std/output: UInt64
+    std/error: UInt64
+}
+
+// PROCESS_INFORMATION - 24 bytes.
+@packed
+struct Win32/Process/ProcessInformation {
+    process: UInt64
+    thread: UInt64
+    process/id: UInt32
+    thread/id: UInt32
+}
+
+// IO_COUNTERS - 48 bytes.
+@packed
+struct Win32/Process/IoCounters {
+    read/operations: UInt64
+    write/operations: UInt64
+    other/operations: UInt64
+    read/bytes: UInt64
+    write/bytes: UInt64
+    other/bytes: UInt64
+}
+
+func Win32/Process/StartupInfoW/size() : UInt32 {
+    return 104
+}
+
+// Zero a STARTUPINFOW and set its `cb` field.  Required before CreateProcessW.
+func Win32/Process/startup/init(target: ptr<Win32/Process/StartupInfoW>) : Void {
+    if target == nil {
+        return
+    }
+    target\cb = 104
+    target\pad0 = 0
+    target\reserved = nil
+    target\desktop = nil
+    target\title = nil
+    target\x = 0
+    target\y = 0
+    target\x/size = 0
+    target\y/size = 0
+    target\x/count/chars = 0
+    target\y/count/chars = 0
+    target\fill/attribute = 0
+    target\flags = 0
+    target\show/window = 0
+    target\reserved2/size = 0
+    target\pad1 = 0
+    target\reserved2 = nil
+    target\std/input = 0
+    target\std/output = 0
+    target\std/error = 0
+}
+
+func Win32/Process/ProcessInformation/clear(target: ptr<Win32/Process/ProcessInformation>) : Void {
+    if target == nil {
+        return
+    }
+    target\process = 0
+    target\thread = 0
+    target\process/id = 0
+    target\thread/id = 0
+}
+
+// ---------------------------------------------------------------------------
+// kernel32 externs (real PE IAT imports).
+// ---------------------------------------------------------------------------
+
+@link(dll: \kernel32, symbol: "CreateProcessW")
+extern func Win32/Process/CreateProcessW(application: ptr<UInt16>, command/line: ptr<UInt16>, process/attributes: ptr<Void>, thread/attributes: ptr<Void>, inherit: UInt32, flags: UInt32, environment: ptr<Void>, current/directory: ptr<UInt16>, startup: ptr<Win32/Process/StartupInfoW>, process/out: ptr<Win32/Process/ProcessInformation>) : UInt32
+
+@link(dll: \kernel32, symbol: "OpenProcess")
+extern func Win32/Process/OpenProcess(desired/access: UInt32, inherit: UInt32, process/id: UInt32) : UInt64
+
+@link(dll: \kernel32, symbol: "TerminateProcess")
+extern func Win32/Process/TerminateProcess(process: UInt64, code: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "WaitForSingleObject")
+extern func Win32/Process/WaitForSingleObject(handle: UInt64, milliseconds: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "WaitForMultipleObjects")
+extern func Win32/Process/WaitForMultipleObjects(count: UInt32, handles: ptr<UInt64>, wait/all: UInt32, milliseconds: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "GetExitCodeProcess")
+extern func Win32/Process/GetExitCodeProcess(process: UInt64, code: ptr<UInt32>) : UInt32
+
+@link(dll: \kernel32, symbol: "CreateThread")
+extern func Win32/Process/CreateThread(attributes: ptr<Void>, stack/size: UInt64, start: UInt64, parameter: UInt64, flags: UInt32, thread/id: ptr<UInt32>) : UInt64
+
+@link(dll: \kernel32, symbol: "ResumeThread")
+extern func Win32/Process/ResumeThread(thread: UInt64) : UInt32
+
+@link(dll: \kernel32, symbol: "SuspendThread")
+extern func Win32/Process/SuspendThread(thread: UInt64) : UInt32
+
+@link(dll: \kernel32, symbol: "TerminateThread")
+extern func Win32/Process/TerminateThread(thread: UInt64, code: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "GetExitCodeThread")
+extern func Win32/Process/GetExitCodeThread(thread: UInt64, code: ptr<UInt32>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetCurrentThread")
+extern func Win32/Process/GetCurrentThread() : UInt64
+
+@link(dll: \kernel32, symbol: "GetThreadPriority")
+extern func Win32/Process/GetThreadPriority(thread: UInt64) : Int32
+
+@link(dll: \kernel32, symbol: "SetThreadPriority")
+extern func Win32/Process/SetThreadPriority(thread: UInt64, priority: Int32) : UInt32
+
+@link(dll: \kernel32, symbol: "GetProcessId")
+extern func Win32/Process/GetProcessId(process: UInt64) : UInt32
+
+@link(dll: \kernel32, symbol: "GetThreadId")
+extern func Win32/Process/GetThreadId(thread: UInt64) : UInt32
+
+@link(dll: \kernel32, symbol: "DuplicateHandle")
+extern func Win32/Process/DuplicateHandle(source/process: UInt64, source/handle: UInt64, target/process: UInt64, target/handle: ptr<UInt64>, desired/access: UInt32, inherit: UInt32, options: UInt32) : UInt32
+
+@link(dll: \kernel32, symbol: "CloseHandle")
+extern func Win32/Process/CloseHandle(handle: UInt64) : UInt32
+
+@link(dll: \kernel32, symbol: "GetProcessTimes")
+extern func Win32/Process/GetProcessTimes(process: UInt64, creation: ptr<Int64>, exit/time: ptr<Int64>, kernel: ptr<Int64>, user: ptr<Int64>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetThreadTimes")
+extern func Win32/Process/GetThreadTimes(thread: UInt64, creation: ptr<Int64>, exit/time: ptr<Int64>, kernel: ptr<Int64>, user: ptr<Int64>) : UInt32
+
+@link(dll: \kernel32, symbol: "CreateJobObjectW")
+extern func Win32/Process/CreateJobObject(attributes: ptr<Void>, name: ptr<UInt16>) : UInt64
+
+@link(dll: \kernel32, symbol: "AssignProcessToJobObject")
+extern func Win32/Process/AssignProcessToJobObject(job: UInt64, process: UInt64) : UInt32
+
+@link(dll: \kernel32, symbol: "TerminateJobObject")
+extern func Win32/Process/TerminateJobObject(job: UInt64, code: UInt32) : UInt32
+
+// ---------------------------------------------------------------------------
+// Handle helpers.
+// ---------------------------------------------------------------------------
+
+func Win32/Process/handle/close(handle: UInt64) : Bool {
+    if handle == 0 || handle == 0xFFFFFFFFFFFFFFFF {
+        return false
+    }
+    return Win32/Process/CloseHandle(handle) != 0
+}
+
+func Win32/Process/thread/current() : UInt64 {
+    return Win32/Process/GetCurrentThread()
+}
+
+func Win32/Process/id(process: UInt64) : UInt32 {
+    return Win32/Process/GetProcessId(process)
+}
+
+func Win32/Process/thread/id(thread: UInt64) : UInt32 {
+    return Win32/Process/GetThreadId(thread)
+}
+
+// Wait for one handle.  Returns Win32/Process/Wait/Object/0, .../Timeout or
+// .../Failed.
+func Win32/Process/wait(handle: UInt64, milliseconds: UInt32) : UInt32 {
+    if handle == 0 {
+        return Win32/Process/Wait/Failed
+    }
+    return Win32/Process/WaitForSingleObject(handle, milliseconds)
+}
+
+func Win32/Process/wait/all(handles: ptr<UInt64>, count: UInt32, milliseconds: UInt32) : UInt32 {
+    if handles == nil || count == 0 {
+        return Win32/Process/Wait/Failed
+    }
+    return Win32/Process/WaitForMultipleObjects(count, handles, 1, milliseconds)
+}
+
+func Win32/Process/wait/any(handles: ptr<UInt64>, count: UInt32, milliseconds: UInt32) : UInt32 {
+    if handles == nil || count == 0 {
+        return Win32/Process/Wait/Failed
+    }
+    return Win32/Process/WaitForMultipleObjects(count, handles, 0, milliseconds)
+}
+
+// Exit code of a process that has terminated (or is terminating).
+func Win32/Process/exit/code(process: UInt64, code: ptr<UInt32>) : Bool {
+    if process == 0 || code == nil {
+        return false
+    }
+    code[0] = 0
+    return Win32/Process/GetExitCodeProcess(process, code) != 0
+}
+
+func Win32/Process/exit/thread(code: UInt32) : Void {
+    Win32/Process/TerminateThread(Win32/Process/GetCurrentThread(), code)
+}
+
+func Win32/Process/terminate(process: UInt64, code: UInt32) : Bool {
+    if process == 0 {
+        return false
+    }
+    return Win32/Process/TerminateProcess(process, code) != 0
+}
+
+func Win32/Process/open(id: UInt32, desired/access: UInt32) : UInt64 {
+    if id == 0 {
+        return 0
+    }
+    return Win32/Process/OpenProcess(desired/access, 0, id)
+}
+
+func Win32/Process/priority/get(thread: UInt64) : Int32 {
+    return Win32/Process/GetThreadPriority(thread)
+}
+
+func Win32/Process/priority/set(thread: UInt64, priority: Int32) : Bool {
+    return Win32/Process/SetThreadPriority(thread, priority) != 0
+}
+
+func Win32/Process/duplicate(source/process: UInt64, source/handle: UInt64, target/process: UInt64, target/handle: ptr<UInt64>, desired/access: UInt32, inherit: UInt32, options: UInt32) : Bool {
+    if target/handle == nil {
+        return false
+    }
+    target/handle[0] = 0
+    return Win32/Process/DuplicateHandle(source/process, source/handle, target/process, target/handle, desired/access, inherit, options) != 0
+}
+
+// Kernel/user CPU times in 100 ns units.  Any pointer may be nil.
+func Win32/Process/times(process: UInt64, creation: ptr<Int64>, exit/time: ptr<Int64>, kernel: ptr<Int64>, user: ptr<Int64>) : Bool {
+    if process == 0 {
+        return false
+    }
+    return Win32/Process/GetProcessTimes(process, creation, exit/time, kernel, user) != 0
+}
+
+func Win32/Process/thread/times(thread: UInt64, creation: ptr<Int64>, exit/time: ptr<Int64>, kernel: ptr<Int64>, user: ptr<Int64>) : Bool {
+    if thread == 0 {
+        return false
+    }
+    return Win32/Process/GetThreadTimes(thread, creation, exit/time, kernel, user) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Job objects.
+// ---------------------------------------------------------------------------
+
+func Win32/Process/job/create(name: ptr<UInt16>) : UInt64 {
+    return Win32/Process/CreateJobObject(nil, name)
+}
+
+func Win32/Process/job/assign(job: UInt64, process: UInt64) : Bool {
+    if job == 0 || process == 0 {
+        return false
+    }
+    return Win32/Process/AssignProcessToJobObject(job, process) != 0
+}
+
+func Win32/Process/job/terminate(job: UInt64, code: UInt32) : Bool {
+    if job == 0 {
+        return false
+    }
+    return Win32/Process/TerminateJobObject(job, code) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Threads.
+// ---------------------------------------------------------------------------
+
+// Raw CreateThread: `start` must be a Microsoft-x64-convention entry point
+// (for example an address obtained from a DLL), not an Aethelium function.
+func Win32/Process/thread/create(start: UInt64, parameter: UInt64, suspended: UInt32, thread/id: ptr<UInt32>) : UInt64 {
+    if start == 0 {
+        return 0
+    }
+    var flags: UInt32 = 0
+    if suspended != 0 {
+        flags = 0x00000004
+    }
+    return Win32/Process/CreateThread(nil, 0, start, parameter, flags, thread/id)
+}
+
+func Win32/Process/thread/resume(thread: UInt64) : UInt32 {
+    return Win32/Process/ResumeThread(thread)
+}
+
+func Win32/Process/thread/suspend(thread: UInt64) : UInt32 {
+    return Win32/Process/SuspendThread(thread)
+}
+
+func Win32/Process/thread/terminate(thread: UInt64, code: UInt32) : Bool {
+    return Win32/Process/TerminateThread(thread, code) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Process creation.
+// ---------------------------------------------------------------------------
+
+// Create a process from wide strings.  `application` may be nil when the
+// executable is the first token of `command/line`.  On success the caller owns
+// `process/out\process` and `process/out\thread` and must close both.
+func Win32/Process/spawn/app(application: ptr<UInt16>, command/line: ptr<UInt16>, inherit: UInt32, flags: UInt32, process/out: ptr<Win32/Process/ProcessInformation>) : Bool {
+    if process/out == nil {
+        return false
+    }
+    Win32/Process/ProcessInformation/clear(process/out)
+    var startup: Win32/Process/StartupInfoW
+    Win32/Process/startup/init(&startup)
+    return Win32/Process/CreateProcessW(application, command/line, nil, nil, inherit, flags, nil, nil, &startup, process/out) != 0
+}
+
+// Create a process from UTF-8 strings.  Both strings are converted into bounded
+// wide scratch buffers; a string that does not fit fails the call.
+func Win32/Process/spawn/app/utf8(application: ptr<UInt8>, command/line: ptr<UInt8>, inherit: UInt32, flags: UInt32, process/out: ptr<Win32/Process/ProcessInformation>) : Bool {
+    if command/line == nil && application == nil {
+        return false
+    }
+    var wide/app: [1024]UInt16
+    var wide/line: [1024]UInt16
+    var app/w: ptr<UInt16> = nil
+    var line/w: ptr<UInt16> = nil
+    if application != nil {
+        if Win32/Base/wide/from/utf8(application, &wide/app[0], 1024) == Win32/Base/Text/Failed {
+            return false
+        }
+        app/w = &wide/app[0]
+    }
+    if command/line != nil {
+        if Win32/Base/wide/from/utf8(command/line, &wide/line[0], 1024) == Win32/Base/Text/Failed {
+            return false
+        }
+        line/w = &wide/line[0]
+    }
+    return Win32/Process/spawn/app(app/w, line/w, inherit, flags, process/out)
+}
+
+// Create a process and wait for it to terminate.  Returns true when the child
+// terminated and its code was stored in `code`.
+func Win32/Process/run/app/utf8(application: ptr<UInt8>, command/line: ptr<UInt8>, flags: UInt32, code: ptr<UInt32>) : Bool {
+    if code == nil {
+        return false
+    }
+    code[0] = 0
+    var info: Win32/Process/ProcessInformation
+    if !Win32/Process/spawn/app/utf8(application, command/line, 0, flags, &info) {
+        return false
+    }
+    var finished: Bool = false
+    if Win32/Process/wait(info\process, Win32/Process/Infinite) == Win32/Process/Wait/Object/0 {
+        finished = Win32/Process/exit/code(info\process, code)
+    }
+    let closed: Bool = Win32/Process/handle/close(info\process)
+    Win32/Process/handle/close(info\thread)
+    return finished && closed
+}

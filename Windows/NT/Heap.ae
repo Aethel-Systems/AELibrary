@@ -1,0 +1,126 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Heap - process heap allocation on the native RTL heap.
+//
+// The allocator is the NT process heap itself (PEB->ProcessHeap), reached with
+// the RTL heap routines ntdll exports.  There is no NTAPI that hands out that
+// handle, so this module makes exactly one Win32 call, kernel32!GetProcessHeap,
+// purely to obtain it; every byte is then allocated, resized and released by
+// RtlAllocateHeap / RtlReAllocateHeap / RtlFreeHeap / RtlSizeHeap, with no CRT
+// involvement.  Keeping the call here (and only here) means a future port can
+// swap the handle source without touching any other NT module.
+//
+// Contract:
+//   * alloc(0) returns nil -- a zero byte allocation is never a real block.
+//   * every allocation is zero filled (HEAP_ZERO_MEMORY), so callers may rely
+//     on fresh memory reading as zero.
+//   * failure is nil, never a stale pointer, and free(nil) is a no-op success.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+
+use "../ABI/ntdll.aecb"
+use "../ABI/kernel32.aecb"
+
+// HEAP_* flags from winnt.h.
+let Nt/Heap/No/Serialize: UInt32 = 0x00000001
+let Nt/Heap/Generate/Exceptions: UInt32 = 0x00000004
+let Nt/Heap/Zero/Memory: UInt32 = 0x00000008
+let Nt/Heap/Realloc/In/Place: UInt32 = 0x00000010
+
+// RtlSizeHeap reports failure as (SIZE_T)-1.
+let Nt/Heap/Size/Failed: UInt64 = 0xFFFFFFFFFFFFFFFF
+
+@link(dll: \kernel32, symbol: "GetProcessHeap")
+extern func Nt/Heap/GetProcessHeap() : UInt64
+
+@link(dll: \ntdll, symbol: "RtlAllocateHeap")
+extern func Nt/Heap/RtlAllocateHeap(heap: UInt64, flags: UInt32, size: UInt64) : ptr<UInt8>
+
+@link(dll: \ntdll, symbol: "RtlFreeHeap")
+extern func Nt/Heap/RtlFreeHeap(heap: UInt64, flags: UInt32, block: ptr<UInt8>) : UInt8
+
+@link(dll: \ntdll, symbol: "RtlReAllocateHeap")
+extern func Nt/Heap/RtlReAllocateHeap(heap: UInt64, flags: UInt32, block: ptr<UInt8>, size: UInt64) : ptr<UInt8>
+
+@link(dll: \ntdll, symbol: "RtlSizeHeap")
+extern func Nt/Heap/RtlSizeHeap(heap: UInt64, flags: UInt32, block: ptr<UInt8>) : UInt64
+
+// The process heap handle.  Every entry point re-fetches it: GetProcessHeap is
+// a read of the PEB field, so caching it would add state without saving work.
+func Nt/Heap/process() : UInt64 {
+    return Nt/Heap/GetProcessHeap()
+}
+
+// Allocate `size` zero filled bytes.  Returns nil when `size` is zero, when the
+// heap handle cannot be resolved, or when the heap is exhausted.
+func Nt/Heap/alloc(size: UInt64) : ptr<UInt8> {
+    if size == 0 {
+        return nil
+    }
+    let heap: UInt64 = Nt/Heap/process()
+    if heap == 0 {
+        return nil
+    }
+    return Nt/Heap/RtlAllocateHeap(heap, Nt/Heap/Zero/Memory, size)
+}
+
+// Release a block returned by alloc/realloc.  A nil block is accepted and
+// reports success, so callers can free unconditionally.
+func Nt/Heap/free(block: ptr<UInt8>) : Bool {
+    if block == nil {
+        return true
+    }
+    let heap: UInt64 = Nt/Heap/process()
+    if heap == 0 {
+        return false
+    }
+    return Nt/Heap/RtlFreeHeap(heap, 0, block) != 0
+}
+
+// Resize a block, allocating when `block` is nil and releasing when `size` is
+// zero.  New bytes are zero filled.  Returns nil on failure; the original block
+// is then still owned by the caller (RtlReAllocateHeap never frees on failure).
+func Nt/Heap/realloc(block: ptr<UInt8>, size: UInt64) : ptr<UInt8> {
+    if block == nil {
+        return Nt/Heap/alloc(size)
+    }
+    if size == 0 {
+        Nt/Heap/free(block)
+        return nil
+    }
+    let heap: UInt64 = Nt/Heap/process()
+    if heap == 0 {
+        return nil
+    }
+    return Nt/Heap/RtlReAllocateHeap(heap, Nt/Heap/Zero/Memory, block, size)
+}
+
+// Usable size of a live block, in bytes.  Returns 0 for nil or when the heap
+// cannot report a size, which is never a valid block size.
+func Nt/Heap/size(block: ptr<UInt8>) : UInt64 {
+    if block == nil {
+        return 0
+    }
+    let heap: UInt64 = Nt/Heap/process()
+    if heap == 0 {
+        return 0
+    }
+    let size: UInt64 = Nt/Heap/RtlSizeHeap(heap, 0, block)
+    if size == Nt/Heap/Size/Failed {
+        return 0
+    }
+    return size
+}
+
+// Zero a byte range.  Exposed because the NT API has no memset and every module
+// that builds variable length information records needs one.
+func Nt/Heap/clear(block: ptr<UInt8>, length: UInt64) : Void {
+    if block == nil {
+        return
+    }
+    var i: UInt64 = 0
+    while i < length {
+        block[i] = 0
+        i = i + 1
+    }
+}

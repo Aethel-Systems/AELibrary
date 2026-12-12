@@ -1,0 +1,503 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Shell - shell32.dll for Windows x64.
+//
+// UTF-8 is the text boundary: the helpers widen paths/verbs into local UTF-16
+// buffers, call the W entry points and convert results back.  Wide entry points
+// are also exported for callers that already own UTF-16.
+//
+// Structures are byte-exact: SHFILEINFOW 696, SHELLEXECUTEINFOW 112,
+// SHFILEOPSTRUCTW 56.
+//
+// Ownership: CommandLineToArgvW returns a LocalAlloc block (release it with
+// Win32/Shell/args/free); SHGetKnownFolderPath returns a CoTaskMem block
+// (released inside the helper); icons returned by ExtractIconExW must be
+// released with Win32/Shell/icon/release.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Text
+
+use "../ABI/shell32.aecb"
+use "../ABI/ole32.aecb"
+use "../ABI/kernel32.aecb"
+use "../ABI/user32.aecb"
+
+let Win32/Shell/CSIDL/DESKTOP: Int32 = 0x0000
+let Win32/Shell/CSIDL/PROGRAMS: Int32 = 0x0002
+let Win32/Shell/CSIDL/PERSONAL: Int32 = 0x0005
+let Win32/Shell/CSIDL/FAVORITES: Int32 = 0x0006
+let Win32/Shell/CSIDL/STARTUP: Int32 = 0x0007
+let Win32/Shell/CSIDL/RECENT: Int32 = 0x0008
+let Win32/Shell/CSIDL/STARTMENU: Int32 = 0x000B
+let Win32/Shell/CSIDL/MYMUSIC: Int32 = 0x000D
+let Win32/Shell/CSIDL/MYVIDEO: Int32 = 0x000E
+let Win32/Shell/CSIDL/DESKTOPDIRECTORY: Int32 = 0x0010
+let Win32/Shell/CSIDL/DRIVES: Int32 = 0x0011
+let Win32/Shell/CSIDL/NETWORK: Int32 = 0x0012
+let Win32/Shell/CSIDL/TEMPLATES: Int32 = 0x0015
+let Win32/Shell/CSIDL/APPDATA: Int32 = 0x001A
+let Win32/Shell/CSIDL/LOCAL/APPDATA: Int32 = 0x001C
+let Win32/Shell/CSIDL/COMMON/APPDATA: Int32 = 0x0023
+let Win32/Shell/CSIDL/WINDOWS: Int32 = 0x0024
+let Win32/Shell/CSIDL/SYSTEM: Int32 = 0x0025
+let Win32/Shell/CSIDL/PROGRAM/FILES: Int32 = 0x0026
+let Win32/Shell/CSIDL/MYPICTURES: Int32 = 0x0027
+let Win32/Shell/CSIDL/PROFILE: Int32 = 0x0028
+let Win32/Shell/CSIDL/PROGRAM/FILES/X86: Int32 = 0x002A
+
+let Win32/Shell/KF/FLAG/DEFAULT: UInt32 = 0
+let Win32/Shell/KF/FLAG/DONT/VERIFY: UInt32 = 0x00004000
+let Win32/Shell/KF/FLAG/CREATE: UInt32 = 0x00008000
+let Win32/Shell/KF/FLAG/NO/ALIAS: UInt32 = 0x00001000
+
+let Win32/Shell/SHGFI/ICON: UInt32 = 0x00000100
+let Win32/Shell/SHGFI/DISPLAY/NAME: UInt32 = 0x00000200
+let Win32/Shell/SHGFI/TYPE/NAME: UInt32 = 0x00000400
+let Win32/Shell/SHGFI/ATTRIBUTES: UInt32 = 0x00000800
+let Win32/Shell/SHGFI/ICON/LOCATION: UInt32 = 0x00001000
+let Win32/Shell/SHGFI/EXETYPE: UInt32 = 0x00002000
+let Win32/Shell/SHGFI/SYSICON/INDEX: UInt32 = 0x00004000
+let Win32/Shell/SHGFI/LARGE/ICON: UInt32 = 0x00000000
+let Win32/Shell/SHGFI/SMALL/ICON: UInt32 = 0x00000001
+let Win32/Shell/SHGFI/OPEN/ICON: UInt32 = 0x00000002
+let Win32/Shell/SHGFI/USE/FILE/ATTRIBUTES: UInt32 = 0x00000010
+
+let Win32/Shell/FILE/ATTRIBUTE/READONLY: UInt32 = 0x00000001
+let Win32/Shell/FILE/ATTRIBUTE/HIDDEN: UInt32 = 0x00000002
+let Win32/Shell/FILE/ATTRIBUTE/SYSTEM: UInt32 = 0x00000004
+let Win32/Shell/FILE/ATTRIBUTE/DIRECTORY: UInt32 = 0x00000010
+let Win32/Shell/FILE/ATTRIBUTE/ARCHIVE: UInt32 = 0x00000020
+let Win32/Shell/FILE/ATTRIBUTE/NORMAL: UInt32 = 0x00000080
+
+let Win32/Shell/SEE/MASK/CLASS/NAME: UInt32 = 0x00000001
+let Win32/Shell/SEE/MASK/CLASS/KEY: UInt32 = 0x00000003
+let Win32/Shell/SEE/MASK/ID/LIST: UInt32 = 0x00000004
+let Win32/Shell/SEE/MASK/INVOKE/ID/LIST: UInt32 = 0x0000000C
+let Win32/Shell/SEE/MASK/NOCLOSEPROCESS: UInt32 = 0x00000040
+let Win32/Shell/SEE/MASK/NO/ASYNC: UInt32 = 0x00000100
+let Win32/Shell/SEE/MASK/FLAG/NO/UI: UInt32 = 0x00000400
+let Win32/Shell/SEE/MASK/UNICODE: UInt32 = 0x00004000
+let Win32/Shell/SEE/MASK/NO/ZONE/CHECKS: UInt32 = 0x00080000
+
+let Win32/Shell/FO/MOVE: UInt32 = 0x0001
+let Win32/Shell/FO/COPY: UInt32 = 0x0002
+let Win32/Shell/FO/DELETE: UInt32 = 0x0003
+let Win32/Shell/FO/RENAME: UInt32 = 0x0004
+let Win32/Shell/FOF/SILENT: UInt16 = 0x0004
+let Win32/Shell/FOF/NOCONFIRMATION: UInt16 = 0x0010
+let Win32/Shell/FOF/ALLOW/UNDO: UInt16 = 0x0040
+let Win32/Shell/FOF/NOCONFIRM/MKDIR: UInt16 = 0x0200
+let Win32/Shell/FOF/NOERRORUI: UInt16 = 0x0400
+
+let Win32/Shell/SHOW/NORMAL: Int32 = 1
+let Win32/Shell/SHOW/MAXIMIZED: Int32 = 3
+let Win32/Shell/SHOW/MINIMIZED: Int32 = 7
+
+let Win32/Shell/ERROR/SUCCESS: Int32 = 0
+let Win32/Shell/ERROR/ALREADY/EXISTS: Int32 = 183
+
+var Win32/Shell/status/value: Int32 = 0
+
+@packed
+struct Win32/Shell/Guid {
+    data1: UInt32
+    data2: UInt16
+    data3: UInt16
+    data4: [8]UInt8
+}
+
+@packed
+struct Win32/Shell/FileInfo {
+    icon: UInt64
+    icon/index: Int32
+    attributes: UInt32
+    display/name: [260]UInt16
+    type/name: [80]UInt16
+}
+
+@packed
+struct Win32/Shell/ExecuteInfo {
+    size: UInt32
+    mask: UInt32
+    hwnd: UInt64
+    verb: ptr<UInt16>
+    file: ptr<UInt16>
+    parameters: ptr<UInt16>
+    directory: ptr<UInt16>
+    show: Int32
+    pad1: UInt32
+    instance: UInt64
+    id/list: ptr<Void>
+    class/name: ptr<UInt16>
+    hkey/class: UInt64
+    hot/key: UInt32
+    pad2: UInt32
+    icon: UInt64
+    process: UInt64
+}
+
+@packed
+struct Win32/Shell/FileOp {
+    hwnd: UInt64
+    function: ptr<UInt16>
+    from: ptr<UInt16>
+    to: ptr<UInt16>
+    flags: UInt16
+    pad: UInt16
+    aborted: Int32
+    name/mappings: UInt64
+    progress/title: ptr<UInt16>
+}
+
+@link(dll: "shell32", symbol: "ShellExecuteW")
+extern func Win32/Shell/ExecuteW(hwnd: UInt64, operation: ptr<UInt16>, file: ptr<UInt16>,
+                                 parameters: ptr<UInt16>, directory: ptr<UInt16>,
+                                 show: Int32) : UInt64
+
+@link(dll: "shell32", symbol: "ShellExecuteExW")
+extern func Win32/Shell/ExecuteExW(info: ptr<Win32/Shell/ExecuteInfo>) : Int32
+
+@link(dll: "shell32", symbol: "SHGetFolderPathW")
+extern func Win32/Shell/GetFolderPathW(hwnd: UInt64, csidl: Int32, token: UInt64,
+                                       flags: UInt32, path: ptr<UInt16>) : Int32
+
+@link(dll: "shell32", symbol: "SHGetKnownFolderPath")
+extern func Win32/Shell/GetKnownFolderPath(folder: ptr<Win32/Shell/Guid>, flags: UInt32,
+                                           token: UInt64, path: ptr<ptr<UInt16>>) : Int32
+
+@link(dll: "shell32", symbol: "SHFileOperationW")
+extern func Win32/Shell/FileOperationW(op: ptr<Win32/Shell/FileOp>) : Int32
+
+@link(dll: "shell32", symbol: "ExtractIconExW")
+extern func Win32/Shell/ExtractIconExW(file: ptr<UInt16>, index: Int32,
+                                       large: ptr<UInt64>, small: ptr<UInt64>,
+                                       count: UInt32) : UInt32
+
+@link(dll: "shell32", symbol: "SHGetFileInfoW")
+extern func Win32/Shell/GetFileInfoW(path: ptr<UInt16>, attributes: UInt32,
+                                     info: ptr<Win32/Shell/FileInfo>, size: UInt32,
+                                     flags: UInt32) : UInt64
+
+@link(dll: "shell32", symbol: "IsUserAnAdmin")
+extern func Win32/Shell/IsUserAnAdminRaw() : Int32
+
+@link(dll: "shell32", symbol: "CommandLineToArgvW")
+extern func Win32/Shell/CommandLineToArgvW(command: ptr<UInt16>, count: ptr<Int32>) : ptr<ptr<UInt16>>
+
+@link(dll: "shell32", symbol: "SHCreateDirectoryExW")
+extern func Win32/Shell/CreateDirectoryExW(hwnd: UInt64, path: ptr<UInt16>,
+                                           security: ptr<Void>) : Int32
+
+@link(dll: "kernel32", symbol: "LocalFree")
+extern func Win32/Shell/LocalFreeRaw(memory: ptr<Void>) : ptr<Void>
+
+@link(dll: "ole32", symbol: "CoTaskMemFree")
+extern func Win32/Shell/CoTaskMemFreeRaw(memory: ptr<Void>) : Void
+
+@link(dll: "user32", symbol: "DestroyIcon")
+extern func Win32/Shell/DestroyIconRaw(icon: UInt64) : Int32
+
+func Win32/Shell/last/status() : Int32 {
+    return Win32/Shell/status/value
+}
+
+func Win32/Shell/text/wide(source: ptr<UInt8>, target: ptr<UInt16>, capacity: UInt64) : Bool {
+    if source == nil || target == nil || capacity == 0 {
+        return false
+    }
+    return Nt/Text/utf8/to/utf16(source, target, capacity) != Nt/Text/Failed
+}
+
+func Win32/Shell/text/utf8(source: ptr<UInt16>, target: ptr<UInt8>, capacity: UInt64) : Bool {
+    if source == nil || target == nil || capacity == 0 {
+        return false
+    }
+    return Nt/Text/utf16/to/utf8(source, target, capacity) != Nt/Text/Failed
+}
+
+// Build a UTF-16 copy of an optional UTF-8 string; nil maps to a NULL pointer.
+func Win32/Shell/optional(source: ptr<UInt8>, target: ptr<UInt16>, capacity: UInt64) : ptr<UInt16> {
+    if source == nil {
+        return nil
+    }
+    if !Win32/Shell/text/wide(source, target, capacity) {
+        return nil
+    }
+    return target
+}
+
+// ---------------------------------------------------------------------------
+// Folders.
+// ---------------------------------------------------------------------------
+
+func Win32/Shell/folder/path(csidl: Int32, path: ptr<UInt8>, capacity: UInt64) : Bool {
+    var wide: [260]UInt16
+    wide[0] = 0
+    let status: Int32 = Win32/Shell/GetFolderPathW(0, csidl, 0, 0, &wide[0])
+    Win32/Shell/status/value = status
+    if status != 0 || wide[0] == 0 {
+        if capacity > 0 {
+            path[0] = 0
+        }
+        return false
+    }
+    return Win32/Shell/text/utf8(&wide[0], path, capacity)
+}
+
+func Win32/Shell/known/folder(folder: ptr<Win32/Shell/Guid>, path: ptr<UInt8>,
+                              capacity: UInt64) : Bool {
+    var list: ptr<UInt16> = nil
+    let status: Int32 = Win32/Shell/GetKnownFolderPath(folder, Win32/Shell/KF/FLAG/DEFAULT,
+                                                       0, &list)
+    Win32/Shell/status/value = status
+    if status != 0 || list == nil {
+        if capacity > 0 {
+            path[0] = 0
+        }
+        return false
+    }
+    let copied: Bool = Win32/Shell/text/utf8(list, path, capacity)
+    Win32/Shell/CoTaskMemFreeRaw(cast<ptr<Void>>(list))
+    return copied
+}
+
+func Win32/Shell/guid/init(guid: ptr<Win32/Shell/Guid>, data1: UInt32, data2: UInt16,
+                           data3: UInt16, b0: UInt8, b1: UInt8, b2: UInt8, b3: UInt8,
+                           b4: UInt8, b5: UInt8, b6: UInt8, b7: UInt8) : Void {
+    guid\data1 = data1
+    guid\data2 = data2
+    guid\data3 = data3
+    guid\data4[0] = b0
+    guid\data4[1] = b1
+    guid\data4[2] = b2
+    guid\data4[3] = b3
+    guid\data4[4] = b4
+    guid\data4[5] = b5
+    guid\data4[6] = b6
+    guid\data4[7] = b7
+}
+
+func Win32/Shell/folder/profile(guid: ptr<Win32/Shell/Guid>) : Void {
+    Win32/Shell/guid/init(guid, 0x5E6C858F, 0x0E22, 0x4760,
+                          0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73)
+}
+
+func Win32/Shell/folder/desktop(guid: ptr<Win32/Shell/Guid>) : Void {
+    Win32/Shell/guid/init(guid, 0xB4BFCC3A, 0xDB2C, 0x424C,
+                          0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41)
+}
+
+func Win32/Shell/folder/documents(guid: ptr<Win32/Shell/Guid>) : Void {
+    Win32/Shell/guid/init(guid, 0xFDD39AD0, 0x238F, 0x46AF,
+                          0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7)
+}
+
+func Win32/Shell/folder/downloads(guid: ptr<Win32/Shell/Guid>) : Void {
+    Win32/Shell/guid/init(guid, 0x374DE290, 0x123F, 0x4565,
+                          0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B)
+}
+
+func Win32/Shell/folder/local/appdata(guid: ptr<Win32/Shell/Guid>) : Void {
+    Win32/Shell/guid/init(guid, 0xF1B32785, 0x6FBA, 0x4FCF,
+                          0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91)
+}
+
+func Win32/Shell/folder/roaming/appdata(guid: ptr<Win32/Shell/Guid>) : Void {
+    Win32/Shell/guid/init(guid, 0x3EB685DB, 0x65F9, 0x4CF6,
+                          0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D)
+}
+
+// ---------------------------------------------------------------------------
+// Shell execution.
+// ---------------------------------------------------------------------------
+
+// Returns true when ShellExecuteW reports a value greater than 32.
+func Win32/Shell/execute(operation: ptr<UInt8>, file: ptr<UInt8>, parameters: ptr<UInt8>,
+                         directory: ptr<UInt8>, show: Int32) : Bool {
+    var wide/operation: [64]UInt16
+    var wide/file: [1024]UInt16
+    var wide/parameters: [1024]UInt16
+    var wide/directory: [1024]UInt16
+    let result: UInt64 = Win32/Shell/ExecuteW(0,
+        Win32/Shell/optional(operation, &wide/operation[0], 64),
+        Win32/Shell/optional(file, &wide/file[0], 1024),
+        Win32/Shell/optional(parameters, &wide/parameters[0], 1024),
+        Win32/Shell/optional(directory, &wide/directory[0], 1024),
+        show)
+    return result > 32
+}
+
+func Win32/Shell/execute/ex(info: ptr<Win32/Shell/ExecuteInfo>) : Bool {
+    let status: Int32 = Win32/Shell/ExecuteExW(info)
+    Win32/Shell/status/value = status
+    return status != 0
+}
+
+func Win32/Shell/execute/init(info: ptr<Win32/Shell/ExecuteInfo>) : Void {
+    info\size = 112
+    info\mask = 0
+    info\hwnd = 0
+    info\verb = nil
+    info\file = nil
+    info\parameters = nil
+    info\directory = nil
+    info\show = Win32/Shell/SHOW/NORMAL
+    info\pad1 = 0
+    info\instance = 0
+    info\id/list = nil
+    info\class/name = nil
+    info\hkey/class = 0
+    info\hot/key = 0
+    info\pad2 = 0
+    info\icon = 0
+    info\process = 0
+}
+
+// UTF-8 convenience: open a file with its default verb.
+func Win32/Shell/file/open(file: ptr<UInt8>) : Bool {
+    return Win32/Shell/execute(nil, file, nil, nil, Win32/Shell/SHOW/NORMAL)
+}
+
+func Win32/Shell/file/open/with(operation: ptr<UInt8>, file: ptr<UInt8>, parameters: ptr<UInt8>) : Bool {
+    return Win32/Shell/execute(operation, file, parameters, nil, Win32/Shell/SHOW/NORMAL)
+}
+
+// Single-path copy/move/rename through SHFileOperationW.  `from` and `to` are
+// UTF-8 paths; the helper appends the double NUL the API requires.
+func Win32/Shell/file/operation(function: UInt32, from: ptr<UInt8>, to: ptr<UInt8>,
+                                flags: UInt16) : Int32 {
+    var wide/from: [1024]UInt16
+    var wide/to: [1024]UInt16
+    if !Win32/Shell/text/wide(from, &wide/from[0], 1024) {
+        return 87
+    }
+    var count/from: UInt64 = 0
+    while wide/from[count/from] != 0 {
+        count/from = count/from + 1
+    }
+    wide/from[count/from + 1] = 0
+    var has/to: Bool = false
+    if to != nil {
+        if !Win32/Shell/text/wide(to, &wide/to[0], 1024) {
+            return 87
+        }
+        var count/to: UInt64 = 0
+        while wide/to[count/to] != 0 {
+            count/to = count/to + 1
+        }
+        wide/to[count/to + 1] = 0
+        has/to = true
+    }
+    var op: Win32/Shell/FileOp
+    op\hwnd = 0
+    op\function = cast<ptr<UInt16>>(function as UInt64)
+    op\from = &wide/from[0]
+    op\to = nil
+    if has/to {
+        op\to = &wide/to[0]
+    }
+    op\flags = flags
+    op\pad = 0
+    op\aborted = 0
+    op\name/mappings = 0
+    op\progress/title = nil
+    let status: Int32 = Win32/Shell/FileOperationW(&op)
+    Win32/Shell/status/value = status
+    return status
+}
+
+func Win32/Shell/directory/create(path: ptr<UInt8>) : Int32 {
+    var wide: [1024]UInt16
+    if !Win32/Shell/text/wide(path, &wide[0], 1024) {
+        return 87
+    }
+    let status: Int32 = Win32/Shell/CreateDirectoryExW(0, &wide[0], nil)
+    Win32/Shell/status/value = status
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Icons and file information.
+// ---------------------------------------------------------------------------
+
+func Win32/Shell/icon/count(file: ptr<UInt8>) : UInt32 {
+    var wide: [1024]UInt16
+    if !Win32/Shell/text/wide(file, &wide[0], 1024) {
+        return 0
+    }
+    return Win32/Shell/ExtractIconExW(&wide[0], -1, nil, nil, 0)
+}
+
+func Win32/Shell/icon/extract(file: ptr<UInt8>, index: Int32,
+                              large: ptr<UInt64>, small: ptr<UInt64>) : Bool {
+    var wide: [1024]UInt16
+    if !Win32/Shell/text/wide(file, &wide[0], 1024) {
+        return false
+    }
+    large[0] = 0
+    small[0] = 0
+    return Win32/Shell/ExtractIconExW(&wide[0], index, large, small, 1) > 0
+}
+
+func Win32/Shell/icon/release(icon: UInt64) : Bool {
+    if icon == 0 {
+        return true
+    }
+    return Win32/Shell/DestroyIconRaw(icon) != 0
+}
+
+func Win32/Shell/file/info(path: ptr<UInt8>, attributes: UInt32, flags: UInt32,
+                           info: ptr<Win32/Shell/FileInfo>) : Bool {
+    var wide: [1024]UInt16
+    if !Win32/Shell/text/wide(path, &wide[0], 1024) {
+        return false
+    }
+    info\icon = 0
+    info\icon/index = 0
+    info\attributes = 0
+    info\display/name[0] = 0
+    info\type/name[0] = 0
+    let result: UInt64 = Win32/Shell/GetFileInfoW(&wide[0], attributes, info, 696, flags)
+    return result != 0
+}
+
+func Win32/Shell/admin() : Bool {
+    return Win32/Shell/IsUserAnAdminRaw() != 0
+}
+
+// ---------------------------------------------------------------------------
+// Command lines.
+// ---------------------------------------------------------------------------
+
+func Win32/Shell/command/line/args(command: ptr<UInt8>, args: ptr<ptr<UInt16>>,
+                                   count: ptr<Int32>) : Bool {
+    args[0] = nil
+    count[0] = 0
+    var wide: [4096]UInt16
+    if !Win32/Shell/text/wide(command, &wide[0], 4096) {
+        return false
+    }
+    var argc: Int32 = 0
+    let list: ptr<ptr<UInt16>> = Win32/Shell/CommandLineToArgvW(&wide[0], &argc)
+    if list == nil || argc <= 0 {
+        return false
+    }
+    args[0] = list
+    count[0] = argc
+    return true
+}
+
+func Win32/Shell/args/free(args: ptr<ptr<UInt16>>) : Void {
+    if args != nil {
+        Win32/Shell/LocalFreeRaw(cast<ptr<Void>>(args))
+    }
+}
+
+// Copy one argument of a CommandLineToArgvW result to UTF-8.
+func Win32/Shell/args/text(args: ptr<ptr<UInt16>>, index: Int32,
+                           text: ptr<UInt8>, capacity: UInt64) : Bool {
+    if args == nil || index < 0 {
+        return false
+    }
+    let entry: ptr<UInt16> = args[index as UInt64]
+    return Win32/Shell/text/utf8(entry, text, capacity)
+}

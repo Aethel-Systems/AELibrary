@@ -1,0 +1,238 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Iocp - I/O completion ports.
+//
+// A completion port is a queue of completed I/O packets.  The async contract
+// this module implements is the native one, and it has three rules:
+//
+//   1. A file handle is opened asynchronously: CreateOptions must NOT contain
+//      FILE_SYNCHRONOUS_IO_NONALERT (and must not contain
+//      FILE_SYNCHRONOUS_IO_ALERT either).
+//   2. Every I/O call on that handle passes Event = 0 and ApcRoutine = 0.
+//      The kernel then completes the request by queueing a packet instead of
+//      signalling an event or delivering an APC.
+//   3. The handle is bound to a port with
+//      NtSetInformationFile(handle, FileCompletionInformation) - that is what
+//      Nt/Iocp/attach does.  The packet carries the key given at bind time and
+//      the ApcContext pointer given at call time, so a worker never has to
+//      look up which request completed.
+//
+// A synchronous call returns its NTSTATUS directly; an asynchronous one
+// returns STATUS_PENDING and the real status lands in the IO_STATUS_BLOCK that
+// travels with the packet.  NtRemoveIoCompletion blocks until a packet arrives
+// (or the timeout expires, which yields STATUS_TIMEOUT).
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+
+use "../ABI/ntdll.aecb"
+
+// Infinite wait for Nt/Iocp/remove.
+let Nt/Iocp/Infinite: UInt64 = 0xFFFFFFFFFFFFFFFF
+
+// FILE_INFORMATION_CLASS.FileCompletionInformation.
+let Nt/Iocp/File/Completion/Info: UInt32 = 30
+
+// IO_COMPLETION_INFORMATION_CLASS.IoCompletionBasicInformation.
+let Nt/Iocp/Info/Basic: UInt32 = 0
+
+// IO_COMPLETION_BASIC_INFORMATION: the number of packets currently queued.
+// The kernel only accepts a buffer of exactly 4 bytes for this class; any other
+// length is answered with STATUS_INFO_LENGTH_MISMATCH.
+struct Nt/Iocp/BasicInformation {
+    depth: Int32
+}
+
+// FILE_IO_COMPLETION_INFORMATION (32 bytes) as returned by
+// NtRemoveIoCompletionEx.
+struct Nt/Iocp/Entry {
+    key: UInt64
+    value: UInt64
+    status: UInt32
+    pad: UInt32
+    information: UInt64
+}
+
+// FILE_IO_COMPLETION_INFORMATION as consumed by NtSetInformationFile.
+struct Nt/Iocp/Attach {
+    port: UInt64
+    key: UInt64
+}
+
+@link(dll: \ntdll, symbol: "NtCreateIoCompletion")
+extern func Nt/Iocp/ex/Create(port/out: ptr<UInt64>, desired/access: UInt32,
+                              object/attributes: ptr<Nt/ObjectAttributes>,
+                              count: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSetIoCompletion")
+extern func Nt/Iocp/ex/Post(port: UInt64, key: UInt64, value: UInt64,
+                            io/status: UInt32, information: UInt64) : UInt32
+
+@link(dll: \ntdll, symbol: "NtRemoveIoCompletion")
+extern func Nt/Iocp/ex/Remove(port: UInt64, key/out: ptr<UInt64>, value/out: ptr<UInt64>,
+                              io/status: ptr<Nt/IoStatusBlock>,
+                              timeout: ptr<Int64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtRemoveIoCompletionEx")
+extern func Nt/Iocp/ex/RemoveEx(port: UInt64, entries: ptr<Void>, count: UInt32,
+                                removed/out: ptr<UInt32>, timeout: ptr<Int64>,
+                                alertable: UInt8) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueryIoCompletion")
+extern func Nt/Iocp/ex/Query(port: UInt64, info/class: UInt32, info: ptr<Void>,
+                             length: UInt32, result/length: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSetInformationFile")
+extern func Nt/Iocp/ex/SetFileInfo(file: UInt64, io/status: ptr<Nt/IoStatusBlock>,
+                                   info: ptr<Void>, length: UInt32,
+                                   info/class: UInt32) : UInt32
+
+// ---------------------------------------------------------------------------
+// Lifecycle.
+// ---------------------------------------------------------------------------
+
+// Create a completion port.  `count` is the concurrency hint (0 = one thread
+// per processor); it never limits the number of queued packets.
+func Nt/Iocp/create(count: UInt32, port/out: ptr<UInt64>) : UInt32 {
+    var handle: UInt64 = 0
+    port/out[0] = 0
+    let status: UInt32 = Nt/Iocp/ex/Create(&handle, Nt/Iocp/All/Access, nil, count)
+    if Nt/Succeeded(status) {
+        port/out[0] = handle
+    }
+    return status
+}
+
+func Nt/Iocp/close(port: UInt64) : Bool {
+    return Nt/Runtime/close(port)
+}
+
+// ---------------------------------------------------------------------------
+// Posting and removing packets.
+// ---------------------------------------------------------------------------
+
+// Queue a packet by hand.  This is how a worker answers a request it handled
+// outside the I/O manager (or how a test drives the queue).  `status` becomes
+// the packet's IoStatus.Status.
+func Nt/Iocp/post(port: UInt64, key: UInt64, value: UInt64, iosb: ptr<Nt/IoStatusBlock>,
+                  status: UInt32) : UInt32 {
+    var information: UInt64 = 0
+    if port == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    if iosb != nil {
+        information = iosb\information
+    }
+    return Nt/Iocp/ex/Post(port, key, value, status, information)
+}
+
+// Remove one packet.  `ms` is a millisecond budget; Nt/Iocp/Infinite blocks
+// until a packet arrives.  Returns STATUS_TIMEOUT (0x102) when the budget
+// expires - which Nt/Succeeded reports as success, so compare the status
+// against Nt/Status/Wait/0 explicitly.
+func Nt/Iocp/remove(port: UInt64, key/out: ptr<UInt64>, value/out: ptr<UInt64>,
+                    iosb/out: ptr<Nt/IoStatusBlock>, ms: UInt64) : UInt32 {
+    var key: UInt64 = 0
+    var value: UInt64 = 0
+    var status/block: Nt/IoStatusBlock
+    var interval: Int64 = 0
+    if port == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    Nt/IoStatusBlock/clear(&status/block)
+    var timeout: ptr<Int64> = nil
+    if ms != Nt/Iocp/Infinite {
+        interval = 0 - ((ms * 10000) as Int64)
+        timeout = &interval
+    }
+    let status: UInt32 = Nt/Iocp/ex/Remove(port, &key, &value, &status/block, timeout)
+    if key/out != nil {
+        key/out[0] = key
+    }
+    if value/out != nil {
+        value/out[0] = value
+    }
+    if iosb/out != nil {
+        iosb/out\status = status/block\status
+        iosb/out\pad = 0
+        iosb/out\information = status/block\information
+    }
+    return status
+}
+
+// Remove up to `count` packets in one call.  `removed/out` receives the number
+// of entries actually written to `entries`.
+func Nt/Iocp/remove/ex(port: UInt64, entries: ptr<Nt/Iocp/Entry>, count: UInt32,
+                       removed/out: ptr<UInt32>, ms: UInt64, alertable: Bool) : UInt32 {
+    var removed: UInt32 = 0
+    var interval: Int64 = 0
+    var ready: UInt8 = 0
+    if port == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    if entries == nil || count == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    if alertable {
+        ready = 1
+    }
+    if removed/out != nil {
+        removed/out[0] = 0
+    }
+    var timeout: ptr<Int64> = nil
+    if ms != Nt/Iocp/Infinite {
+        interval = 0 - ((ms * 10000) as Int64)
+        timeout = &interval
+    }
+    let status: UInt32 = Nt/Iocp/ex/RemoveEx(port, entries as ptr<Void>, count, &removed,
+                                              timeout, ready)
+    if removed/out != nil {
+        removed/out[0] = removed
+    }
+    return status
+}
+
+// Number of packets currently queued for the port.
+func Nt/Iocp/query(port: UInt64, out: ptr<Nt/Iocp/BasicInformation>) : UInt32 {
+    var info: Nt/Iocp/BasicInformation
+    var result: UInt32 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    info\depth = 0
+    let status: UInt32 = Nt/Iocp/ex/Query(port, Nt/Iocp/Info/Basic, &info as ptr<Void>,
+                                           4, &result)
+    if Nt/Succeeded(status) {
+        out\depth = info\depth
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Binding a file handle.
+//
+// The handle must be asynchronous (no FILE_SYNCHRONOUS_IO_* in its create
+// options) and every I/O call on it must pass Event = 0 / ApcRoutine = 0.
+// `key/out` receives the key the kernel echoes in every packet for this handle.
+// ---------------------------------------------------------------------------
+
+func Nt/Iocp/attach(file/handle: UInt64, port: UInt64, key/out: ptr<UInt64>) : UInt32 {
+    var attach: Nt/Iocp/Attach
+    var io/status: Nt/IoStatusBlock
+    if file/handle == 0 || port == 0 {
+        return Nt/Status/Invalid/Handle
+    }
+    if key/out != nil {
+        key/out[0] = 0
+    }
+    attach\port = port
+    attach\key = 0
+    Nt/IoStatusBlock/clear(&io/status)
+    let status: UInt32 = Nt/Iocp/ex/SetFileInfo(file/handle, &io/status,
+                                                 &attach as ptr<Void>, 16,
+                                                 Nt/Iocp/File/Completion/Info)
+    if Nt/Succeeded(status) && key/out != nil {
+        key/out[0] = attach\key
+    }
+    return status
+}

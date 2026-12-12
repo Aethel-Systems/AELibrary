@@ -1,0 +1,495 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Iphlp - IP Helper API (iphlpapi.dll) for win64.
+//
+// The two structures that matter for interface enumeration are byte-exact with
+// the Windows x64 ABI:
+//
+//   IP_ADAPTER_ADDRESSES_LH  448 bytes (Length/IfIndex/Next/.../FriendlyName,
+//                            unicast list, metrics, LUID, DHCP tail)
+//   MIB_IF_ROW2             1352 bytes (LUID/Index/GUID, Alias[257],
+//                            Description[257], addresses, Mtu, Type, tunnel and
+//                            media types, status, link speeds, 18 counters)
+//
+// GetAdaptersAddresses and GetIfTable2 both allocate; the helpers expose the
+// API so callers can size the buffer themselves, and Win32/Iphlp/table/free
+// releases a GetIfTable2/GetIpForwardTable2 result with FreeMibTable.
+//
+// GetBestRoute2 needs only opaque rows: the destination is a SOCKADDR_INET and
+// the result is a MIB_IPFORWARD_ROW2 (104 bytes), which is kept as a raw block
+// because callers immediately hand it back to the API.
+// ---------------------------------------------------------------------------
+
+use "../ABI/iphlpapi.aecb"
+
+let Win32/Iphlp/ERROR/SUCCESS: UInt32 = 0
+let Win32/Iphlp/ERROR/BUFFER/OVERFLOW: UInt32 = 111
+let Win32/Iphlp/ERROR/INSUFFICIENT/BUFFER: UInt32 = 122
+let Win32/Iphlp/ERROR/NO/DATA: UInt32 = 232
+let Win32/Iphlp/ERROR/NOT/FOUND: UInt32 = 1168
+
+let Win32/Iphlp/AF/UNSPEC: UInt32 = 0
+let Win32/Iphlp/AF/INET: UInt16 = 2
+let Win32/Iphlp/AF/INET6: UInt16 = 23
+
+let Win32/Iphlp/GAA/SKIP/ANYCAST: UInt32 = 0x00000002
+let Win32/Iphlp/GAA/SKIP/MULTICAST: UInt32 = 0x00000004
+let Win32/Iphlp/GAA/SKIP/DNS/SERVER: UInt32 = 0x00000008
+let Win32/Iphlp/GAA/INCLUDE/PREFIX: UInt32 = 0x00000010
+let Win32/Iphlp/GAA/INCLUDE/WINS: UInt32 = 0x00000020
+let Win32/Iphlp/GAA/INCLUDE/GATEWAY: UInt32 = 0x00000040
+let Win32/Iphlp/GAA/SKIP/FRIENDLY/NAME: UInt32 = 0x00000080
+
+let Win32/Iphlp/IF/TYPE/OTHER: UInt32 = 1
+let Win32/Iphlp/IF/TYPE/ETHERNET: UInt32 = 6
+let Win32/Iphlp/IF/TYPE/PPP: UInt32 = 23
+let Win32/Iphlp/IF/TYPE/LOOPBACK: UInt32 = 24
+let Win32/Iphlp/IF/TYPE/IEEE80211: UInt32 = 71
+let Win32/Iphlp/IF/TYPE/TUNNEL: UInt32 = 131
+
+let Win32/Iphlp/IF/OPER/UP: UInt32 = 1
+let Win32/Iphlp/IF/OPER/DOWN: UInt32 = 2
+let Win32/Iphlp/IF/ADMIN/UP: UInt32 = 1
+let Win32/Iphlp/IF/ADMIN/DOWN: UInt32 = 2
+
+let Win32/Iphlp/IF/MAX/STRING: UInt64 = 256
+let Win32/Iphlp/IF/ROW2/SIZE: UInt64 = 1352
+let Win32/Iphlp/ADAPTER/SIZE: UInt64 = 448
+
+@packed
+struct Win32/Iphlp/SockAddr {
+    family: UInt16
+    data: [26]UInt8
+}
+
+@packed
+struct Win32/Iphlp/SocketAddress {
+    sockaddr: ptr<Win32/Iphlp/SockAddr>
+    length: Int32
+    pad: UInt32
+}
+
+@packed
+struct Win32/Iphlp/Addr/In {
+    family: UInt16
+    port: UInt16
+    address: UInt32
+    zero: [8]UInt8
+}
+
+@packed
+struct Win32/Iphlp/Unicast {
+    length: UInt32
+    flags: UInt32
+    next: ptr<Win32/Iphlp/Unicast>
+    address: Win32/Iphlp/SocketAddress
+    prefix/origin: UInt32
+    suffix/origin: UInt32
+    dad/state: UInt32
+    valid/lifetime: UInt32
+    preferred/lifetime: UInt32
+    lease/lifetime: UInt32
+    on/link/prefix/length: UInt8
+    pad: [7]UInt8
+}
+
+@packed
+struct Win32/Iphlp/Adapter {
+    length: UInt32
+    if/index: UInt32
+    next: ptr<Win32/Iphlp/Adapter>
+    adapter/name: ptr<UInt8>
+    first/unicast: ptr<Win32/Iphlp/Unicast>
+    first/anycast: ptr<Void>
+    first/multicast: ptr<Void>
+    first/dns: ptr<Void>
+    dns/suffix: ptr<UInt16>
+    description: ptr<UInt16>
+    friendly/name: ptr<UInt16>
+    physical/address: [8]UInt8
+    physical/length: UInt32
+    flags: UInt32
+    mtu: UInt32
+    if/type: UInt32
+    oper/status: UInt32
+    ipv6/if/index: UInt32
+    zone/indices: [16]UInt32
+    first/prefix: ptr<Void>
+    transmit/link/speed: UInt64
+    receive/link/speed: UInt64
+    first/wins: ptr<Void>
+    first/gateway: ptr<Void>
+    ipv4/metric: UInt32
+    ipv6/metric: UInt32
+    luid: UInt64
+    dhcpv4/server: Win32/Iphlp/SocketAddress
+    compartment/id: UInt32
+    network/guid: [16]UInt8
+    connection/type: UInt32
+    tunnel/type: UInt32
+    pad1: UInt32
+    dhcpv6/server: Win32/Iphlp/SocketAddress
+    dhcpv6/duid: [130]UInt8
+    pad2: [2]UInt8
+    dhcpv6/duid/length: UInt32
+    dhcpv6/iaid: UInt32
+    pad3: UInt32
+    first/dns/suffix: ptr<Void>
+}
+
+@packed
+struct Win32/Iphlp/IfRow2 {
+    luid: UInt64
+    if/index: UInt32
+    interface/guid: [16]UInt8
+    alias: [257]UInt16
+    description: [257]UInt16
+    physical/length: UInt32
+    physical/address: [32]UInt8
+    permanent/address: [32]UInt8
+    mtu: UInt32
+    kind: UInt32
+    tunnel/type: UInt32
+    media/type: UInt32
+    physical/medium: UInt32
+    access/type: UInt32
+    direction/type: UInt32
+    flags: UInt8
+    pad: [3]UInt8
+    oper/status: UInt32
+    admin/status: UInt32
+    media/connect/state: UInt32
+    network/guid: [16]UInt8
+    connection/type: UInt32
+    pad2: UInt32
+    transmit/link/speed: UInt64
+    receive/link/speed: UInt64
+    in/octets: UInt64
+    in/ucast/packets: UInt64
+    in/nucast/packets: UInt64
+    in/discards: UInt64
+    in/errors: UInt64
+    in/unknown/protocols: UInt64
+    in/ucast/octets: UInt64
+    in/multicast/octets: UInt64
+    in/broadcast/octets: UInt64
+    out/octets: UInt64
+    out/ucast/packets: UInt64
+    out/nucast/packets: UInt64
+    out/discards: UInt64
+    out/errors: UInt64
+    out/ucast/octets: UInt64
+    out/multicast/octets: UInt64
+    out/broadcast/octets: UInt64
+    out/queue/length: UInt64
+}
+
+@packed
+struct Win32/Iphlp/IfTable2 {
+    count: UInt32
+    pad: UInt32
+}
+
+@packed
+struct Win32/Iphlp/ForwardRow {
+    data: [104]UInt8
+}
+
+@packed
+struct Win32/Iphlp/ForwardTable2 {
+    count: UInt32
+    pad: UInt32
+}
+
+@link(dll: "iphlpapi", symbol: "GetAdaptersAddresses")
+extern func Win32/Iphlp/GetAdaptersAddresses(family: UInt32, flags: UInt32,
+                                             reserved: ptr<Void>,
+                                             addresses: ptr<Win32/Iphlp/Adapter>,
+                                             size: ptr<UInt32>) : UInt32
+
+@link(dll: "iphlpapi", symbol: "GetIfTable2")
+extern func Win32/Iphlp/GetIfTable2(table: ptr<ptr<Win32/Iphlp/IfTable2>>) : UInt32
+
+@link(dll: "iphlpapi", symbol: "GetIfEntry2")
+extern func Win32/Iphlp/GetIfEntry2(row: ptr<Win32/Iphlp/IfRow2>) : UInt32
+
+@link(dll: "iphlpapi", symbol: "GetIpForwardTable2")
+extern func Win32/Iphlp/GetIpForwardTable2(family: UInt16,
+                                           table: ptr<ptr<Win32/Iphlp/ForwardTable2>>) : UInt32
+
+@link(dll: "iphlpapi", symbol: "GetBestRoute2")
+extern func Win32/Iphlp/GetBestRoute2(interface/luid: ptr<Void>, interface/index: UInt32,
+                                      source: ptr<Win32/Iphlp/SockAddr>,
+                                      destination: ptr<Win32/Iphlp/SockAddr>,
+                                      sort/options: UInt32,
+                                      route: ptr<Win32/Iphlp/ForwardRow>,
+                                      best/source: ptr<Win32/Iphlp/SockAddr>) : UInt32
+
+@link(dll: "iphlpapi", symbol: "FreeMibTable")
+extern func Win32/Iphlp/FreeMibTable(memory: ptr<Void>) : Void
+
+func Win32/Iphlp/last/status(code: UInt32) : UInt32 {
+    return code
+}
+
+// ---------------------------------------------------------------------------
+// Adapter enumeration.
+// ---------------------------------------------------------------------------
+
+// `length` is the capacity of `buffer` on entry and the required size on
+// failure (the documented ERROR_BUFFER_OVERFLOW contract).  `count` receives the
+// number of IP_ADAPTER_ADDRESSES_LH records.
+func Win32/Iphlp/adapters(buffer: ptr<UInt8>, length: ptr<UInt32>,
+                          count: ptr<UInt32>) : Bool {
+    count[0] = 0
+    if buffer == nil || length == 0 || length[0] == 0 {
+        return false
+    }
+    let status: UInt32 = Win32/Iphlp/GetAdaptersAddresses(Win32/Iphlp/AF/UNSPEC,
+                                                          0, nil,
+                                                          cast<ptr<Win32/Iphlp/Adapter>>(buffer),
+                                                          length)
+    if status != 0 {
+        return false
+    }
+    var node: ptr<Win32/Iphlp/Adapter> = cast<ptr<Win32/Iphlp/Adapter>>(buffer)
+    var total: UInt32 = 0
+    while node != nil {
+        total = total + 1
+        node = node\next
+    }
+    count[0] = total
+    return true
+}
+
+func Win32/Iphlp/adapter/first(buffer: ptr<UInt8>) : ptr<Win32/Iphlp/Adapter> {
+    return cast<ptr<Win32/Iphlp/Adapter>>(buffer)
+}
+
+func Win32/Iphlp/adapter/size() : UInt64 {
+    return Win32/Iphlp/ADAPTER/SIZE
+}
+
+// First unicast addresses of one adapter, copied into SOCKADDR_INET records.
+func Win32/Iphlp/unicsat/address(adapter: ptr<Win32/Iphlp/Adapter>,
+                                 buffer: ptr<Win32/Iphlp/Addr/In>, capacity: UInt32,
+                                 count: ptr<UInt32>) : Bool {
+    count[0] = 0
+    if adapter == nil {
+        return false
+    }
+    var node: ptr<Win32/Iphlp/Unicast> = adapter\first/unicast
+    var used: UInt32 = 0
+    while node != nil && used < capacity {
+        let source: ptr<Win32/Iphlp/Addr/In> = cast<ptr<Win32/Iphlp/Addr/In>>(node\address\sockaddr)
+        if source != nil && source\family == Win32/Iphlp/AF/INET {
+            let slot: ptr<Win32/Iphlp/Addr/In> = cast<ptr<Win32/Iphlp/Addr/In>>(
+                cast<UInt64>(buffer) + (used as UInt64) * 16)
+            slot\family = source\family
+            slot\port = source\port
+            slot\address = source\address
+            var i: UInt64 = 0
+            while i < 8 {
+                slot\zero[i] = 0
+                i = i + 1
+            }
+            used = used + 1
+        }
+        node = node\next
+    }
+    count[0] = used
+    return used > 0
+}
+
+// First IPv6 unicast addresses, copied as full SOCKADDR_INET (28 bytes).
+func Win32/Iphlp/unicsat/address/6(adapter: ptr<Win32/Iphlp/Adapter>,
+                                   buffer: ptr<Win32/Iphlp/SockAddr>, capacity: UInt32,
+                                   count: ptr<UInt32>) : Bool {
+    count[0] = 0
+    if adapter == nil {
+        return false
+    }
+    var node: ptr<Win32/Iphlp/Unicast> = adapter\first/unicast
+    var used: UInt32 = 0
+    while node != nil && used < capacity {
+        let source: ptr<Win32/Iphlp/SockAddr> = node\address\sockaddr
+        if source != nil && source\family == Win32/Iphlp/AF/INET6 {
+            let slot: ptr<Win32/Iphlp/SockAddr> = cast<ptr<Win32/Iphlp/SockAddr>>(
+                cast<UInt64>(buffer) + (used as UInt64) * 28)
+            slot\family = source\family
+            var i: UInt64 = 0
+            while i < 26 {
+                slot\data[i] = source\data[i]
+                i = i + 1
+            }
+            used = used + 1
+        }
+        node = node\next
+    }
+    count[0] = used
+    return used > 0
+}
+
+func Win32/Iphlp/adapter/friendly/name(adapter: ptr<Win32/Iphlp/Adapter>,
+                                       text: ptr<UInt8>, capacity: UInt64) : Bool {
+    if adapter == nil || adapter\friendly/name == nil {
+        return false
+    }
+    var i: UInt64 = 0
+    while adapter\friendly/name[i] != 0 {
+        if i + 1 >= capacity {
+            text[0] = 0
+            return false
+        }
+        text[i] = adapter\friendly/name[i] as UInt8
+        i = i + 1
+    }
+    text[i] = 0
+    return true
+}
+
+func Win32/Iphlp/adapter/description(adapter: ptr<Win32/Iphlp/Adapter>,
+                                     text: ptr<UInt8>, capacity: UInt64) : Bool {
+    if adapter == nil || adapter\description == nil {
+        return false
+    }
+    var i: UInt64 = 0
+    while adapter\description[i] != 0 {
+        if i + 1 >= capacity {
+            text[0] = 0
+            return false
+        }
+        text[i] = adapter\description[i] as UInt8
+        i = i + 1
+    }
+    text[i] = 0
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Interface table (MIB_IF_ROW2).  Table[0] sits eight bytes after the table
+// pointer because MIB_IF_TABLE2 aligns the array to 8 bytes.
+// ---------------------------------------------------------------------------
+
+func Win32/Iphlp/if/table(table: ptr<ptr<Win32/Iphlp/IfTable2>>) : Bool {
+    table[0] = nil
+    var list: ptr<Win32/Iphlp/IfTable2> = nil
+    let status: UInt32 = Win32/Iphlp/GetIfTable2(&list)
+    if status != 0 || list == nil {
+        return false
+    }
+    table[0] = list
+    return true
+}
+
+func Win32/Iphlp/if/table/count(table: ptr<Win32/Iphlp/IfTable2>) : UInt32 {
+    if table == nil {
+        return 0
+    }
+    return table\count
+}
+
+func Win32/Iphlp/if/table/row(table: ptr<Win32/Iphlp/IfTable2>, index: UInt32) : ptr<Win32/Iphlp/IfRow2> {
+    if table == nil || index >= table\count {
+        return nil
+    }
+    return cast<ptr<Win32/Iphlp/IfRow2>>(cast<UInt64>(table) + 8 +
+                                        (index as UInt64) * Win32/Iphlp/IF/ROW2/SIZE)
+}
+
+func Win32/Iphlp/if/entry(index: UInt32, row: ptr<Win32/Iphlp/IfRow2>) : Bool {
+    if row == nil {
+        return false
+    }
+    row\if/index = index
+    return Win32/Iphlp/GetIfEntry2(row) == 0
+}
+
+func Win32/Iphlp/if/row/size() : UInt64 {
+    return Win32/Iphlp/IF/ROW2/SIZE
+}
+
+func Win32/Iphlp/if/row/alias(row: ptr<Win32/Iphlp/IfRow2>, text: ptr<UInt8>,
+                              capacity: UInt64) : Bool {
+    if row == nil {
+        return false
+    }
+    var i: UInt64 = 0
+    while row\alias[i] != 0 {
+        if i + 1 >= capacity {
+            text[0] = 0
+            return false
+        }
+        text[i] = row\alias[i] as UInt8
+        i = i + 1
+    }
+    text[i] = 0
+    return true
+}
+
+func Win32/Iphlp/if/row/mtu(row: ptr<Win32/Iphlp/IfRow2>) : UInt32 {
+    if row == nil {
+        return 0
+    }
+    return row\mtu
+}
+
+func Win32/Iphlp/if/row/kind(row: ptr<Win32/Iphlp/IfRow2>) : UInt32 {
+    if row == nil {
+        return 0
+    }
+    return row\kind
+}
+
+func Win32/Iphlp/if/row/oper/status(row: ptr<Win32/Iphlp/IfRow2>) : UInt32 {
+    if row == nil {
+        return 0
+    }
+    return row\oper/status
+}
+
+func Win32/Iphlp/table/free(table: ptr<Win32/Iphlp/IfTable2>) : Void {
+    if table != nil {
+        Win32/Iphlp/FreeMibTable(cast<ptr<Void>>(table))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Routing.
+// ---------------------------------------------------------------------------
+
+func Win32/Iphlp/best/route(source: ptr<Win32/Iphlp/SockAddr>,
+                            destination: ptr<Win32/Iphlp/SockAddr>,
+                            route: ptr<Win32/Iphlp/ForwardRow>,
+                            best/source: ptr<Win32/Iphlp/SockAddr>) : Bool {
+    if destination == nil || route == nil {
+        return false
+    }
+    let status: UInt32 = Win32/Iphlp/GetBestRoute2(nil, 0, source, destination, 0,
+                                                   route, best/source)
+    return status == 0
+}
+
+func Win32/Iphlp/forward/table(family: UInt16,
+                               table: ptr<ptr<Win32/Iphlp/ForwardTable2>>) : Bool {
+    table[0] = nil
+    var list: ptr<Win32/Iphlp/ForwardTable2> = nil
+    let status: UInt32 = Win32/Iphlp/GetIpForwardTable2(family, &list)
+    if status != 0 || list == nil {
+        return false
+    }
+    table[0] = list
+    return true
+}
+
+func Win32/Iphlp/forward/table/count(table: ptr<Win32/Iphlp/ForwardTable2>) : UInt32 {
+    if table == nil {
+        return 0
+    }
+    return table\count
+}
+
+func Win32/Iphlp/forward/table/free(table: ptr<Win32/Iphlp/ForwardTable2>) : Void {
+    if table != nil {
+        Win32/Iphlp/FreeMibTable(cast<ptr<Void>>(table))
+    }
+}

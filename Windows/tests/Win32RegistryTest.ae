@@ -1,0 +1,279 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32RegistryTest - win32 registry layer gate.
+//
+// Creates HKCU\Software\AETest-<pid>, writes a DWORD, a QWORD, a REG_SZ and a
+// REG_EXPAND_SZ, reads them all back, enumerates the values and subkeys,
+// queries the key info, flushes, deletes a value, then deletes the key.  Also
+// reads one machine value with RegGetValueW and checks that opening a missing
+// key fails cleanly.  Output is ASCII and deterministic.
+//
+// Every registry operation is bound to a local so a failure is attributable to
+// one step (which write, which read) rather than to a compound condition.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Base
+import CORE\Win32\Registry
+
+func Reg/Test/copy/out(dst: ptr<UInt8>, capacity: UInt64, src: ptr<UInt8>) : UInt64 {
+    var i: UInt64 = 0
+    while src[i] != 0 {
+        if i + 1 >= capacity {
+            dst[0] = 0
+            return 0
+        }
+        dst[i] = src[i]
+        i = i + 1
+    }
+    dst[i] = 0
+    return i
+}
+
+func Reg/Test/append(dst: ptr<UInt8>, capacity: UInt64, src: ptr<UInt8>) : UInt64 {
+    var length: UInt64 = 0
+    while dst[length] != 0 {
+        length = length + 1
+    }
+    var i: UInt64 = 0
+    while src[i] != 0 {
+        if length + i + 1 >= capacity {
+            return 0
+        }
+        dst[length + i] = src[i]
+        i = i + 1
+    }
+    dst[length + i] = 0
+    return length + i
+}
+
+// Append a decimal number (no sign; process ids are positive).
+func Reg/Test/append/number(dst: ptr<UInt8>, capacity: UInt64, value: UInt64) : UInt64 {
+    var digits: [24]UInt8
+    var count: UInt64 = 0
+    if value == 0 {
+        digits[0] = 48
+        count = 1
+    } else {
+        var work: UInt64 = value
+        while work > 0 {
+            digits[count] = (48 + (work % 10)) as UInt8
+            work = work ÷ 10
+            count = count + 1
+        }
+    }
+    var length: UInt64 = 0
+    while dst[length] != 0 {
+        length = length + 1
+    }
+    if length + count + 1 >= capacity {
+        return 0
+    }
+    var i: UInt64 = 0
+    while i < count {
+        dst[length + i] = digits[count - 1 - i]
+        i = i + 1
+    }
+    dst[length + count] = 0
+    return length + count
+}
+
+func Reg/Test/equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var i: UInt64 = 0
+    while true {
+        if a[i] != b[i] {
+            return false
+        }
+        if a[i] == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var path: [512]UInt8
+    var name: [512]UInt8
+    var text: [1024]UInt8
+
+    // --- path: Software\AETest-<pid> --------------------------------------
+    Reg/Test/copy/out(&path[0], 512, cast<ptr<UInt8>>("Software\AETest-"))
+    Reg/Test/append/number(&path[0], 512, Win32/Base/current/process/id() as UInt64)
+    Win32/Registry/delete/key(Win32/Registry/Key/Current/User, &path[0])
+
+    // --- create ------------------------------------------------------------
+    var key: UInt64 = 0
+    var disposition: UInt32 = 0
+    let created: Bool = Win32/Registry/create(Win32/Registry/Key/Current/User, &path[0], Win32/Registry/Access/All, &key, &disposition)
+    if created && key != 0 {
+        print("ok create")
+    } else {
+        print("FAIL create")
+        failures = failures + 1
+        print("RESULT: FAIL", failures as UInt64)
+        return 1
+    }
+
+    // --- DWORD -------------------------------------------------------------
+    let set/dword: Bool = Win32/Registry/set/dword(key, cast<ptr<UInt8>>("dword"), 42)
+    var dword/value: UInt32 = 0
+    let get/dword: Bool = Win32/Registry/get/dword(key, cast<ptr<UInt8>>("dword"), &dword/value)
+    if set/dword && get/dword && dword/value == 42 {
+        print("ok dword")
+    } else {
+        print("FAIL dword")
+        failures = failures + 1
+    }
+
+    // --- QWORD -------------------------------------------------------------
+    let set/qword: Bool = Win32/Registry/set/qword(key, cast<ptr<UInt8>>("qword"), 0x1122334455667788)
+    var qword/value: UInt64 = 0
+    let get/qword: Bool = Win32/Registry/get/qword(key, cast<ptr<UInt8>>("qword"), &qword/value)
+    if set/qword && get/qword && qword/value == 0x1122334455667788 {
+        print("ok qword")
+    } else {
+        print("FAIL qword")
+        failures = failures + 1
+    }
+
+    // --- REG_SZ ------------------------------------------------------------
+    let set/string: Bool = Win32/Registry/set/string(key, cast<ptr<UInt8>>("string"), cast<ptr<UInt8>>("aet-registry-value"))
+    let string/units: UInt64 = Win32/Registry/get/string(key, cast<ptr<UInt8>>("string"), &text[0], 1024)
+    let string/same: Bool = Reg/Test/equal(&text[0], cast<ptr<UInt8>>("aet-registry-value"))
+    if set/string && string/units == 18 && string/same {
+        print("ok string")
+    } else {
+        print("FAIL string")
+        failures = failures + 1
+    }
+
+    // --- REG_EXPAND_SZ -----------------------------------------------------
+    let set/expand: Bool = Win32/Registry/set/expand/string(key, cast<ptr<UInt8>>("expand"), cast<ptr<UInt8>>("%SystemRoot%"))
+    let expand/units: UInt64 = Win32/Registry/get/expand/string(key, cast<ptr<UInt8>>("expand"), &text[0], 1024)
+    let expand/same: Bool = Reg/Test/equal(&text[0], cast<ptr<UInt8>>("%SystemRoot%"))
+    if set/expand && expand/units == 12 && expand/same {
+        print("ok expand string")
+    } else {
+        print("FAIL expand string")
+        failures = failures + 1
+    }
+
+    // --- query info --------------------------------------------------------
+    var sub/keys: UInt32 = 0
+    var values: UInt32 = 0
+    var max/name: UInt32 = 0
+    var max/value: UInt32 = 0
+    let info: Bool = Win32/Registry/query/info(key, &sub/keys, &values, nil, &max/name, &max/value)
+    if info && sub/keys == 0 && values == 4 && max/name > 0 && max/value > 0 {
+        print("ok info")
+    } else {
+        print("FAIL info")
+        failures = failures + 1
+    }
+
+    // --- enumerate value names --------------------------------------------
+    var count: UInt64 = 0
+    var saw/dword: Bool = false
+    var index: UInt32 = 0
+    var active: Bool = true
+    while active {
+        var type: UInt32 = 0
+        let units: UInt64 = Win32/Registry/enum/value/name(key, index, &name[0], 512, &type)
+        if units == 0 {
+            active = false
+        } else {
+            count = count + 1
+            let same: Bool = Reg/Test/equal(&name[0], cast<ptr<UInt8>>("dword"))
+            if same {
+                saw/dword = true
+            }
+            index = index + 1
+        }
+    }
+    if count == 4 && saw/dword {
+        print("ok enum values")
+    } else {
+        print("FAIL enum values")
+        failures = failures + 1
+    }
+
+    // --- enumerate subkeys (none) -----------------------------------------
+    let sub/name: UInt64 = Win32/Registry/enum/key/name(key, 0, &name[0], 512)
+    if sub/name == 0 {
+        print("ok enum subkeys")
+    } else {
+        print("FAIL enum subkeys")
+        failures = failures + 1
+    }
+
+    // --- flush -------------------------------------------------------------
+    let flushed: Bool = Win32/Registry/flush(key)
+    if flushed {
+        print("ok flush")
+    } else {
+        print("FAIL flush")
+        failures = failures + 1
+    }
+
+    // --- delete one value and close ---------------------------------------
+    let deleted/value: Bool = Win32/Registry/delete/value(key, cast<ptr<UInt8>>("dword"))
+    var dword/again: UInt32 = 0
+    let regone: Bool = Win32/Registry/get/dword(key, cast<ptr<UInt8>>("dword"), &dword/again)
+    if deleted/value && !regone {
+        print("ok delete value")
+    } else {
+        print("FAIL delete value")
+        failures = failures + 1
+    }
+    let closed: Bool = Win32/Registry/close(key)
+    if closed {
+        print("ok close")
+    } else {
+        print("FAIL close")
+        failures = failures + 1
+    }
+
+    // --- machine value through RegGetValueW --------------------------------
+    var machine: [1024]UInt8
+    var machine/amount: UInt32 = 1024
+    var machine/type: UInt32 = 0
+    let machine/ok: Bool = Win32/Registry/get/expanded(Win32/Registry/Key/Local/Machine, cast<ptr<UInt8>>("SOFTWARE\Microsoft\Windows NT\CurrentVersion"), cast<ptr<UInt8>>("ProductName"), &machine/type, &machine[0], &machine/amount)
+    let machine/units: UInt64 = machine/amount as UInt64
+    if machine/ok && machine/units > 2 && machine[0] != 0 {
+        print("ok reggetvalue")
+    } else {
+        print("FAIL reggetvalue")
+        failures = failures + 1
+    }
+
+    // --- missing key -------------------------------------------------------
+    Reg/Test/copy/out(&name[0], 512, cast<ptr<UInt8>>("Software\AETest-missing-"))
+    Reg/Test/append/number(&name[0], 512, Win32/Base/current/process/id() as UInt64)
+    var missing: UInt64 = 0
+    let opened: Bool = Win32/Registry/open(Win32/Registry/Key/Current/User, &name[0], Win32/Registry/Access/Read, &missing)
+    if !opened && missing == 0 {
+        print("ok missing key")
+    } else {
+        print("FAIL missing key")
+        failures = failures + 1
+    }
+
+    // --- delete the test key ----------------------------------------------
+    let deleted/key: Bool = Win32/Registry/delete/key(Win32/Registry/Key/Current/User, &path[0])
+    var reopened: UInt64 = 0
+    let still/there: Bool = Win32/Registry/open(Win32/Registry/Key/Current/User, &path[0], Win32/Registry/Access/Read, &reopened)
+    if deleted/key && !still/there {
+        print("ok delete key")
+    } else {
+        print("FAIL delete key")
+        failures = failures + 1
+    }
+
+    if failures == 0 {
+        print("RESULT: PASS")
+        return 0
+    }
+    print("RESULT: FAIL", failures as UInt64)
+    return 1
+}

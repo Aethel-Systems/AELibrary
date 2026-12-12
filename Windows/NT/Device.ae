@@ -1,0 +1,556 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Device - device, volume and raw file-object access.
+//
+// A "device" in the NT sense is any object reachable through the object
+// manager: `\Device\HarddiskVolume1`, `\Device\NamedPipe`, `\??\C:` or a plain
+// DOS path that the RTL converts to `\??\...`.  This module opens those
+// objects, issues IOCTL/FSCTL traffic on them and reads the volume geometry and
+// free-space information through NtQueryVolumeInformationFile.
+//
+// Two call styles are provided for every control operation:
+//   * the synchronous helper (event = 0 and no APC): this file object must
+//     have been opened with FILE_SYNCHRONOUS_IO_(NON)ALERT;
+//   * the asynchronous helper which takes a caller-owned event and
+//     IO_STATUS_BLOCK.  Its NTSTATUS is STATUS_PENDING for a real async
+//     completion, so the caller must wait on the event and then read
+//     `io/status\status`.
+//
+// Every path taken here is released with Nt/Runtime/close; an NT path
+// UNICODE_STRING allocated by the RTL is released with Nt/Path/free.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\Path
+
+use "../ABI/ntdll.aecb"
+
+// FILE_FS_INFORMATION_CLASS values used by NtQueryVolumeInformationFile.
+let Nt/Device/Fs/Volume/Info: UInt32 = 1
+let Nt/Device/Fs/Size/Info: UInt32 = 3
+let Nt/Device/Fs/Device/Info: UInt32 = 4
+let Nt/Device/Fs/Attribute/Info: UInt32 = 5
+let Nt/Device/Fs/Full/Size/Info: UInt32 = 7
+
+// IOCTL_DISK_GET_DRIVE_GEOMETRY.
+let Nt/Device/Ioctl/Disk/Geometry: UInt32 = 0x00070000
+// IOCTL_DISK_GET_LENGTH_INFO.
+let Nt/Device/Ioctl/Disk/Length: UInt32 = 0x0007405C
+// FSCTL_GET_NTFS_VOLUME_DATA (useful smoke test for FSCTL plumbing).
+let Nt/Device/Fsctl/Ntfs/Volume/Data: UInt32 = 0x00090064
+
+let Nt/Device/Path/Max: UInt64 = 1024
+
+// FILE_FS_SIZE_INFORMATION.
+struct Nt/Device/FsSizeInformation {
+    total/allocation/units: Int64
+    available/allocation/units: Int64
+    sectors/per/allocation/unit: UInt32
+    bytes/per/sector: UInt32
+}
+
+// FILE_FS_FULL_SIZE_INFORMATION.
+struct Nt/Device/FsFullSizeInformation {
+    total/allocation/units: Int64
+    caller/available/allocation/units: Int64
+    actual/available/allocation/units: Int64
+    sectors/per/allocation/unit: UInt32
+    bytes/per/sector: UInt32
+    pad: UInt32
+}
+
+// FILE_FS_VOLUME_INFORMATION with room for the label.
+struct Nt/Device/VolumeInformation {
+    creation/time: Int64
+    serial/number: UInt32
+    label/length: UInt32
+    supports/objects: UInt8
+    label: [256]UInt16
+}
+
+// FILE_FS_ATTRIBUTE_INFORMATION with room for the file-system name.
+struct Nt/Device/AttributeInformation {
+    file/system/attributes: UInt32
+    maximum/component/length: Int32
+    file/system/name/length: UInt32
+    file/system/name: [64]UInt16
+}
+
+// FILE_FS_DEVICE_INFORMATION.
+struct Nt/Device/DeviceInformation {
+    device/kind: UInt32
+    characteristics: UInt32
+}
+
+// DISK_GEOMETRY.
+struct Nt/Device/Geometry {
+    cylinders: Int64
+    media/kind: UInt32
+    tracks/per/cylinder: UInt32
+    sectors/per/track: UInt32
+    bytes/per/sector: UInt32
+}
+
+@link(dll: \ntdll, symbol: "NtCreateFile")
+extern func Nt/Device/ex/CreateFile(file/out: ptr<UInt64>, desired/access: UInt32, object/attributes: ptr<Nt/ObjectAttributes>, io/status: ptr<Nt/IoStatusBlock>, allocation/size: ptr<Int64>, file/attributes: UInt32, share/access: UInt32, create/disposition: UInt32, create/options: UInt32, ea/buffer: ptr<Void>, ea/length: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtDeleteFile")
+extern func Nt/Device/ex/DeleteFile(object/attributes: ptr<Nt/ObjectAttributes>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtDeviceIoControlFile")
+extern func Nt/Device/ex/Ioctl(file: UInt64, event: UInt64, apc: UInt64, apc/context: ptr<Void>, io/status: ptr<Nt/IoStatusBlock>, code: UInt32, in/buffer: ptr<Void>, in/length: UInt32, out/buffer: ptr<Void>, out/length: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtFsControlFile")
+extern func Nt/Device/ex/Fsctl(file: UInt64, event: UInt64, apc: UInt64, apc/context: ptr<Void>, io/status: ptr<Nt/IoStatusBlock>, code: UInt32, in/buffer: ptr<Void>, in/length: UInt32, out/buffer: ptr<Void>, out/length: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueryVolumeInformationFile")
+extern func Nt/Device/ex/QueryVolume(file: UInt64, io/status: ptr<Nt/IoStatusBlock>, info: ptr<Void>, length: UInt32, info/class: UInt32) : UInt32
+
+// ---------------------------------------------------------------------------
+// Name handling.  An ASCII name that already starts with the object-manager
+// prefix (`\??\`, `\Device\`, `\Registry\`, `\GLOBAL??\`) is used verbatim;
+// everything else (including `\\.\C:` and `C:\`) goes through the RTL
+// DOS-to-NT converter so short names, dots and UNC behave like the OS.
+// ---------------------------------------------------------------------------
+
+func Nt/Device/prefixed(name: ptr<UInt8>) : Bool {
+    if name == nil || name[0] != 92 {
+        return false
+    }
+    if name[1] == 63 && name[2] == 63 && name[3] == 92 {
+        return true
+    }
+    if name[1] == 68 && name[2] == 101 && name[3] == 118 && name[4] == 105 &&
+       name[5] == 99 && name[6] == 101 && name[7] == 92 {
+        return true
+    }
+    if name[1] == 82 && name[2] == 101 && name[3] == 103 && name[4] == 105 &&
+       name[5] == 115 && name[6] == 116 && name[7] == 114 && name[8] == 121 &&
+       name[9] == 92 {
+        return true
+    }
+    return false
+}
+
+// Build a UNICODE_STRING over `name` (ASCII/UTF-8) inside caller storage.
+// Returns the number of UTF-16 units, or Nt/Text/Failed.
+func Nt/Device/name/utf8(name: ptr<UInt8>, storage: ptr<UInt16>, capacity: UInt64,
+                        target: ptr<Nt/UnicodeString>) : UInt64 {
+    if name == nil || name[0] == 0 {
+        return Nt/Text/Failed
+    }
+    if Nt/Device/prefixed(name) {
+        let units: UInt64 = Nt/Text/ascii/to/utf16(name, storage, capacity)
+        if units == Nt/Text/Failed {
+            return Nt/Text/Failed
+        }
+        Nt/UnicodeString/set(target, storage, units as UInt32)
+        return units
+    }
+    if !Nt/Path/utf8/to/nt(name, storage, capacity, target) {
+        return Nt/Text/Failed
+    }
+    return (target\length as UInt64) ÷ 2
+}
+
+// ---------------------------------------------------------------------------
+// Open / create / delete.
+// ---------------------------------------------------------------------------
+
+// Open an existing object.  `create/options` 0 means "plain file object":
+// files, volumes and pipes all accept it.  Pass FILE_DIRECTORY_FILE for a
+// directory handle, FILE_SYNCHRONOUS_IO_NONALERT for a synchronous handle.
+func Nt/Device/open/ex(name: ptr<UInt8>, desired/access: UInt32, share: UInt32,
+                       create/options: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    var storage: [1024]UInt16
+    var path: Nt/UnicodeString
+    var object: Nt/ObjectAttributes
+    var io/status: Nt/IoStatusBlock
+    var handle: UInt64 = 0
+    handle/out[0] = 0
+    // Only an RTL-converted path owns a heap buffer; a name that already had
+    // an object-manager prefix points at caller storage and must NOT be freed.
+    let converted: Bool = !Nt/Device/prefixed(name)
+    let units: UInt64 = Nt/Device/name/utf8(name, &storage[0], Nt/Device/Path/Max, &path)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    Nt/ObjectAttributes/init(&object, &path, Nt/Object/Case/Insensitive, 0)
+    Nt/IoStatusBlock/clear(&io/status)
+    let status: UInt32 = Nt/Device/ex/CreateFile(&handle, desired/access, &object, &io/status,
+                                                  nil, 0, share, Nt/Disposition/Open,
+                                                  create/options, nil, 0)
+    if Nt/Succeeded(status) {
+        handle/out[0] = handle
+    }
+    if converted {
+        Nt/Path/free(&path)
+    }
+    return status
+}
+
+// Convenience open: synchronous when the caller asked for SYNCHRONIZE, so a
+// later Nt/Device/read or Nt/Device/write may use a nil byte offset (that is,
+// "at the current position").  Use Nt/Device/open/ex for an asynchronous handle
+// that will be bound to a completion port.
+func Nt/Device/open(name: ptr<UInt8>, desired/access: UInt32, share: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    var options: UInt32 = 0
+    if (desired/access & Nt/Access/Synchronize) != 0 {
+        options = Nt/File/Option/Sync/Non/Alert
+    }
+    return Nt/Device/open/ex(name, desired/access, share, options, handle/out)
+}
+
+// Create or open an object with an explicit disposition.
+func Nt/Device/create/ex(name: ptr<UInt8>, desired/access: UInt32, share: UInt32,
+                         disposition: UInt32, create/options: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    var storage: [1024]UInt16
+    var path: Nt/UnicodeString
+    var object: Nt/ObjectAttributes
+    var io/status: Nt/IoStatusBlock
+    var handle: UInt64 = 0
+    handle/out[0] = 0
+    let converted: Bool = !Nt/Device/prefixed(name)
+    let units: UInt64 = Nt/Device/name/utf8(name, &storage[0], Nt/Device/Path/Max, &path)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    Nt/ObjectAttributes/init(&object, &path, Nt/Object/Case/Insensitive, 0)
+    Nt/IoStatusBlock/clear(&io/status)
+    let status: UInt32 = Nt/Device/ex/CreateFile(&handle, desired/access, &object, &io/status,
+                                                  nil, 0, share, disposition,
+                                                  create/options, nil, 0)
+    if Nt/Succeeded(status) {
+        handle/out[0] = handle
+    }
+    if converted {
+        Nt/Path/free(&path)
+    }
+    return status
+}
+
+// Create a file, overwriting any previous content.  Synchronous when the access
+// mask includes SYNCHRONIZE (the usual case for read/write use).
+func Nt/Device/create(name: ptr<UInt8>, desired/access: UInt32, share: UInt32, handle/out: ptr<UInt64>) : UInt32 {
+    var options: UInt32 = Nt/File/Option/Non/Directory
+    if (desired/access & Nt/Access/Synchronize) != 0 {
+        options = options | Nt/File/Option/Sync/Non/Alert
+    }
+    return Nt/Device/create/ex(name, desired/access, share, Nt/Disposition/Overwrite/If,
+                               options, handle/out)
+}
+
+// Create a directory (idempotent: an existing directory is opened, not an
+// error).  The temporary handle is closed again.
+func Nt/Device/directory/create(name: ptr<UInt8>) : UInt32 {
+    var handle: UInt64 = 0
+    let status: UInt32 = Nt/Device/create/ex(name,
+                                              Nt/Access/File/Read/Attributes | Nt/Access/Synchronize,
+                                              Nt/Share/All, Nt/Disposition/Open/If,
+                                              Nt/File/Option/Directory | Nt/File/Option/Sync/Non/Alert,
+                                              &handle)
+    if Nt/Succeeded(status) {
+        Nt/Runtime/close(handle)
+    }
+    return status
+}
+
+// Remove an empty directory (or a file) by name.
+func Nt/Device/directory/remove(name: ptr<UInt8>) : UInt32 {
+    return Nt/Device/delete(name)
+}
+
+// Delete one file/object by name.
+func Nt/Device/delete(name: ptr<UInt8>) : UInt32 {
+    var storage: [1024]UInt16
+    var path: Nt/UnicodeString
+    var object: Nt/ObjectAttributes
+    let converted: Bool = !Nt/Device/prefixed(name)
+    let units: UInt64 = Nt/Device/name/utf8(name, &storage[0], Nt/Device/Path/Max, &path)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    Nt/ObjectAttributes/init(&object, &path, Nt/Object/Case/Insensitive, 0)
+    let status: UInt32 = Nt/Device/ex/DeleteFile(&object)
+    if converted {
+        Nt/Path/free(&path)
+    }
+    return status
+}
+
+func Nt/Device/close(handle: UInt64) : Bool {
+    return Nt/Runtime/close(handle)
+}
+
+// ---------------------------------------------------------------------------
+// Synchronous control traffic.
+// ---------------------------------------------------------------------------
+
+func Nt/Device/ioctl(handle: UInt64, code: UInt32, in/buffer: ptr<Void>, in/length: UInt32,
+                     out/buffer: ptr<Void>, out/length: UInt32, bytes/out: ptr<UInt64>) : UInt32 {
+    var io/status: Nt/IoStatusBlock
+    Nt/IoStatusBlock/clear(&io/status)
+    let status: UInt32 = Nt/Device/ex/Ioctl(handle, 0, 0, nil, &io/status, code,
+                                             in/buffer, in/length, out/buffer, out/length)
+    if bytes/out != nil {
+        bytes/out[0] = io/status\information
+    }
+    return status
+}
+
+func Nt/Device/fsctl(handle: UInt64, code: UInt32, in/buffer: ptr<Void>, in/length: UInt32,
+                     out/buffer: ptr<Void>, out/length: UInt32, bytes/out: ptr<UInt64>) : UInt32 {
+    var io/status: Nt/IoStatusBlock
+    Nt/IoStatusBlock/clear(&io/status)
+    let status: UInt32 = Nt/Device/ex/Fsctl(handle, 0, 0, nil, &io/status, code,
+                                             in/buffer, in/length, out/buffer, out/length)
+    if bytes/out != nil {
+        bytes/out[0] = io/status\information
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Asynchronous control traffic.
+//
+// Returns STATUS_PENDING for a genuine asynchronous completion.  The caller
+// owns `event`, `io/status` and both buffers until the event is signalled;
+// `Nt/Thread/join` (NT/Thread) or NtWaitForSingleObject waits for that.
+// ---------------------------------------------------------------------------
+
+func Nt/Device/ioctl/async(handle: UInt64, event: UInt64, io/status: ptr<Nt/IoStatusBlock>,
+                           code: UInt32, in/buffer: ptr<Void>, in/length: UInt32,
+                           out/buffer: ptr<Void>, out/length: UInt32) : UInt32 {
+    if io/status == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    Nt/IoStatusBlock/clear(io/status)
+    return Nt/Device/ex/Ioctl(handle, event, 0, nil, io/status, code,
+                              in/buffer, in/length, out/buffer, out/length)
+}
+
+func Nt/Device/fsctl/async(handle: UInt64, event: UInt64, io/status: ptr<Nt/IoStatusBlock>,
+                           code: UInt32, in/buffer: ptr<Void>, in/length: UInt32,
+                           out/buffer: ptr<Void>, out/length: UInt32) : UInt32 {
+    if io/status == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    Nt/IoStatusBlock/clear(io/status)
+    return Nt/Device/ex/Fsctl(handle, event, 0, nil, io/status, code,
+                              in/buffer, in/length, out/buffer, out/length)
+}
+
+// ---------------------------------------------------------------------------
+// Volume information.
+// ---------------------------------------------------------------------------
+
+func Nt/Device/volume/query(handle: UInt64, info/class: UInt32, buffer: ptr<Void>,
+                            length: UInt32, bytes/out: ptr<UInt64>) : UInt32 {
+    var io/status: Nt/IoStatusBlock
+    Nt/IoStatusBlock/clear(&io/status)
+    let status: UInt32 = Nt/Device/ex/QueryVolume(handle, &io/status, buffer, length, info/class)
+    if bytes/out != nil {
+        bytes/out[0] = io/status\information
+    }
+    return status
+}
+
+func Nt/Device/volume/size/full(handle: UInt64, out/free: ptr<UInt64>, total/out: ptr<UInt64>) : UInt32 {
+    var info: Nt/Device/FsFullSizeInformation
+    var unit: UInt64 = 0
+    info\total/allocation/units = 0
+    info\caller/available/allocation/units = 0
+    info\actual/available/allocation/units = 0
+    info\sectors/per/allocation/unit = 0
+    info\bytes/per/sector = 0
+    info\pad = 0
+    if out/free == nil || total/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    out/free[0] = 0
+    total/out[0] = 0
+    let status: UInt32 = Nt/Device/volume/query(handle, Nt/Device/Fs/Full/Size/Info,
+                                                &info as ptr<Void>, 32, nil)
+    if Nt/Failed(status) {
+        return status
+    }
+    unit = (info\sectors/per/allocation/unit as UInt64) * (info\bytes/per/sector as UInt64)
+    out/free[0] = (info\actual/available/allocation/units as UInt64) * unit
+    total/out[0] = (info\total/allocation/units as UInt64) * unit
+    return status
+}
+
+// Open the given volume/directory path, read its free and total size and close
+// the temporary handle.  `root/path` accepts `C:\`, `C:\Windows`, `\??\C:` or
+// `\Device\HarddiskVolume1`.
+func Nt/Device/volume/size(root/path: ptr<UInt8>, out/free: ptr<UInt64>, total/out: ptr<UInt64>) : UInt32 {
+    var handle: UInt64 = 0
+    let status: UInt32 = Nt/Device/open(root/path, Nt/Access/File/Read/Attributes | Nt/Access/Synchronize,
+                                        Nt/Share/All, &handle)
+    if Nt/Failed(status) {
+        return status
+    }
+    let query/status: UInt32 = Nt/Device/volume/size/full(handle, out/free, total/out)
+    Nt/Runtime/close(handle)
+    return query/status
+}
+
+func Nt/Device/geometry(handle: UInt64, out: ptr<Nt/Device/Geometry>) : UInt32 {
+    var info: Nt/Device/Geometry
+    var moved: UInt64 = 0
+    if out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    info\cylinders = 0
+    info\media/kind = 0
+    info\tracks/per/cylinder = 0
+    info\sectors/per/track = 0
+    info\bytes/per/sector = 0
+    let status: UInt32 = Nt/Device/ioctl(handle, Nt/Device/Ioctl/Disk/Geometry, nil, 0,
+                                         &info as ptr<Void>, 24, &moved)
+    if Nt/Succeeded(status) {
+        out\cylinders = info\cylinders
+        out\media/kind = info\media/kind
+        out\tracks/per/cylinder = info\tracks/per/cylinder
+        out\sectors/per/track = info\sectors/per/track
+        out\bytes/per/sector = info\bytes/per/sector
+    }
+    return status
+}
+
+// Read the label of a volume handle.  `label` receives UTF-16 units and
+// `units/out` the number of units written (NUL terminated).
+func Nt/Device/volume/label(handle: UInt64, label: ptr<UInt16>, capacity: UInt64,
+                            units/out: ptr<UInt64>) : UInt32 {
+    var info: Nt/Device/VolumeInformation
+    var moved: UInt64 = 0
+    var index: UInt64 = 0
+    if label == nil || capacity == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    label[0] = 0
+    if units/out != nil {
+        units/out[0] = 0
+    }
+    info\creation/time = 0
+    info\serial/number = 0
+    info\label/length = 0
+    info\supports/objects = 0
+    info\label[0] = 0
+    let status: UInt32 = Nt/Device/volume/query(handle, Nt/Device/Fs/Volume/Info,
+                                                &info as ptr<Void>, 530, &moved)
+    if Nt/Failed(status) {
+        return status
+    }
+    let units: UInt64 = (info\label/length as UInt64) ÷ 2
+    while index < units && index + 1 < capacity {
+        label[index] = info\label[index]
+        index = index + 1
+    }
+    label[index] = 0
+    if units/out != nil {
+        units/out[0] = index
+    }
+    return status
+}
+
+// Read the file-system name (NTFS, ReFS, FAT32, ...) of a volume handle.
+func Nt/Device/volume/file/system(handle: UInt64, name: ptr<UInt8>, capacity: UInt64,
+                                  bytes/out: ptr<UInt64>) : UInt32 {
+    var info: Nt/Device/AttributeInformation
+    var moved: UInt64 = 0
+    if name == nil || capacity < 2 {
+        return Nt/Status/Invalid/Parameter
+    }
+    name[0] = 0
+    info\file/system/attributes = 0
+    info\maximum/component/length = 0
+    info\file/system/name/length = 0
+    info\file/system/name[0] = 0
+    let status: UInt32 = Nt/Device/volume/query(handle, Nt/Device/Fs/Attribute/Info,
+                                                &info as ptr<Void>, 140, &moved)
+    if Nt/Failed(status) {
+        return status
+    }
+    var wide: [64]UInt16
+    let units: UInt64 = (info\file/system/name/length as UInt64) ÷ 2
+    var index: UInt64 = 0
+    while index < units && index < 63 {
+        wide[index] = info\file/system/name[index]
+        index = index + 1
+    }
+    wide[index] = 0
+    let written: UInt64 = Nt/Text/utf16/to/utf8(&wide[0], name, capacity)
+    if bytes/out != nil {
+        bytes/out[0] = written
+    }
+    return status
+}
+
+// Raw block read/write used by the volume tests: NtReadFile/NtWriteFile on an
+// already-open file object, restricted to the current file position (-2 means
+// "use the current byte offset" for a synchronous handle).
+@link(dll: \ntdll, symbol: "NtReadFile")
+extern func Nt/Device/ex/ReadFile(file: UInt64, event: UInt64, apc: UInt64, apc/context: ptr<Void>,
+                                  io/status: ptr<Nt/IoStatusBlock>, buffer: ptr<Void>,
+                                  length: UInt32, offset: ptr<Int64>, key: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtWriteFile")
+extern func Nt/Device/ex/WriteFile(file: UInt64, event: UInt64, apc: UInt64, apc/context: ptr<Void>,
+                                   io/status: ptr<Nt/IoStatusBlock>, buffer: ptr<Void>,
+                                   length: UInt32, offset: ptr<Int64>, key: ptr<UInt32>) : UInt32
+
+func Nt/Device/read(handle: UInt64, buffer: ptr<Void>, length: UInt32, bytes/out: ptr<UInt64>) : UInt32 {
+    var io/status: Nt/IoStatusBlock
+    if buffer == nil || length == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    Nt/IoStatusBlock/clear(&io/status)
+    let status: UInt32 = Nt/Device/ex/ReadFile(handle, 0, 0, nil, &io/status, buffer, length, nil, nil)
+    if bytes/out != nil {
+        bytes/out[0] = io/status\information
+    }
+    return status
+}
+
+func Nt/Device/write(handle: UInt64, buffer: ptr<Void>, length: UInt32, bytes/out: ptr<UInt64>) : UInt32 {
+    var io/status: Nt/IoStatusBlock
+    if buffer == nil || length == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    Nt/IoStatusBlock/clear(&io/status)
+    let status: UInt32 = Nt/Device/ex/WriteFile(handle, 0, 0, nil, &io/status, buffer, length, nil, nil)
+    if bytes/out != nil {
+        bytes/out[0] = io/status\information
+    }
+    return status
+}
+
+// Asynchronous write with an explicit completion context.  The handle must not
+// have been opened with FILE_SYNCHRONOUS_IO_*, and `apc/context` becomes the
+// packet's ApcContext when the handle is bound to a completion port.
+func Nt/Device/write/async(handle: UInt64, io/status: ptr<Nt/IoStatusBlock>,
+                           buffer: ptr<Void>, length: UInt32, offset: Int64,
+                           apc/context: ptr<Void>) : UInt32 {
+    var position: Int64 = offset
+    if handle == 0 || buffer == nil || length == 0 || io/status == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    Nt/IoStatusBlock/clear(io/status)
+    return Nt/Device/ex/WriteFile(handle, 0, 0, apc/context, io/status, buffer, length,
+                                  &position, nil)
+}
+
+// Asynchronous read; see Nt/Device/write/async.
+func Nt/Device/read/async(handle: UInt64, io/status: ptr<Nt/IoStatusBlock>,
+                          buffer: ptr<Void>, length: UInt32, offset: Int64,
+                          apc/context: ptr<Void>) : UInt32 {
+    var position: Int64 = offset
+    if handle == 0 || buffer == nil || length == 0 || io/status == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    Nt/IoStatusBlock/clear(io/status)
+    return Nt/Device/ex/ReadFile(handle, 0, 0, apc/context, io/status, buffer, length,
+                                 &position, nil)
+}

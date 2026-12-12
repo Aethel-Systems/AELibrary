@@ -1,0 +1,103 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/NtModuleTest - NT/Module on a real Windows x64 host.
+//
+// Exercises the loader escape hatch: load a DLL that the image does not import
+// (advapi32), resolve a symbol from it, find an already loaded module (ntdll),
+// resolve a symbol by name, take and drop references, and verify the failure
+// paths (missing DLL, missing export, null handle).
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Runtime
+import CORE\NT\Module
+
+func Test/check(failures: ptr<UInt32>, label: ptr<UInt8>, condition: Bool) : Void {
+    if condition {
+        print("ok", label)
+    } else {
+        print("FAIL", label)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func Test/finish(failures: UInt32) : Int32 {
+    if failures != 0 {
+        print("RESULT: FAIL", failures)
+        return 1
+    }
+    print("RESULT: PASS")
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+
+    // --- load a DLL the image does not import ------------------------------
+    var advapi: UInt64 = 0
+    let load/status: UInt32 = Nt/Module/load(cast<ptr<UInt8>>("advapi32.dll"), &advapi)
+    Test/check(&failures, cast<ptr<UInt8>>("advapi32 loaded"), Nt/Succeeded(load/status))
+    Test/check(&failures, cast<ptr<UInt8>>("load returns a module handle"), advapi != 0)
+    if Nt/Failed(load/status) {
+        return Test/finish(failures)
+    }
+
+    // --- resolve a symbol ---------------------------------------------------
+    var get/user: UInt64 = 0
+    let symbol/status: UInt32 = Nt/Module/symbol(advapi, cast<ptr<UInt8>>("GetUserNameW"), &get/user)
+    Test/check(&failures, cast<ptr<UInt8>>("GetUserNameW resolved"), Nt/Succeeded(symbol/status))
+    Test/check(&failures, cast<ptr<UInt8>>("resolved address is not null"), get/user != 0)
+
+    var lookup/status: UInt32 = Nt/Module/symbol(advapi, cast<ptr<UInt8>>("LookupPrivilegeValueW"),
+                                                  &get/user)
+    Test/check(&failures, cast<ptr<UInt8>>("LookupPrivilegeValueW resolved"),
+               Nt/Succeeded(lookup/status))
+
+    // --- find an already loaded module -------------------------------------
+    var ntdll: UInt64 = 0
+    let handle/status: UInt32 = Nt/Module/handle(cast<ptr<UInt8>>("ntdll.dll"), &ntdll)
+    Test/check(&failures, cast<ptr<UInt8>>("ntdll handle found"), Nt/Succeeded(handle/status))
+    Test/check(&failures, cast<ptr<UInt8>>("ntdll handle is not null"), ntdll != 0)
+    Test/check(&failures, cast<ptr<UInt8>>("ntdll handle differs from advapi32"), ntdll != advapi)
+
+    var rtl/address: UInt64 = 0
+    let rtl/status: UInt32 = Nt/Module/symbol(ntdll, cast<ptr<UInt8>>("RtlGetVersion"), &rtl/address)
+    Test/check(&failures, cast<ptr<UInt8>>("RtlGetVersion resolved"), Nt/Succeeded(rtl/status))
+    Test/check(&failures, cast<ptr<UInt8>>("RtlGetVersion address is not null"), rtl/address != 0)
+
+    // --- load + resolve in one step ----------------------------------------
+    var kernel32: UInt64 = 0
+    var tick: UInt64 = 0
+    let lookup: UInt32 = Nt/Module/lookup(cast<ptr<UInt8>>("kernel32.dll"),
+                                           cast<ptr<UInt8>>("GetTickCount"), &tick, &kernel32)
+    Test/check(&failures, cast<ptr<UInt8>>("kernel32 lookup succeeds"), Nt/Succeeded(lookup))
+    Test/check(&failures, cast<ptr<UInt8>>("kernel32 symbol is not null"), tick != 0)
+    Test/check(&failures, cast<ptr<UInt8>>("lookup returns the module handle"), kernel32 != 0)
+    if kernel32 != 0 {
+        Test/check(&failures, cast<ptr<UInt8>>("kernel32 unloaded"),
+                   Nt/Succeeded(Nt/Module/unload(kernel32)))
+    }
+
+    // --- failure paths ------------------------------------------------------
+    var bad: UInt64 = 0
+    Test/check(&failures, cast<ptr<UInt8>>("loading a missing DLL fails"),
+               Nt/Failed(Nt/Module/load(cast<ptr<UInt8>>("no-such-module.dll"), &bad)))
+    Test/check(&failures, cast<ptr<UInt8>>("a failed load returns no handle"), bad == 0)
+    Test/check(&failures, cast<ptr<UInt8>>("resolving a missing export fails"),
+               Nt/Failed(Nt/Module/symbol(advapi, cast<ptr<UInt8>>("NoSuchExport"), &bad)))
+    Test/check(&failures, cast<ptr<UInt8>>("resolving from a null module is rejected"),
+               Nt/Module/symbol(0, cast<ptr<UInt8>>("RtlGetVersion"), &bad) == Nt/Status/Invalid/Parameter)
+    Test/check(&failures, cast<ptr<UInt8>>("resolving an empty name is rejected"),
+               Nt/Module/symbol(ntdll, cast<ptr<UInt8>>(""), &bad) == Nt/Status/Invalid/Parameter)
+    Test/check(&failures, cast<ptr<UInt8>>("unloading a null handle is rejected"),
+               Nt/Module/unload(0) == Nt/Status/Invalid/Handle)
+    Test/check(&failures, cast<ptr<UInt8>>("loading an empty name is rejected"),
+               Nt/Module/load(cast<ptr<UInt8>>(""), &bad) == Nt/Status/Object/Name/Invalid)
+    Test/check(&failures, cast<ptr<UInt8>>("finding a missing module fails"),
+               Nt/Failed(Nt/Module/handle(cast<ptr<UInt8>>("no-such-module.dll"), &bad)))
+
+    // --- drop the reference taken at the start ------------------------------
+    Test/check(&failures, cast<ptr<UInt8>>("advapi32 unloaded"), Nt/Succeeded(Nt/Module/unload(advapi)))
+
+    return Test/finish(failures)
+}

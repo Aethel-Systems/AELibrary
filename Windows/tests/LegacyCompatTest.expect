@@ -1,0 +1,20 @@
+legacy: File/CreateD
+legacy: File/Exists
+legacy: File/Size and File/Attrib and File/SetA
+legacy: File/build/nt/path
+legacy: Wstr and Str
+legacy: Win/IO/Disk
+legacy: Win/IO/Native
+legacy: File/Del
+legacy: Sync/MutexC and Sync/MutexR
+legacy: Sync/EventC and Sync/EventS and Sync/EventR
+legacy: Mem/Alloc and Mem/Realloc and Mem/Free
+legacy: Win/IO/Signal
+legacy: Win/IO/Sys
+legacy: Win/IO/Reg
+legacy: Win/IO/Proc
+legacy: Win/IO/Async
+legacy: Win/IO/Thread
+legacy: File/RemoveD
+legacy: cleanup
+legacy: PASS

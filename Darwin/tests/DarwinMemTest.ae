@@ -1,0 +1,228 @@
+// ---------------------------------------------------------------------------
+// DarwinMemTest - exercises Darwin/System/memory.ae.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\File
+import CORE\Darwin\Memory
+import CORE\Darwin\Process
+
+var g/path: [256]UInt8
+
+func Test/Append(buffer: ptr<UInt8>, position: Int32,
+                 text: ptr<UInt8>) : Int32 {
+    var index: Int32 = 0
+    loop {
+        let byte: UInt8 = text[index]
+        if byte == 0 {
+            break
+        }
+        buffer[position] = byte
+        position = position + 1
+        index = index + 1
+    }
+    return position
+}
+
+func Test/Append/Unsigned(buffer: ptr<UInt8>, position: Int32,
+                          value: UInt64) : Int32 {
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = value
+    if current == 0 {
+        buffer[position] = 48
+        return position + 1
+    }
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    while count > 0 {
+        count = count - 1
+        buffer[position] = digits[count]
+        position = position + 1
+    }
+    return position
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var text: [16]UInt8
+    let count: Int32 = Test/Append/Unsigned(&text[0], 0, cast<UInt64>(code))
+    text[count] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(count + 1))
+    return code
+}
+
+@entry
+func app/start() : Int32 {
+    let page: UInt64 = Darwin/Mem/page/size()
+    if page != 4096 && page != 16384 {
+        return Test/Fail(1)
+    }
+    if Darwin/Mem/page/rounded(page) != page {
+        return Test/Fail(2)
+    }
+    if Darwin/Mem/page/rounded(page + 1) != page * 2 {
+        return Test/Fail(3)
+    }
+
+    // Heap: malloc/realloc/zero/free.
+    let block: ptr<UInt8> = Darwin/Mem/alloc(128)
+    if block == nil {
+        return Test/Fail(4)
+    }
+    block[0] = 65
+    block[127] = 90
+    if block[0] != 65 || block[127] != 90 {
+        return Test/Fail(5)
+    }
+    if Darwin/Mem/usable/size(block) < 128 {
+        return Test/Fail(6)
+    }
+    let grown: ptr<UInt8> = Darwin/Mem/realloc(block, 4096)
+    if grown == nil {
+        return Test/Fail(7)
+    }
+    grown[4095] = 77
+    Darwin/Mem/zero(grown, 4096)
+    if grown[4095] != 0 {
+        return Test/Fail(8)
+    }
+    Darwin/Mem/free(grown)
+
+    // calloc semantics.
+    let zeroed: ptr<UInt8> = Darwin/Mem/zeroed(8, 64)
+    if zeroed == nil {
+        return Test/Fail(9)
+    }
+    var check: Int32 = 0
+    var inspected: UInt64 = 0
+    while inspected < 512 {
+        check = check + cast<Int32>(zeroed[inspected])
+        inspected = inspected + 1
+    }
+    if check != 0 {
+        return Test/Fail(10)
+    }
+    Darwin/Mem/free(zeroed)
+
+    // posix_memalign alignment.
+    var aligned: ptr<UInt8> = nil
+    if Darwin/Mem/aligned(256, 64, &aligned) != 0 || aligned == nil {
+        return Test/Fail(11)
+    }
+    if (cast<UInt64>(aligned) & 63) != 0 {
+        return Test/Fail(12)
+    }
+    Darwin/Mem/free(aligned)
+
+    // Anonymous mapping with protection changes.
+    let mapped: ptr<UInt8> = Darwin/Mem/map(page,
+                                            Darwin/Mem/Protect/Read | Darwin/Mem/Protect/Write)
+    if cast<UInt64>(mapped) == Darwin/Mem/Map/Failed {
+        return Test/Fail(13)
+    }
+    mapped[0] = 11
+    mapped[page - 1] = 22
+    if Darwin/Mem/lock(mapped, page) != 0 {
+        return Test/Fail(14)
+    }
+    if Darwin/Mem/unlock(mapped, page) != 0 {
+        return Test/Fail(15)
+    }
+    if Darwin/Mem/protect(mapped, page, Darwin/Mem/Protect/Read) != 0 {
+        return Test/Fail(18)
+    }
+    if Darwin/Mem/advise(mapped, page, Darwin/Mem/Advice/Dont/Need) != 0 {
+        return Test/Fail(15)
+    }
+    if Darwin/Mem/sync(mapped, page, Darwin/Mem/Sync/Sync) != 0 {
+        return Test/Fail(18)
+    }
+    if Darwin/Mem/unmap(mapped, page) != 0 {
+        return Test/Fail(19)
+    }
+
+    // File-backed mapping.
+    var position: Int32 = Test/Append(&g/path[0], 0,
+                                      cast<ptr<UInt8>>("/tmp/ael-darwin-mem-test-"))
+    position = Test/Append/Unsigned(&g/path[0], position,
+                                    cast<UInt64>(Darwin/Process/Id()))
+    g/path[position] = 0
+    let path: ptr<UInt8> = &g/path[0]
+    Darwin/File/delete(path)
+    let descriptor: Int32 = Darwin/File/open(path,
+                                             Darwin/File/Read/Write | Darwin/File/Create/Flag | Darwin/File/Truncate/Flag,
+                                             0x1A4)
+    if descriptor < 0 {
+        return Test/Fail(20)
+    }
+    var fill: [512]UInt8
+    var index: Int32 = 0
+    while index < 512 {
+        fill[index] = 65
+        index = index + 1
+    }
+    if Darwin/File/write(descriptor, &fill[0], 512) != 512 {
+        return Test/Fail(21)
+    }
+    if Darwin/File/Set/Length(descriptor, cast<Int64>(page)) != 0 {
+        return Test/Fail(22)
+    }
+    Darwin/File/close(descriptor)
+    let view: ptr<UInt8> = Darwin/Mem/map/file(512, Darwin/Mem/Protect/Read,
+                                               descriptor, 0)
+    if cast<UInt64>(view) != Darwin/Mem/Map/Failed {
+        Darwin/Mem/unmap(view, 512)
+        return Test/Fail(23)
+    }
+    let reopened: Int32 = Darwin/File/open(path, Darwin/File/Read/Only, 0)
+    if reopened < 0 {
+        return Test/Fail(24)
+    }
+    let ro/view: ptr<UInt8> = Darwin/Mem/map/file(512, Darwin/Mem/Protect/Read,
+                                                  reopened, 0)
+    if cast<UInt64>(ro/view) == Darwin/Mem/Map/Failed {
+        return Test/Fail(25)
+    }
+    if ro/view[0] != 65 {
+        return Test/Fail(26)
+    }
+    if Darwin/Mem/unmap(ro/view, 512) != 0 {
+        return Test/Fail(27)
+    }
+    Darwin/File/close(reopened)
+    Darwin/File/delete(path)
+
+    // Mach VM allocation.
+    var address: UInt64 = 0
+    if Darwin/Mem/vm/allocate(page * 2, &address) != Darwin/Mem/Vm/Success {
+        return Test/Fail(28)
+    }
+    if address == 0 {
+        return Test/Fail(29)
+    }
+    let vm/pointer: ptr<UInt8> = cast<ptr<UInt8>>(address)
+    vm/pointer[0] = 33
+    vm/pointer[page * 2 - 1] = 44
+    if Darwin/Mem/vm/protect(address, page * 2, Darwin/Mem/Protect/Read) != 0 {
+        return Test/Fail(30)
+    }
+    if Darwin/Mem/vm/protect(address, page * 2,
+                             Darwin/Mem/Protect/Read | Darwin/Mem/Protect/Write) != 0 {
+        return Test/Fail(31)
+    }
+    if Darwin/Mem/vm/deallocate(address, page * 2) != 0 {
+        return Test/Fail(32)
+    }
+
+    // Task self port is valid.
+    if Darwin/Mem/Task/Self() == 0 {
+        return Test/Fail(33)
+    }
+
+    Darwin/File/Write(1, cast<ptr<UInt8>>("DarwinMemTest: ok&^n"), 18)
+    return 0
+}

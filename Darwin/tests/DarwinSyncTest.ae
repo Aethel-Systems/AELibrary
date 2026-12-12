@@ -1,0 +1,257 @@
+// ---------------------------------------------------------------------------
+// DarwinSyncTest - pthread mutex/cond/rwlock/once, os_unfair_lock, sem_t.
+//
+// The cross-thread section starts two real Aethelium workers with
+// cast<UInt64>(Worker/run); they contend on one Darwin/Mutex and the test
+// checks the guarded counter afterwards.  Darwin ships the POSIX semaphore
+// entry points but the kernel returns ENOSYS (78) for sem_init/sem_destroy;
+// the test records that platform fact instead of pretending the calls work.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\File
+import CORE\Darwin\Sync
+import CORE\Darwin\Thread
+import CORE\Darwin\Time
+
+var g/guarded/counter: UInt64 = 0
+var g/guarded/mutex: Darwin/Mutex
+var g/once/counter: UInt64 = 0
+
+// pthread_once callback: void init(void).
+func Once/worker(context: UInt64) : UInt64 {
+    g/once/counter = g/once/counter + 1
+    return context
+}
+
+// pthread start-routine ABI: void *entry(void *context).
+func Worker/run(context: UInt64) : UInt64 {
+    var index: UInt64 = 0
+    while index < 5000 {
+        Darwin/Mutex/lock(&g/guarded/mutex)
+        g/guarded/counter = g/guarded/counter + 1
+        Darwin/Mutex/unlock(&g/guarded/mutex)
+        index = index + 1
+    }
+    return context
+}
+
+func Test/Append/Unsigned(buffer: ptr<UInt8>, position: Int32,
+                          value: UInt64) : Int32 {
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = value
+    if current == 0 {
+        buffer[position] = 48
+        return position + 1
+    }
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    while count > 0 {
+        count = count - 1
+        buffer[position] = digits[count]
+        position = position + 1
+    }
+    return position
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var text: [16]UInt8
+    let count: Int32 = Test/Append/Unsigned(&text[0], 0, cast<UInt64>(code))
+    text[count] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(count + 1))
+    return code
+}
+
+@entry
+func app/start() : Int32 {
+    // Normal mutex.
+    var mutex: Darwin/Mutex
+    if Darwin/Mutex/init(&mutex, Darwin/Mutex/Kind/Normal) != 0 {
+        return Test/Fail(1)
+    }
+    if Darwin/Mutex/lock(&mutex) != 0 {
+        return Test/Fail(2)
+    }
+    if Darwin/Mutex/try/lock(&mutex) != Darwin/Status/Busy {
+        return Test/Fail(3)
+    }
+    if Darwin/Mutex/unlock(&mutex) != 0 {
+        return Test/Fail(4)
+    }
+    if Darwin/Mutex/destroy(&mutex) != 0 {
+        return Test/Fail(5)
+    }
+
+    // Error-checking mutex reports the same EBUSY for the owner.
+    var checked: Darwin/Mutex
+    if Darwin/Mutex/init(&checked, Darwin/Mutex/Kind/Error/Check) != 0 {
+        return Test/Fail(6)
+    }
+    if Darwin/Mutex/lock(&checked) != 0 {
+        return Test/Fail(7)
+    }
+    if Darwin/Mutex/try/lock(&checked) != Darwin/Status/Busy {
+        return Test/Fail(8)
+    }
+    if Darwin/Mutex/unlock(&checked) != 0 {
+        return Test/Fail(9)
+    }
+    Darwin/Mutex/destroy(&checked)
+
+    // Recursive mutex can be taken twice by one thread.
+    var recursive: Darwin/Mutex
+    if Darwin/Mutex/init(&recursive, Darwin/Mutex/Kind/Recursive) != 0 {
+        return Test/Fail(10)
+    }
+    if Darwin/Mutex/lock(&recursive) != 0 {
+        return Test/Fail(11)
+    }
+    if Darwin/Mutex/lock(&recursive) != 0 {
+        return Test/Fail(12)
+    }
+    Darwin/Mutex/unlock(&recursive)
+    Darwin/Mutex/unlock(&recursive)
+    Darwin/Mutex/destroy(&recursive)
+
+    // Two Aethelium workers contend on one mutex; the counter must be exact.
+    if Darwin/Mutex/init(&g/guarded/mutex, Darwin/Mutex/Kind/Normal) != 0 {
+        return Test/Fail(35)
+    }
+    let worker/entry: UInt64 = cast<UInt64>(Worker/run)
+    if worker/entry == 0 {
+        return Test/Fail(36)
+    }
+    var first/worker: UInt64 = 0
+    var second/worker: UInt64 = 0
+    if Darwin/Thread/spawn(worker/entry, 1, &first/worker) != 0 {
+        return Test/Fail(37)
+    }
+    if Darwin/Thread/spawn(worker/entry, 2, &second/worker) != 0 {
+        return Test/Fail(38)
+    }
+    if Darwin/Thread/join(first/worker) != 0 {
+        return Test/Fail(39)
+    }
+    if Darwin/Thread/join(second/worker) != 0 {
+        return Test/Fail(40)
+    }
+    if g/guarded/counter != 10000 {
+        return Test/Fail(41)
+    }
+    if Darwin/Mutex/destroy(&g/guarded/mutex) != 0 {
+        return Test/Fail(42)
+    }
+
+    // Condition variable times out on an absolute realtime deadline.
+    var condition: Darwin/Cond
+    if Darwin/Cond/init(&condition) != 0 {
+        return Test/Fail(13)
+    }
+    var timed: Darwin/Mutex
+    if Darwin/Mutex/init(&timed, Darwin/Mutex/Kind/Normal) != 0 {
+        return Test/Fail(14)
+    }
+    Darwin/Mutex/lock(&timed)
+    var deadline: Darwin/Timespec
+    if Darwin/Time/Clock/Get(Darwin/Time/Clock/Real, &deadline) != 0 {
+        return Test/Fail(15)
+    }
+    deadline\nanos = deadline\nanos + 50000000
+    if deadline\nanos >= 1000000000 {
+        deadline\seconds = deadline\seconds + 1
+        deadline\nanos = deadline\nanos - 1000000000
+    }
+    if Darwin/Cond/timed/wait(&condition, &timed, &deadline) != Darwin/Status/Timed/Out {
+        return Test/Fail(16)
+    }
+    Darwin/Mutex/unlock(&timed)
+    if Darwin/Cond/signal(&condition) != 0 {
+        return Test/Fail(17)
+    }
+    if Darwin/Cond/broadcast(&condition) != 0 {
+        return Test/Fail(18)
+    }
+    Darwin/Cond/destroy(&condition)
+    Darwin/Mutex/destroy(&timed)
+
+    // Reader/writer lock.
+    var rwlock: Darwin/RwLock
+    if Darwin/RwLock/init(&rwlock) != 0 {
+        return Test/Fail(19)
+    }
+    if Darwin/RwLock/read/lock(&rwlock) != 0 {
+        return Test/Fail(20)
+    }
+    Darwin/RwLock/unlock(&rwlock)
+    if Darwin/RwLock/write/lock(&rwlock) != 0 {
+        return Test/Fail(21)
+    }
+    Darwin/RwLock/unlock(&rwlock)
+    if Darwin/RwLock/destroy(&rwlock) != 0 {
+        return Test/Fail(22)
+    }
+
+    // os_unfair_lock.
+    var unfair: Darwin/Unfair/Lock
+    unfair\value = 0
+    Darwin/Unfair/lock(&unfair)
+    if Darwin/Unfair/try/lock(&unfair) {
+        return Test/Fail(23)
+    }
+    Darwin/Unfair/unlock(&unfair)
+    if !Darwin/Unfair/try/lock(&unfair) {
+        return Test/Fail(24)
+    }
+    Darwin/Unfair/unlock(&unfair)
+
+    // pthread_once runs a real Aethelium routine exactly once.
+    let routine: UInt64 = cast<UInt64>(Once/worker)
+    if routine == 0 {
+        return Test/Fail(43)
+    }
+    var once: Darwin/Once
+    once\words[0] = 0
+    once\words[1] = 0
+    if Darwin/Once/perform(&once, routine) != 0 {
+        return Test/Fail(44)
+    }
+    if Darwin/Once/perform(&once, routine) != 0 {
+        return Test/Fail(45)
+    }
+    if g/once/counter != 1 {
+        return Test/Fail(46)
+    }
+
+    // POSIX semaphores are advertised but unimplemented by the Darwin kernel.
+    var semaphore: Darwin/Semaphore
+    if Darwin/Semaphore/init(&semaphore, 1) == 0 {
+        if Darwin/Semaphore/wait(&semaphore) != 0 {
+            return Test/Fail(29)
+        }
+        if Darwin/Semaphore/try/wait(&semaphore) >= 0 {
+            return Test/Fail(30)
+        }
+        if Darwin/Semaphore/post(&semaphore) != 0 {
+            return Test/Fail(31)
+        }
+        if Darwin/Semaphore/try/wait(&semaphore) != 0 {
+            return Test/Fail(32)
+        }
+        if Darwin/Semaphore/post(&semaphore) != 0 {
+            return Test/Fail(33)
+        }
+        Darwin/Semaphore/destroy(&semaphore)
+    } else {
+        if Darwin/Errno/value() != 78 {
+            return Test/Fail(34)
+        }
+    }
+
+    print("DarwinSyncTest: ok")
+    return 0
+}

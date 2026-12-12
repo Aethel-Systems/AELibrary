@@ -1,9 +1,29 @@
-// -----------------------------------------------------------------------------
-// Win/IO/Advanced - Industrial Grade Advanced NT Native Operations
-// Handles complete Registry, Threading, Advanced Memory, and IOCP bindings
-// -----------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Core/IO/winAdvancedIo - Windows advanced NT compatibility layer.
+//
+// Public names, structs, KEY_* constants and signatures are unchanged.
+//
+//   * Registry wrappers forward to NT/Registry; the caller's
+//     Win/IO/Reg/ObjectAttributes is rebuilt as the NT OBJECT_ATTRIBUTES that
+//     NT/Registry expects, so no second ABI layout is trusted.
+//   * Thread wrappers forward to NT/Thread.
+//   * IOCP wrappers forward to NT/Iocp for create, post and remove.
+//   * The GDI helpers are unchanged in behaviour and bind gdi32/user32 directly.
+//
+// UInt64 parameters that carried pointer values in the original ABI stay raw
+// UInt64 and are reinterpreted as pointers here.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Registry
+import CORE\NT\Thread
+import CORE\NT\Iocp
+
+use "../../ABI/gdi32.aecb"
+use "../../ABI/user32.aecb"
 
 // --- Registry Operations ---
+
 struct Win/IO/Reg/ObjectAttributes {
     length: UInt32
     root/directory: UInt64
@@ -29,72 +49,123 @@ let Win/IO/Reg/KEY/READ = 0x20019
 let Win/IO/Reg/KEY/WRITE = 0x20006
 let Win/IO/Reg/KEY/ALL/ACCESS = 0xF003F
 
+// Rebuild the NT OBJECT_ATTRIBUTES from the public legacy struct.  A zero
+// length is treated as "standard 48 byte attributes" so hand-filled structs work.
+func Legacy/Reg/attributes(source: ptr<Win/IO/Reg/ObjectAttributes>, target: ptr<Nt/ObjectAttributes>) : Void {
+    Nt/ObjectAttributes/init(target, nil, 0, 0)
+    if source == nil {
+        return
+    }
+    if source\length != 0 {
+        target\length = source\length
+    }
+    target\root/directory = cast<ptr<Void>>(source\root/directory)
+    target\object/name = cast<ptr<Nt/UnicodeString>>(source\object/name)
+    target\attributes = source\attributes
+    target\security/descriptor = cast<ptr<Void>>(source\security/descriptor)
+    target\security/quality = cast<ptr<Void>>(source\security/qos)
+}
+
 func Win/IO/Reg/OpenKey(key/handle: ptr<UInt64>, desired/access: UInt32, obj/attrs: ptr<Win/IO/Reg/ObjectAttributes>) : UInt32 {
-    win { return ntdll/NtOpenKey(key/handle, desired/access, obj/attrs) }
+    if key/handle == nil || obj/attrs == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    var attrs: Nt/ObjectAttributes
+    Legacy/Reg/attributes(obj/attrs, &attrs)
+    return Nt/Reg/ex/Open(key/handle, desired/access, &attrs)
 }
 
 func Win/IO/Reg/CreateKey(key/handle: ptr<UInt64>, desired/access: UInt32, obj/attrs: ptr<Win/IO/Reg/ObjectAttributes>, title/index: UInt32, class/str: UInt64, create/options: UInt32, disposition: ptr<UInt32>) : UInt32 {
-    win { return ntdll/NtCreateKey(key/handle, desired/access, obj/attrs, title/index, class/str, create/options, disposition) }
+    if key/handle == nil || obj/attrs == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    var attrs: Nt/ObjectAttributes
+    Legacy/Reg/attributes(obj/attrs, &attrs)
+    return Nt/Reg/ex/Create(key/handle,
+                            desired/access,
+                            &attrs,
+                            title/index,
+                            cast<ptr<Nt/UnicodeString>>(class/str),
+                            create/options,
+                            disposition)
 }
 
 func Win/IO/Reg/SetValueKey(key/handle: UInt64, value/name: ptr<Win/IO/Reg/UnicodeString>, title/index: UInt32, type: UInt32, data: UInt64, data/size: UInt32) : UInt32 {
-    win { return ntdll/NtSetValueKey(key/handle, value/name, title/index, type, data, data/size) }
+    return Nt/Reg/ex/SetValue(key/handle,
+                              cast<ptr<Nt/UnicodeString>>(value/name),
+                              title/index,
+                              type,
+                              cast<ptr<Void>>(data),
+                              data/size)
 }
 
 func Win/IO/Reg/QueryValueKey(key/handle: UInt64, value/name: ptr<Win/IO/Reg/UnicodeString>, info/class: UInt32, key/value/info: UInt64, length: UInt32, result/length: ptr<UInt32>) : UInt32 {
-    win { return ntdll/NtQueryValueKey(key/handle, value/name, info/class, key/value/info, length, result/length) }
+    return Nt/Reg/ex/QueryValue(key/handle,
+                                cast<ptr<Nt/UnicodeString>>(value/name),
+                                info/class,
+                                cast<ptr<Void>>(key/value/info),
+                                length,
+                                result/length)
 }
 
 // --- Threading Operations ---
+
 func Win/IO/Thread/Suspend(thread/handle: UInt64, previous/suspend/count: ptr<UInt32>) : UInt32 {
-    win { return ntdll/NtSuspendThread(thread/handle, previous/suspend/count) }
+    return Nt/Thread/ex/Suspend(thread/handle, previous/suspend/count)
 }
 
 func Win/IO/Thread/Resume(thread/handle: UInt64, previous/suspend/count: ptr<UInt32>) : UInt32 {
-    win { return ntdll/NtResumeThread(thread/handle, previous/suspend/count) }
+    return Nt/Thread/ex/Resume(thread/handle, previous/suspend/count)
 }
 
 func Win/IO/Thread/SetInformation(thread/handle: UInt64, info/class: UInt32, info: UInt64, info/length: UInt32) : UInt32 {
-    win { return ntdll/NtSetInformationThread(thread/handle, info/class, info, info/length) }
+    return Nt/Thread/ex/Set(thread/handle, info/class, cast<ptr<Void>>(info), info/length)
 }
 
 // --- I/O Completion Ports (IOCP) ---
+
 func Win/IO/Async/CreateCompletion(port/handle: ptr<UInt64>, desired/access: UInt32, obj/attrs: ptr<Win/IO/Reg/ObjectAttributes>, count: UInt32) : UInt32 {
-    win { return ntdll/NtCreateIoCompletion(port/handle, desired/access, obj/attrs, count) }
+    if port/handle == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    var attrs: Nt/ObjectAttributes
+    Legacy/Reg/attributes(obj/attrs, &attrs)
+    var reference: ptr<Nt/ObjectAttributes> = nil
+    if obj/attrs != nil {
+        reference = &attrs
+    }
+    return Nt/Iocp/ex/Create(port/handle, desired/access, reference, count)
 }
 
+// key is the completion key, value1 the APC context, value2/value3 the IO status
+// and its information field, exactly as NtSetIoCompletion takes them.
 func Win/IO/Async/SetCompletion(port/handle: UInt64, key: UInt64, value1: UInt64, value2: UInt64, value3: UInt64) : UInt32 {
-    win { return ntdll/NtSetIoCompletion(port/handle, key, value1, value2, value3) }
+    return Nt/Iocp/ex/Post(port/handle, key, value1, value2 as UInt32, value3)
 }
 
+// The original signature exposed four out values.  NT reports key, APC context
+// and an IO_STATUS_BLOCK; value2 receives the block status and value3 its
+// information field, which is the same information split the old ABI intended.
 func Win/IO/Async/RemoveCompletion(port/handle: UInt64, key: ptr<UInt64>, value1: ptr<UInt64>, value2: ptr<UInt64>, value3: ptr<UInt64>, timeout: ptr<UInt64>) : UInt32 {
-    win { return ntdll/NtRemoveIoCompletion(port/handle, key, value1, value2, value3, timeout) }
+    var ios: Nt/IoStatusBlock
+    Nt/IoStatusBlock/clear(&ios)
+    var at: Int64 = 0
+    var reference: ptr<Int64> = nil
+    if timeout != nil {
+        at = timeout[0] as Int64
+        reference = &at
+    }
+    let status: UInt32 = Nt/Iocp/ex/Remove(port/handle, key, value1, &ios, reference)
+    if value2 != nil {
+        value2[0] = ios\status as UInt64
+    }
+    if value3 != nil {
+        value3[0] = ios\information
+    }
+    return status
 }
 
 // --- Advanced UI / GDI Bindings ---
-func Win/GDI/CreateCompatibleDC(hdc: UInt64) : UInt64 {
-    win { return gdi32/CreateCompatibleDC(hdc) }
-}
-
-func Win/GDI/CreateCompatibleBitmap(hdc: UInt64, w: Int32, h: Int32) : UInt64 {
-    win { return gdi32/CreateCompatibleBitmap(hdc, w, h) }
-}
-
-func Win/GDI/SelectObject(hdc: UInt64, obj: UInt64) : UInt64 {
-    win { return gdi32/SelectObject(hdc, obj) }
-}
-
-func Win/GDI/DeleteObject(obj: UInt64) : UInt64 {
-    win { return gdi32/DeleteObject(obj) }
-}
-
-func Win/GDI/DeleteDC(hdc: UInt64) : UInt64 {
-    win { return gdi32/DeleteDC(hdc) }
-}
-
-func Win/GDI/BitBlt(dst/dc: UInt64, x: Int32, y: Int32, w: Int32, h: Int32, src/dc: UInt64, sx: Int32, sy: Int32, rop: UInt32) : UInt32 {
-    win { return gdi32/BitBlt(dst/dc, x, y, w, h, src/dc, sx, sy, rop) }
-}
 
 struct Win/GDI/Rect {
     left: Int32
@@ -103,26 +174,87 @@ struct Win/GDI/Rect {
     bottom: Int32
 }
 
+
+@link(dll: \gdi32, symbol: "CreateCompatibleDC")
+extern func gdi32/CreateCompatibleDC(hdc: UInt64) : UInt64
+
+@link(dll: \gdi32, symbol: "CreateCompatibleBitmap")
+extern func gdi32/CreateCompatibleBitmap(hdc: UInt64, w: Int32, h: Int32) : UInt64
+
+@link(dll: \gdi32, symbol: "SelectObject")
+extern func gdi32/SelectObject(hdc: UInt64, obj: UInt64) : UInt64
+
+@link(dll: \gdi32, symbol: "DeleteObject")
+extern func gdi32/DeleteObject(obj: UInt64) : UInt64
+
+@link(dll: \gdi32, symbol: "DeleteDC")
+extern func gdi32/DeleteDC(hdc: UInt64) : UInt64
+
+@link(dll: \gdi32, symbol: "BitBlt")
+extern func gdi32/BitBlt(dst/dc: UInt64, x: Int32, y: Int32, w: Int32, h: Int32, src/dc: UInt64, sx: Int32, sy: Int32, rop: UInt32) : UInt32
+
+@link(dll: \gdi32, symbol: "RoundRect")
+extern func gdi32/RoundRect(hdc: UInt64, x1: Int32, y1: Int32, x2: Int32, y2: Int32, w: Int32, h: Int32) : Int32
+
+@link(dll: \gdi32, symbol: "CreateSolidBrush")
+extern func gdi32/CreateSolidBrush(color: UInt32) : UInt64
+
+@link(dll: \gdi32, symbol: "CreatePen")
+extern func gdi32/CreatePen(style: Int32, width: Int32, color: UInt32) : UInt64
+
+@link(dll: \gdi32, symbol: "SetDCBrushColor")
+extern func gdi32/SetDCBrushColor(hdc: UInt64, color: UInt32) : UInt32
+
+@link(dll: \gdi32, symbol: "SetDCPenColor")
+extern func gdi32/SetDCPenColor(hdc: UInt64, color: UInt32) : UInt32
+
+@link(dll: \user32, symbol: "FillRect")
+extern func user32/FillRect(hdc: UInt64, rect: ptr<Win/GDI/Rect>, brush: UInt64) : Int32
+
+func Win/GDI/CreateCompatibleDC(hdc: UInt64) : UInt64 {
+    return gdi32/CreateCompatibleDC(hdc)
+}
+
+func Win/GDI/CreateCompatibleBitmap(hdc: UInt64, w: Int32, h: Int32) : UInt64 {
+    return gdi32/CreateCompatibleBitmap(hdc, w, h)
+}
+
+func Win/GDI/SelectObject(hdc: UInt64, obj: UInt64) : UInt64 {
+    return gdi32/SelectObject(hdc, obj)
+}
+
+func Win/GDI/DeleteObject(obj: UInt64) : UInt64 {
+    return gdi32/DeleteObject(obj)
+}
+
+func Win/GDI/DeleteDC(hdc: UInt64) : UInt64 {
+    return gdi32/DeleteDC(hdc)
+}
+
+func Win/GDI/BitBlt(dst/dc: UInt64, x: Int32, y: Int32, w: Int32, h: Int32, src/dc: UInt64, sx: Int32, sy: Int32, rop: UInt32) : UInt32 {
+    return gdi32/BitBlt(dst/dc, x, y, w, h, src/dc, sx, sy, rop)
+}
+
 func Win/GDI/FillRect(hdc: UInt64, rect: ptr<Win/GDI/Rect>, brush: UInt64) : Int32 {
-    win { return user32/FillRect(hdc, rect, brush) }
+    return user32/FillRect(hdc, rect, brush)
 }
 
 func Win/GDI/RoundRect(hdc: UInt64, x1: Int32, y1: Int32, x2: Int32, y2: Int32, w: Int32, h: Int32) : Int32 {
-    win { return gdi32/RoundRect(hdc, x1, y1, x2, y2, w, h) }
+    return gdi32/RoundRect(hdc, x1, y1, x2, y2, w, h)
 }
 
 func Win/GDI/CreateSolidBrush(color: UInt32) : UInt64 {
-    win { return gdi32/CreateSolidBrush(color) }
+    return gdi32/CreateSolidBrush(color)
 }
 
 func Win/GDI/CreatePen(style: Int32, width: Int32, color: UInt32) : UInt64 {
-    win { return gdi32/CreatePen(style, width, color) }
+    return gdi32/CreatePen(style, width, color)
 }
 
 func Win/GDI/SetDCBrushColor(hdc: UInt64, color: UInt32) : UInt32 {
-    win { return gdi32/SetDCBrushColor(hdc, color) }
+    return gdi32/SetDCBrushColor(hdc, color)
 }
 
 func Win/GDI/SetDCPenColor(hdc: UInt64, color: UInt32) : UInt32 {
-    win { return gdi32/SetDCPenColor(hdc, color) }
+    return gdi32/SetDCPenColor(hdc, color)
 }

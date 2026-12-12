@@ -1,0 +1,152 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/Win32VersionTest - version.dll gate.
+//
+// Reads the version resource of %SystemRoot%\System32\ntdll.dll through every
+// helper: the size probe, GetFileVersionInfoW into caller memory, the fixed
+// file info (VS_FIXEDFILEINFO), the FILEVERSION/PRODUCTVERSION words, the
+// "major.minor.build.revision" formatter and the StringFileInfo values
+// (FileVersion, ProductName) resolved through the first translation pair.
+// Also checks that a versionless / missing file fails cleanly.
+//
+// Output is ASCII only: the strings read from the resource (which contain
+// non-ASCII characters) are validated but never printed.
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Base
+import CORE\Win32\Version
+
+func Version/Test/contains(text: ptr<UInt8>, needle: UInt8) : Bool {
+    var i: UInt64 = 0
+    while text[i] != 0 {
+        if text[i] == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    var text: [1024]UInt8
+    var path: [1024]UInt8
+
+    // --- %SystemRoot%\System32\ntdll.dll ----------------------------------
+    let system/units: UInt64 = Win32/Base/system/directory/utf8(&path[0], 1024)
+    if system/units == 0 {
+        print("FAIL system directory")
+        return 1
+    }
+    var end: UInt64 = 0
+    while path[end] != 0 {
+        end = end + 1
+    }
+    path[end] = 92
+    let tail: ptr<UInt8> = cast<ptr<UInt8>>("ntdll.dll")
+    var i: UInt64 = 0
+    while tail[i] != 0 {
+        path[end + 1 + i] = tail[i]
+        i = i + 1
+    }
+    path[end + 1 + i] = 0
+
+    // --- size and raw block ------------------------------------------------
+    let size: UInt32 = Win32/Version/size/utf8(&path[0])
+    if size > 64 {
+        print("ok version size")
+    } else {
+        print("FAIL version size")
+        failures = failures + 1
+    }
+    var block: [8192]UInt8
+    let copied: UInt32 = Win32/Version/read/utf8(&path[0], &block[0], 8192)
+    if copied == size && copied > 64 {
+        print("ok read block")
+    } else {
+        print("FAIL read block")
+        failures = failures + 1
+    }
+
+    // --- fixed file information -------------------------------------------
+    var info: Win32/Version/FixedFileInfo
+    let fixed: Bool = Win32/Version/fixed/utf8(&path[0], &info)
+    if fixed && info\signature == Win32/Version/Fixed/Signature && info\struct/version != 0 {
+        print("ok fixed info")
+    } else {
+        print("FAIL fixed info")
+        failures = failures + 1
+    }
+    if info\file/type == Win32/Version/File/Type/Dll || info\file/type == Win32/Version/File/Type/Application {
+        print("ok file type")
+    } else {
+        print("FAIL file type")
+        failures = failures + 1
+    }
+
+    // --- FILEVERSION / PRODUCTVERSION -------------------------------------
+    var file/ms: UInt32 = 0
+    var file/ls: UInt32 = 0
+    let file/ok: Bool = Win32/Version/file/version/utf8(&path[0], &file/ms, &file/ls)
+    let file/build: UInt32 = Win32/Version/file/version/build(file/ls)
+    if file/ok && Win32/Version/file/version/major(file/ms) >= 5 && file/build >= 1 {
+        print("ok file version")
+    } else {
+        print("FAIL file version")
+        failures = failures + 1
+    }
+    var product/ms: UInt32 = 0
+    var product/ls: UInt32 = 0
+    let product/ok: Bool = Win32/Version/product/version/utf8(&path[0], &product/ms, &product/ls)
+    if product/ok && Win32/Version/file/version/major(product/ms) >= 5 {
+        print("ok product version")
+    } else {
+        print("FAIL product version")
+        failures = failures + 1
+    }
+
+    // --- formatted version text -------------------------------------------
+    let text/units: UInt64 = Win32/Version/file/version/text(&path[0], &text[0], 1024)
+    let text/dots: Bool = Version/Test/contains(&text[0], 46)
+    if text/units >= 5 && text/dots {
+        print("ok version text")
+    } else {
+        print("FAIL version text")
+        failures = failures + 1
+    }
+
+    // --- StringFileInfo ----------------------------------------------------
+    let file/string: UInt64 = Win32/Version/string/utf8(&path[0], cast<ptr<UInt8>>("FileVersion"), &text[0], 1024)
+    let string/dots: Bool = Version/Test/contains(&text[0], 46)
+    if file/string > 0 && string/dots {
+        print("ok file version string")
+    } else {
+        print("FAIL file version string")
+        failures = failures + 1
+    }
+    let product/string: UInt64 = Win32/Version/string/utf8(&path[0], cast<ptr<UInt8>>("ProductName"), &text[0], 1024)
+    if product/string > 0 {
+        print("ok product name")
+    } else {
+        print("FAIL product name")
+        failures = failures + 1
+    }
+
+    // --- missing resource --------------------------------------------------
+    let missing/size: UInt32 = Win32/Version/size/utf8(cast<ptr<UInt8>>("C:\Windows\System32\aelib-does-not-exist.dll"))
+    var missing/info: Win32/Version/FixedFileInfo
+    let missing/fixed: Bool = Win32/Version/fixed/utf8(cast<ptr<UInt8>>("C:\Windows\System32\aelib-does-not-exist.dll"), &missing/info)
+    if missing/size == 0 && !missing/fixed {
+        print("ok missing resource")
+    } else {
+        print("FAIL missing resource")
+        failures = failures + 1
+    }
+
+    if failures == 0 {
+        print("RESULT: PASS")
+        return 0
+    }
+    print("RESULT: FAIL", failures as UInt64)
+    return 1
+}

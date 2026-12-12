@@ -1,0 +1,481 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Token - access tokens, SIDs and privileges.
+//
+// A token is the security context of a process or thread.  This module opens
+// it, reads the interesting parts (user SID, groups, privileges, elevation,
+// integrity level) and adjusts privileges.
+//
+// Two helpers deliberately borrow from Advapi32, because re-implementing them
+// would mean copying volatile tables that the OS already owns:
+//   * LookupPrivilegeValueW  (privilege name -> LUID)
+//   * LookupAccountSidW      (SID -> account/domain name)
+// Everything else is Nt* only.  The Advapi32 imports are declared here, not
+// pulled from the C runtime, so the image still has no CRT dependency.
+//
+// SID layout used by Nt/Token/user/sid and Nt/Token/integrity/rid:
+//   +0 revision (1)  +1 sub-authority count (1)  +2 identifier authority (6)
+//   +8 sub-authorities (4 bytes each).  Total length = 8 + 4 * count.
+//
+// Elevation: TokenElevation (class 20) answers "is this token elevated right
+// now"; TokenElevationType (class 18) answers "could it be" (default/full/
+// limited).  Both are exposed because they differ for a split token.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+
+use "../ABI/ntdll.aecb"
+use "../ABI/advapi32.aecb"
+
+// TOKEN_TYPE.
+let Nt/Token/Type/Primary: UInt32 = 1
+let Nt/Token/Type/Impersonation: UInt32 = 2
+
+// TOKEN_ELEVATION_TYPE.
+let Nt/Token/Elevation/Default: UInt32 = 1
+let Nt/Token/Elevation/Full: UInt32 = 2
+let Nt/Token/Elevation/Limited: UInt32 = 3
+
+// Privilege attributes.
+let Nt/Token/Privilege/Enabled/By/Default: UInt32 = 0x00000001
+let Nt/Token/Privilege/Enabled: UInt32 = 0x00000002
+let Nt/Token/Privilege/Removed: UInt32 = 0x00000004
+let Nt/Token/Privilege/Used/For/Access: UInt32 = 0x80000000
+
+// SID_AND_ATTRIBUTES (16 bytes on x64).
+struct Nt/Token/SidAndAttributes {
+    sid: UInt64
+    attributes: UInt32
+    pad: UInt32
+}
+
+// TOKEN_USER / TOKEN_OWNER / TOKEN_PRIMARY_GROUP payload.
+struct Nt/Token/User {
+    user: Nt/Token/SidAndAttributes
+}
+
+// TOKEN_GROUPS prefix followed by the group array.
+struct Nt/Token/Groups {
+    group/count: UInt32
+    pad: UInt32
+    groups: [64]Nt/Token/SidAndAttributes
+}
+
+// LUID_AND_ATTRIBUTES (12 bytes).
+struct Nt/Token/LuidAndAttributes {
+    luid: Nt/Luid
+    attributes: UInt32
+}
+
+// TOKEN_PRIVILEGES prefix followed by the privilege array.
+struct Nt/Token/Privileges {
+    privilege/count: UInt32
+    privileges: [64]Nt/Token/LuidAndAttributes
+}
+
+// TOKEN_MANDATORY_LABEL.
+struct Nt/Token/MandatoryLabel {
+    label: Nt/Token/SidAndAttributes
+}
+
+// STATUS_INVALID_SID, not covered by NT/Types.
+let Nt/Token/Status/Invalid/Sid: UInt32 = 0xC0000078
+
+// TOKEN_ELEVATION.
+struct Nt/Token/ElevationInfo {
+    elevated: UInt32
+    pad: UInt32
+}
+
+@link(dll: \ntdll, symbol: "NtOpenProcessToken")
+extern func Nt/Token/ex/OpenProcessToken(process: UInt64, desired/access: UInt32,
+                                         token/out: ptr<UInt64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtOpenThreadToken")
+extern func Nt/Token/ex/OpenThreadToken(thread: UInt64, desired/access: UInt32,
+                                        open/as/self: UInt8, token/out: ptr<UInt64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueryInformationToken")
+extern func Nt/Token/ex/Query(token: UInt64, info/class: UInt32, info: ptr<Void>,
+                              length: UInt32, result/length: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtAdjustPrivilegesToken")
+extern func Nt/Token/ex/Adjust(token: UInt64, disable/all: UInt8, new/state: ptr<Void>,
+                               length: UInt32, previous: ptr<Void>,
+                               result/length: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtDuplicateToken")
+extern func Nt/Token/ex/Duplicate(existing: UInt64, desired/access: UInt32,
+                                  object/attributes: ptr<Nt/ObjectAttributes>,
+                                  effective/only: UInt8, kind: UInt32,
+                                  token/out: ptr<UInt64>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSetInformationToken")
+extern func Nt/Token/ex/Set(token: UInt64, info/class: UInt32, info: ptr<Void>,
+                            length: UInt32) : UInt32
+
+// Advapi32: name -> LUID.  Kept here because the alternative (a hard-coded
+// privilege table) goes stale across Windows releases.
+@link(dll: \advapi32, symbol: "LookupPrivilegeValueW")
+extern func Nt/Token/ex/LookupPrivilegeValue(system: ptr<UInt16>, name: ptr<UInt16>,
+                                             luid: ptr<Nt/Luid>) : Int32
+
+// Advapi32: SID -> account name and domain.
+@link(dll: \advapi32, symbol: "LookupAccountSidW")
+extern func Nt/Token/ex/LookupAccountSid(system: ptr<UInt16>, sid: UInt64,
+                                         name: ptr<UInt16>, name/length: ptr<UInt32>,
+                                         domain: ptr<UInt16>, domain/length: ptr<UInt32>,
+                                         use/kind: ptr<UInt32>) : Int32
+
+// ---------------------------------------------------------------------------
+// Opening.
+// ---------------------------------------------------------------------------
+
+func Nt/Token/open/process(process: UInt64, desired/access: UInt32, token/out: ptr<UInt64>) : UInt32 {
+    var handle: UInt64 = 0
+    token/out[0] = 0
+    let status: UInt32 = Nt/Token/ex/OpenProcessToken(process, desired/access, &handle)
+    if Nt/Succeeded(status) {
+        token/out[0] = handle
+    }
+    return status
+}
+
+// Open a thread token.  `open/as/self` 1 means the access check uses the
+// process identity instead of the impersonation identity.  A thread that is not
+// impersonating has no token: that is STATUS_NO_TOKEN.
+func Nt/Token/open/thread(thread: UInt64, desired/access: UInt32, open/as/self: Bool,
+                          token/out: ptr<UInt64>) : UInt32 {
+    var handle: UInt64 = 0
+    var as/self: UInt8 = 0
+    token/out[0] = 0
+    if open/as/self {
+        as/self = 1
+    }
+    let status: UInt32 = Nt/Token/ex/OpenThreadToken(thread, desired/access, as/self, &handle)
+    if Nt/Succeeded(status) {
+        token/out[0] = handle
+    }
+    return status
+}
+
+func Nt/Token/duplicate(token: UInt64, desired/access: UInt32, kind: UInt32,
+                        token/out: ptr<UInt64>) : UInt32 {
+    var handle: UInt64 = 0
+    token/out[0] = 0
+    let status: UInt32 = Nt/Token/ex/Duplicate(token, desired/access, nil, 0, kind, &handle)
+    if Nt/Succeeded(status) {
+        token/out[0] = handle
+    }
+    return status
+}
+
+func Nt/Token/close(token: UInt64) : Bool {
+    return Nt/Runtime/close(token)
+}
+
+// ---------------------------------------------------------------------------
+// Queries.
+// ---------------------------------------------------------------------------
+
+func Nt/Token/query(token: UInt64, info/class: UInt32, buffer: ptr<Void>, length: UInt32,
+                    result/length: ptr<UInt32>) : UInt32 {
+    var result: UInt32 = 0
+    let status: UInt32 = Nt/Token/ex/Query(token, info/class, buffer, length, &result)
+    if result/length != nil {
+        result/length[0] = result
+    }
+    return status
+}
+
+func Nt/Token/set(token: UInt64, info/class: UInt32, buffer: ptr<Void>, length: UInt32) : UInt32 {
+    return Nt/Token/ex/Set(token, info/class, buffer, length)
+}
+
+// Copy the user SID into `buffer`.  `size/out` receives the SID's byte length
+// (8 + 4 * sub-authority count).  Returns STATUS_BUFFER_TOO_SMALL when the
+// caller's buffer is smaller than that.
+func Nt/Token/user/sid(token: UInt64, buffer: ptr<UInt8>, capacity: UInt64,
+                       size/out: ptr<UInt32>) : UInt32 {
+    // TOKEN_USER embeds the SID directly after the header, so the buffer must
+    // hold 16 bytes of header plus the SID itself (at most 68 bytes).
+    var scratch: [96]UInt8
+    var result: UInt32 = 0
+    var index: UInt64 = 0
+    if size/out != nil {
+        size/out[0] = 0
+    }
+    if buffer == nil || capacity == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    buffer[0] = 0
+    var fill: UInt64 = 0
+    while fill < 96 {
+        scratch[fill] = 0
+        fill = fill + 1
+    }
+    let status: UInt32 = Nt/Token/query(token, Nt/Token/Info/User, &scratch[0] as ptr<Void>,
+                                         96, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    let header: ptr<Nt/Token/User> = &scratch[0] as ptr<Nt/Token/User>
+    let sid: ptr<UInt8> = header\user\sid as ptr<UInt8>
+    let length: UInt64 = 8 + (4 * (sid[1] as UInt64))
+    if size/out != nil {
+        size/out[0] = length as UInt32
+    }
+    if length > capacity {
+        return Nt/Status/Buffer/Too/Small
+    }
+    while index < length {
+        buffer[index] = sid[index]
+        index = index + 1
+    }
+    return status
+}
+
+// Byte length of the SID inside `buffer` (which must have been filled by
+// Nt/Token/user/sid).
+func Nt/Token/sid/length(sid: ptr<UInt8>) : UInt32 {
+    if sid == nil {
+        return 0
+    }
+    return (8 + (4 * (sid[1] as UInt32))) as UInt32
+}
+
+// Read the groups of a token into `buffer` (a TOKEN_GROUPS image).  `count/out`
+// receives the number of groups; the buffer must be 8 + 16*count bytes.
+func Nt/Token/groups/query(token: UInt64, buffer: ptr<UInt8>, capacity: UInt64,
+                           count/out: ptr<UInt32>) : UInt32 {
+    var required: UInt32 = 0
+    var result: UInt32 = 0
+    var index: UInt64 = 0
+    if count/out != nil {
+        count/out[0] = 0
+    }
+    if buffer == nil || capacity == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    // Ask for the required size first; a too-small buffer is the normal case.
+    let probe/status: UInt32 = Nt/Token/query(token, Nt/Token/Info/Groups, nil, 0, &required)
+    if Nt/Failed(probe/status) && probe/status != Nt/Status/Info/Length/Mismatch &&
+       probe/status != Nt/Status/Buffer/Too/Small {
+        return probe/status
+    }
+    if required as UInt64 > capacity {
+        return Nt/Status/Buffer/Too/Small
+    }
+    while index < capacity {
+        buffer[index] = 0
+        index = index + 1
+    }
+    let status: UInt32 = Nt/Token/query(token, Nt/Token/Info/Groups, buffer as ptr<Void>,
+                                         capacity as UInt32, &result)
+    if Nt/Succeeded(status) {
+        let groups: ptr<Nt/Token/Groups> = buffer as ptr<Nt/Token/Groups>
+        if count/out != nil {
+            count/out[0] = groups\group/count
+        }
+    }
+    return status
+}
+
+// Read the privileges of a token into `buffer` (a TOKEN_PRIVILEGES image).
+// Typical capacity: 4 + 12 * 40 for a modern token.
+func Nt/Token/privileges/query(token: UInt64, buffer: ptr<UInt8>, capacity: UInt64,
+                               count/out: ptr<UInt32>) : UInt32 {
+    var required: UInt32 = 0
+    var result: UInt32 = 0
+    var index: UInt64 = 0
+    if count/out != nil {
+        count/out[0] = 0
+    }
+    if buffer == nil || capacity == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    let probe/status: UInt32 = Nt/Token/query(token, Nt/Token/Info/Privileges, nil, 0, &required)
+    if Nt/Failed(probe/status) && probe/status != Nt/Status/Info/Length/Mismatch &&
+       probe/status != Nt/Status/Buffer/Too/Small {
+        return probe/status
+    }
+    if required as UInt64 > capacity {
+        return Nt/Status/Buffer/Too/Small
+    }
+    while index < capacity {
+        buffer[index] = 0
+        index = index + 1
+    }
+    let status: UInt32 = Nt/Token/query(token, Nt/Token/Info/Privileges, buffer as ptr<Void>,
+                                         capacity as UInt32, &result)
+    if Nt/Succeeded(status) {
+        let privileges: ptr<Nt/Token/Privileges> = buffer as ptr<Nt/Token/Privileges>
+        if count/out != nil {
+            count/out[0] = privileges\privilege/count
+        }
+    }
+    return status
+}
+
+// Enable or disable one privilege.  The token needs TOKEN_ADJUST_PRIVILEGES.
+func Nt/Token/privilege/enable(token: UInt64, luid: Nt/Luid, enable: Bool) : UInt32 {
+    var state: [4]UInt32
+    var result: UInt32 = 0
+    state[0] = 1
+    state[1] = luid\low
+    state[2] = luid\high
+    if enable {
+        state[3] = Nt/Token/Privilege/Enabled
+    } else {
+        state[3] = 0
+    }
+    return Nt/Token/ex/Adjust(token, 0, &state[0] as ptr<Void>, 16, nil, &result)
+}
+
+// Map a privilege name such as `SeDebugPrivilege` to its LUID.
+func Nt/Token/privilege/lookup(name: ptr<UInt8>) : Nt/Luid {
+    var wide: [128]UInt16
+    var luid: Nt/Luid
+    luid\low = 0
+    luid\high = 0
+    if name == nil {
+        return luid
+    }
+    let units: UInt64 = Nt/Text/ascii/to/utf16(name, &wide[0], 128)
+    if units == Nt/Text/Failed {
+        return luid
+    }
+    if Nt/Token/ex/LookupPrivilegeValue(nil, &wide[0], &luid) == 0 {
+        luid\low = 0
+        luid\high = 0
+    }
+    return luid
+}
+
+func Nt/Token/privilege/lookup/ex(name: ptr<UInt8>, luid/out: ptr<Nt/Luid>) : Bool {
+    var wide: [128]UInt16
+    var luid: Nt/Luid
+    if name == nil || luid/out == nil {
+        return false
+    }
+    luid\low = 0
+    luid\high = 0
+    let units: UInt64 = Nt/Text/ascii/to/utf16(name, &wide[0], 128)
+    if units == Nt/Text/Failed {
+        return false
+    }
+    if Nt/Token/ex/LookupPrivilegeValue(nil, &wide[0], &luid) == 0 {
+        return false
+    }
+    luid/out[0] = luid
+    return true
+}
+
+// True when the token is currently elevated (TokenElevation).
+func Nt/Token/elevated(token: UInt64) : Bool {
+    var info: [4]UInt32
+    var result: UInt32 = 0
+    info[0] = 0
+    let status: UInt32 = Nt/Token/query(token, Nt/Token/Info/Elevation,
+                                         &info[0] as ptr<Void>, 4, &result)
+    if Nt/Failed(status) {
+        return false
+    }
+    return info[0] != 0
+}
+
+// Elevation type: 1 default, 2 full, 3 limited (0 on failure).
+func Nt/Token/elevation/type(token: UInt64) : UInt32 {
+    var info: [4]UInt32
+    var result: UInt32 = 0
+    info[0] = 0
+    let status: UInt32 = Nt/Token/query(token, Nt/Token/Info/Elevation/Type,
+                                         &info[0] as ptr<Void>, 4, &result)
+    if Nt/Failed(status) {
+        return 0
+    }
+    return info[0]
+}
+
+// Read the integrity level RID (S-1-16-<rid>).  0x2000 is medium, 0x3000 high,
+// 0x1000 low, 0x4000 system.
+func Nt/Token/integrity/rid(token: UInt64, rid/out: ptr<UInt32>) : UInt32 {
+    // TOKEN_MANDATORY_LABEL also carries its SID inline.
+    var scratch: [64]UInt8
+    var result: UInt32 = 0
+    if rid/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    rid/out[0] = 0
+    var fill: UInt64 = 0
+    while fill < 64 {
+        scratch[fill] = 0
+        fill = fill + 1
+    }
+    let status: UInt32 = Nt/Token/query(token, Nt/Token/Info/Integrity/Level,
+                                         &scratch[0] as ptr<Void>, 64, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    let label: ptr<Nt/Token/MandatoryLabel> = &scratch[0] as ptr<Nt/Token/MandatoryLabel>
+    let sid/address: UInt64 = label\label\sid
+    let sid: ptr<UInt8> = sid/address as ptr<UInt8>
+    let count: UInt64 = sid[1] as UInt64
+    if count == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    let authorities: ptr<UInt32> = (sid/address + 8) as ptr<UInt32>
+    rid/out[0] = authorities[count - 1]
+    return status
+}
+
+// Resolve the user SID of a token to `DOMAIN\user` (UTF-8).  LookupAccountSidW
+// does the name service work; the domain is prefixed when it is non-empty.
+func Nt/Token/user/name(token: UInt64, buffer: ptr<UInt8>, capacity: UInt64) : UInt32 {
+    var sid: [68]UInt8
+    var size: UInt32 = 0
+    var name: [256]UInt16
+    var domain: [256]UInt16
+    var name/length: UInt32 = 256
+    var domain/length: UInt32 = 256
+    var use/kind: UInt32 = 0
+    if buffer == nil || capacity < 2 {
+        return Nt/Status/Invalid/Parameter
+    }
+    buffer[0] = 0
+    let sid/status: UInt32 = Nt/Token/user/sid(token, &sid[0], 68, &size)
+    if Nt/Failed(sid/status) {
+        return sid/status
+    }
+    name[0] = 0
+    domain[0] = 0
+    if Nt/Token/ex/LookupAccountSid(nil, &sid[0] as UInt64, &name[0], &name/length,
+                                     &domain[0], &domain/length, &use/kind) == 0 {
+        return Nt/Token/Status/Invalid/Sid
+    }
+    var used: UInt64 = 0
+    if domain/length > 0 {
+        let domain/units: UInt64 = Nt/Text/utf16/to/utf8(&domain[0], buffer, capacity)
+        if domain/units == Nt/Text/Failed {
+            return Nt/Status/Buffer/Too/Small
+        }
+        used = domain/units
+        buffer[used] = 92
+        used = used + 1
+    }
+    let written: UInt64 = Nt/Text/utf16/to/utf8(&name[0], &buffer[used], capacity - used)
+    if written == Nt/Text/Failed {
+        buffer[0] = 0
+        return Nt/Status/Buffer/Too/Small
+    }
+    return sid/status
+}
+
+// Change the session id of a token (needs SeTcbPrivilege).  Exposed because it
+// is the one TokenInformation class with a scalar payload that callers
+// commonly need.
+func Nt/Token/session/set(token: UInt64, session: UInt32) : UInt32 {
+    var value: UInt32 = session
+    return Nt/Token/set(token, Nt/Token/Info/Session/Id, &value as ptr<Void>, 4)
+}

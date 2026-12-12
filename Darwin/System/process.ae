@@ -1,0 +1,205 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/System/Process - process, argument, environment and signal
+// primitives.
+//
+// Aethelium identifiers cannot equal the POSIX strike names, so the public
+// names are `Darwin/Process/...`, `Darwin/Args/...` and `Darwin/Env/...`; the
+// `symbol:` field keeps the real libSystem import (`getpid`, `posix_spawn`,
+// `_NSGetArgv` -> Mach-O `__NSGetArgv`, `_exit` -> Mach-O `__exit`).
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+
+const Darwin/Process/Signal/Interrupt: Int32 = 2
+const Darwin/Process/Signal/Terminate: Int32 = 15
+const Darwin/Process/Signal/Kill:      Int32 = 9
+const Darwin/Process/Signal/Stop:      Int32 = 17
+const Darwin/Process/Signal/Continue:  Int32 = 19
+
+// POSIX wait(2) encodings.
+func Darwin/Process/Status/Exited(status: Int32) : Bool {
+    return (status & 0x7F) == 0
+}
+
+func Darwin/Process/Status/Exit/Code(status: Int32) : Int32 {
+    return (status >> 8) & 0xFF
+}
+
+func Darwin/Process/Status/Signalled(status: Int32) : Bool {
+    let low: Int32 = status & 0x7F
+    return low != 0 && low != 0x7F
+}
+
+func Darwin/Process/Status/Signal(status: Int32) : Int32 {
+    return status & 0x7F
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: \getpid)
+extern func Darwin/Process/Id() : Int32
+
+@link(dylib: \System, symbol: \getppid)
+extern func Darwin/Process/Parent/Id() : Int32
+
+@link(dylib: \System, symbol: \getuid)
+extern func Darwin/Process/User/Id() : Int32
+
+@link(dylib: \System, symbol: \geteuid)
+extern func Darwin/Process/Effective/User/Id() : Int32
+
+@link(dylib: \System, symbol: \getgid)
+extern func Darwin/Process/Group/Id() : Int32
+
+@link(dylib: \System, symbol: \getegid)
+extern func Darwin/Process/Effective/Group/Id() : Int32
+
+// ---------------------------------------------------------------------------
+// Execution and waiting
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: \fork)
+extern func Darwin/Process/Fork() : Int32
+
+@link(dylib: \System, symbol: \execve)
+extern func Darwin/Process/Exec(path: ptr<UInt8>, argv: ptr<ptr<UInt8>>,
+                                envp: ptr<ptr<UInt8>>) : Int32
+
+@link(dylib: \System, symbol: "posix_spawn")
+extern func Darwin/Process/Spawn(out/pid: ptr<Int32>, path: ptr<UInt8>,
+                                 actions: ptr<UInt8>, attributes: ptr<UInt8>,
+                                 argv: ptr<ptr<UInt8>>,
+                                 envp: ptr<ptr<UInt8>>) : Int32
+
+@link(dylib: \System, symbol: "posix_spawnp")
+extern func Darwin/Process/Spawn/Path(out/pid: ptr<Int32>, name: ptr<UInt8>,
+                                      actions: ptr<UInt8>,
+                                      attributes: ptr<UInt8>,
+                                      argv: ptr<ptr<UInt8>>,
+                                      envp: ptr<ptr<UInt8>>) : Int32
+
+// waitpid(2) is not variadic.
+@link(dylib: \System, symbol: \waitpid)
+extern func Darwin/Process/Wait/Id(pid: Int32, out/status: ptr<Int32>,
+                                   options: Int32) : Int32
+
+@link(dylib: \System, symbol: \wait4)
+extern func Darwin/Process/Wait/Usage(pid: Int32, out/status: ptr<Int32>,
+                                      options: Int32,
+                                      usage: ptr<Darwin/Rusage>) : Int32
+
+@link(dylib: \System, symbol: \exit)
+extern func Darwin/Process/Terminate(status: Int32) : Void
+
+@link(dylib: \System, symbol: "__exit")
+extern func Darwin/Process/Quick/Terminate(status: Int32) : Void
+
+// ---------------------------------------------------------------------------
+// Signals
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: \kill)
+extern func Darwin/Process/Signal/Send(pid: Int32, number: Int32) : Int32
+
+@link(dylib: \System, symbol: \raise)
+extern func Darwin/Process/Signal/Raise(number: Int32) : Int32
+
+// ---------------------------------------------------------------------------
+// Environment
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: \getenv)
+extern func Darwin/Env/Get(name: ptr<UInt8>) : ptr<UInt8>
+
+@link(dylib: \System, symbol: \setenv)
+extern func Darwin/Env/Set(name: ptr<UInt8>, value: ptr<UInt8>,
+                           overwrite: Int32) : Int32
+
+@link(dylib: \System, symbol: \unsetenv)
+extern func Darwin/Env/Unset(name: ptr<UInt8>) : Int32
+
+// _NSGetArgv/_NSGetEnviron return a pointer to the argv/environ vector, i.e.
+// char***.  The Mach-O symbols already carry the '_' prefix, so the quoted
+// spelling below is the exact nlist entry.
+@link(dylib: \System, symbol: "__NSGetArgv")
+extern func Darwin/Args/Raw() : ptr<ptr<ptr<UInt8>>>
+
+@link(dylib: \System, symbol: "__NSGetEnviron")
+extern func Darwin/Args/Environment/Raw() : ptr<ptr<ptr<UInt8>>>
+
+// ---------------------------------------------------------------------------
+// High-level helpers
+// ---------------------------------------------------------------------------
+
+func Darwin/Process/spawn(path: ptr<UInt8>, argv: ptr<ptr<UInt8>>,
+                          envp: ptr<ptr<UInt8>>,
+                          out/pid: ptr<Int32>) : Int32 {
+    var pid: Int32 = 0
+    let result: Int32 = Darwin/Process/Spawn(&pid, path, nil, nil, argv, envp)
+    if result != 0 {
+        return result
+    }
+    out/pid[0] = pid
+    return 0
+}
+
+func Darwin/Process/wait(pid: Int32, out/status: ptr<Int32>) : Int32 {
+    var status: Int32 = 0
+    let reaped: Int32 = Darwin/Process/Wait/Id(pid, &status, 0)
+    out/status[0] = status
+    return reaped
+}
+
+func Darwin/Env/get(name: ptr<UInt8>) : ptr<UInt8> {
+    return Darwin/Env/Get(name)
+}
+
+func Darwin/Env/set(name: ptr<UInt8>, value: ptr<UInt8>) : Bool {
+    return Darwin/Env/Set(name, value, 1) == 0
+}
+
+func Darwin/Env/unset(name: ptr<UInt8>) : Bool {
+    return Darwin/Env/Unset(name) == 0
+}
+
+func Darwin/Args/Vector() : ptr<ptr<UInt8>> {
+    let raw: ptr<ptr<ptr<UInt8>>> = Darwin/Args/Raw()
+    if raw == nil {
+        return nil
+    }
+    return raw[0]
+}
+
+func Darwin/Args/Environment() : ptr<ptr<UInt8>> {
+    let raw: ptr<ptr<ptr<UInt8>>> = Darwin/Args/Environment/Raw()
+    if raw == nil {
+        return nil
+    }
+    return raw[0]
+}
+
+func Darwin/Args/count() : Int32 {
+    let argv: ptr<ptr<UInt8>> = Darwin/Args/Vector()
+    if argv == nil {
+        return 0
+    }
+    var total: Int32 = 0
+    loop {
+        let item: ptr<UInt8> = argv[total]
+        if item == nil {
+            break
+        }
+        total = total + 1
+    }
+    return total
+}
+
+func Darwin/Args/get(index: Int32) : ptr<UInt8> {
+    let argv: ptr<ptr<UInt8>> = Darwin/Args/Vector()
+    if argv == nil {
+        return nil
+    }
+    return argv[index]
+}

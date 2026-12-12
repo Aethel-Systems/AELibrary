@@ -1,0 +1,350 @@
+// ---------------------------------------------------------------------------
+// NtSyncTest - AELibrary NT synchronization gate.
+//
+// Covers notification and auto-reset events, the poll and timeout wait
+// conventions, a named event (create then open the same name), mutants, a
+// semaphore count/release cycle, a timer set/cancel cycle and the multi-object
+// wait (any and all).  Every handle is closed on every path.
+//
+// Wait results are NTSTATUS values: STATUS_SUCCESS 0, STATUS_TIMEOUT 0x102,
+// STATUS_WAIT_1 1 for a wait-any result.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\Sync
+
+@entry
+func app/start() : Int32 {
+    // -----------------------------------------------------------------------
+    // Notification (manual reset) event.
+    // -----------------------------------------------------------------------
+    var event: UInt64 = 0
+    var status: UInt32 = Nt/Sync/Event/Create(&event, nil, Nt/Wait/Type/Notification, false)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL create notification event", status)
+        return 1
+    }
+    if Nt/Sync/Wait(event, 0) != Nt/Status/Timeout {
+        print("nt-sync: FAIL unsignalled wait")
+        Nt/Runtime/close(event)
+        return 2
+    }
+    var previous: Int32 = 99
+    status = Nt/Sync/Event/Set(event, &previous)
+    if !Nt/Succeeded(status) || previous != 0 {
+        print("nt-sync: FAIL set event", status, previous as UInt64)
+        Nt/Runtime/close(event)
+        return 3
+    }
+    if Nt/Sync/Wait(event, 0) != Nt/Status/Success {
+        print("nt-sync: FAIL signalled wait")
+        Nt/Runtime/close(event)
+        return 4
+    }
+    // Pulsing a signalled event reports the old state and leaves it reset.
+    previous = 99
+    status = Nt/Sync/Event/Pulse(event, &previous)
+    if !Nt/Succeeded(status) || previous != 1 {
+        print("nt-sync: FAIL pulse event", status, previous as UInt64)
+        Nt/Runtime/close(event)
+        return 5
+    }
+    previous = 99
+    status = Nt/Sync/Event/Reset(event, &previous)
+    if !Nt/Succeeded(status) || previous != 0 {
+        print("nt-sync: FAIL reset event", status, previous as UInt64)
+        Nt/Runtime/close(event)
+        return 6
+    }
+    if Nt/Sync/Wait(event, 0) != Nt/Status/Timeout {
+        print("nt-sync: FAIL reset wait")
+        Nt/Runtime/close(event)
+        return 7
+    }
+    Nt/Runtime/close(event)
+    print("nt-sync: notification event")
+
+    // -----------------------------------------------------------------------
+    // Synchronization (auto reset) event.
+    // -----------------------------------------------------------------------
+    var auto/event: UInt64 = 0
+    status = Nt/Sync/Event/Create(&auto/event, nil, Nt/Wait/Type/Synchronization, true)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL create auto reset event", status)
+        return 8
+    }
+    if Nt/Sync/Wait(auto/event, 0) != Nt/Status/Success {
+        print("nt-sync: FAIL auto reset first wait")
+        Nt/Runtime/close(auto/event)
+        return 9
+    }
+    if Nt/Sync/Wait(auto/event, 0) != Nt/Status/Timeout {
+        print("nt-sync: FAIL auto reset consumed")
+        Nt/Runtime/close(auto/event)
+        return 10
+    }
+    Nt/Sync/Event/Set(auto/event, nil)
+    if Nt/Sync/Wait(auto/event, 0) != Nt/Status/Success {
+        print("nt-sync: FAIL auto reset set wait")
+        Nt/Runtime/close(auto/event)
+        return 11
+    }
+    Nt/Runtime/close(auto/event)
+    print("nt-sync: auto reset event")
+
+    // -----------------------------------------------------------------------
+    // Relative timeout.
+    // -----------------------------------------------------------------------
+    var idle: UInt64 = 0
+    status = Nt/Sync/Event/Create(&idle, nil, Nt/Wait/Type/Notification, false)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL create idle event", status)
+        return 12
+    }
+    status = Nt/Sync/Wait(idle, 20)
+    if status != Nt/Status/Timeout {
+        print("nt-sync: FAIL relative timeout", status)
+        Nt/Runtime/close(idle)
+        return 13
+    }
+    Nt/Runtime/close(idle)
+    print("nt-sync: timeout")
+
+    // -----------------------------------------------------------------------
+    // Named event: create, then open the same name, one object.
+    // -----------------------------------------------------------------------
+    var wide: [256]UInt16
+    let units: UInt64 = Nt/Text/ascii/to/utf16(cast<ptr<UInt8>>("\BaseNamedObjects\AethelNtSyncEvent"), &wide[0], 256)
+    if units == Nt/Text/Failed {
+        print("nt-sync: FAIL wide name")
+        return 14
+    }
+    var named: UInt64 = 0
+    status = Nt/Sync/Event/Create(&named, &wide[0], Nt/Wait/Type/Notification, true)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL create named event", status)
+        return 15
+    }
+    var named2: UInt64 = 0
+    status = Nt/Sync/Event/Create(&named2, &wide[0], Nt/Wait/Type/Notification, true)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL reopen named event", status)
+        Nt/Runtime/close(named)
+        return 16
+    }
+    if Nt/Sync/Wait(named2, 0) != Nt/Status/Success {
+        print("nt-sync: FAIL named event wait")
+        Nt/Runtime/close(named2)
+        Nt/Runtime/close(named)
+        return 17
+    }
+    Nt/Runtime/close(named2)
+    Nt/Runtime/close(named)
+    print("nt-sync: named event")
+
+    // -----------------------------------------------------------------------
+    // Mutants.  A mutant owned by the calling thread is still waitable (mutants
+    // are recursive), and Release drops the ownership count.  Cross-thread
+    // ownership, contention and abandonment need a second thread and are not
+    // exercised here.  NtReleaseMutant's PreviousCount is passed through raw;
+    // Windows 11 reports a value of -1 for a freshly created owned mutant, so
+    // only the status contract is asserted.
+    // -----------------------------------------------------------------------
+    var mutant: UInt64 = 0
+    status = Nt/Sync/Mutant/Create(&mutant, nil, true)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL create owned mutant", status)
+        return 18
+    }
+    if Nt/Sync/Wait(mutant, 0) != Nt/Status/Success {
+        print("nt-sync: FAIL recursive mutant wait")
+        Nt/Runtime/close(mutant)
+        return 19
+    }
+    status = Nt/Sync/Mutant/Release(mutant, nil)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL release owned mutant", status)
+        Nt/Runtime/close(mutant)
+        return 20
+    }
+    Nt/Runtime/close(mutant)
+    var free/mutant: UInt64 = 0
+    status = Nt/Sync/Mutant/Create(&free/mutant, nil, false)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL create free mutant", status)
+        return 21
+    }
+    if Nt/Sync/Wait(free/mutant, 0) != Nt/Status/Success {
+        print("nt-sync: FAIL free mutant wait")
+        Nt/Runtime/close(free/mutant)
+        return 22
+    }
+    status = Nt/Sync/Mutant/Release(free/mutant, nil)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL release free mutant", status)
+        Nt/Runtime/close(free/mutant)
+        return 23
+    }
+    Nt/Runtime/close(free/mutant)
+    print("nt-sync: mutant")
+
+    // -----------------------------------------------------------------------
+    // Semaphores.
+    // -----------------------------------------------------------------------
+    var invalid/semaphore: UInt64 = 0
+    status = Nt/Sync/Semaphore/Create(&invalid/semaphore, nil, 0, 0)
+    if status != Nt/Status/Invalid/Parameter {
+        print("nt-sync: FAIL zero maximum accepted", status)
+        return 24
+    }
+    var semaphore: UInt64 = 0
+    status = Nt/Sync/Semaphore/Create(&semaphore, nil, 0, 2)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL create semaphore", status)
+        return 25
+    }
+    if Nt/Sync/Wait(semaphore, 0) != Nt/Status/Timeout {
+        print("nt-sync: FAIL empty semaphore wait")
+        Nt/Runtime/close(semaphore)
+        return 26
+    }
+    previous = 99
+    status = Nt/Sync/Semaphore/Release(semaphore, 1, &previous)
+    if !Nt/Succeeded(status) || previous != 0 {
+        print("nt-sync: FAIL release semaphore", status, previous as UInt64)
+        Nt/Runtime/close(semaphore)
+        return 27
+    }
+    if Nt/Sync/Wait(semaphore, 0) != Nt/Status/Success {
+        print("nt-sync: FAIL semaphore wait")
+        Nt/Runtime/close(semaphore)
+        return 28
+    }
+    previous = 99
+    status = Nt/Sync/Semaphore/Release(semaphore, 2, &previous)
+    if !Nt/Succeeded(status) || previous != 0 {
+        print("nt-sync: FAIL release two", status, previous as UInt64)
+        Nt/Runtime/close(semaphore)
+        return 29
+    }
+    if Nt/Sync/Wait(semaphore, 0) != Nt/Status/Success {
+        print("nt-sync: FAIL semaphore second wait")
+        Nt/Runtime/close(semaphore)
+        return 30
+    }
+    if Nt/Sync/Wait(semaphore, 0) != Nt/Status/Success {
+        print("nt-sync: FAIL semaphore third wait")
+        Nt/Runtime/close(semaphore)
+        return 31
+    }
+    if Nt/Sync/Wait(semaphore, 0) != Nt/Status/Timeout {
+        print("nt-sync: FAIL semaphore drained")
+        Nt/Runtime/close(semaphore)
+        return 32
+    }
+    Nt/Runtime/close(semaphore)
+    print("nt-sync: semaphore")
+
+    // -----------------------------------------------------------------------
+    // Timers.  A cancelled timer must not fire, and a re-armed one must.  The
+    // NtCancelTimer CurrentState out parameter is surfaced raw; Windows 11
+    // reports 0 there even for an armed timer, so the behavioural check below
+    // (nothing fires after the cancel) is the real assertion.
+    // -----------------------------------------------------------------------
+    var timer: UInt64 = 0
+    status = Nt/Sync/Timer/Create(&timer, nil, Nt/Wait/Type/Synchronization)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL create timer", status)
+        return 33
+    }
+    if Nt/Sync/Timer/Wait(timer, 0) != Nt/Status/Timeout {
+        print("nt-sync: FAIL unarmed timer wait")
+        Nt/Runtime/close(timer)
+        return 34
+    }
+    status = Nt/Sync/Timer/Set(timer, 0 - 10000000, 0, false)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL arm timer", status)
+        Nt/Runtime/close(timer)
+        return 35
+    }
+    if Nt/Sync/Timer/Wait(timer, 100) != Nt/Status/Timeout {
+        print("nt-sync: FAIL timer fired early")
+        Nt/Runtime/close(timer)
+        return 36
+    }
+    var state: UInt8 = 0
+    status = Nt/Sync/Timer/Cancel(timer, &state)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL cancel timer", status)
+        Nt/Runtime/close(timer)
+        return 37
+    }
+    if Nt/Sync/Timer/Wait(timer, 1500) != Nt/Status/Timeout {
+        print("nt-sync: FAIL cancelled timer fired")
+        Nt/Runtime/close(timer)
+        return 38
+    }
+    status = Nt/Sync/Timer/Set(timer, 0 - 2000000, 0, false)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL rearm timer", status)
+        Nt/Runtime/close(timer)
+        return 39
+    }
+    if Nt/Sync/Timer/Wait(timer, 2000) != Nt/Status/Success {
+        print("nt-sync: FAIL rearmed timer did not fire")
+        Nt/Runtime/close(timer)
+        return 40
+    }
+    Nt/Runtime/close(timer)
+    print("nt-sync: timer")
+
+    // -----------------------------------------------------------------------
+    // Multi-object waits.
+    // -----------------------------------------------------------------------
+    var first: UInt64 = 0
+    var second: UInt64 = 0
+    status = Nt/Sync/Event/Create(&first, nil, Nt/Wait/Type/Notification, false)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL create first event", status)
+        return 41
+    }
+    status = Nt/Sync/Event/Create(&second, nil, Nt/Wait/Type/Notification, true)
+    if !Nt/Succeeded(status) {
+        print("nt-sync: FAIL create second event", status)
+        Nt/Runtime/close(first)
+        return 42
+    }
+    var handles: [2]UInt64
+    handles[0] = first
+    handles[1] = second
+    status = Nt/Sync/Wait/Multiple(&handles[0], 2, false, 0)
+    if status != Nt/Status/Wait/1 {
+        print("nt-sync: FAIL wait any", status)
+        Nt/Runtime/close(second)
+        Nt/Runtime/close(first)
+        return 43
+    }
+    status = Nt/Sync/Wait/Multiple(&handles[0], 2, true, 0)
+    if status != Nt/Status/Timeout {
+        print("nt-sync: FAIL wait all on one", status)
+        Nt/Runtime/close(second)
+        Nt/Runtime/close(first)
+        return 44
+    }
+    Nt/Sync/Event/Set(first, nil)
+    status = Nt/Sync/Wait/Multiple(&handles[0], 2, true, 0)
+    if status != Nt/Status/Success {
+        print("nt-sync: FAIL wait all on both", status)
+        Nt/Runtime/close(second)
+        Nt/Runtime/close(first)
+        return 45
+    }
+    Nt/Runtime/close(second)
+    Nt/Runtime/close(first)
+    print("nt-sync: wait multiple")
+    print("nt-sync: PASS")
+    return 0
+}

@@ -1,0 +1,617 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Types - NT native ABI types for Win64 (x86-64).
+//
+// Every structure here is byte-exact with the Windows NT x64 ABI.  The NT
+// native layer speaks NTSTATUS, UNICODE_STRING and OBJECT_ATTRIBUTES directly;
+// it never goes through kernel32/Win32 wrappers and never touches the CRT.
+//
+// Naming: `Nt/...` is the native layer, `Nt/Status/...` the NTSTATUS space.
+// ---------------------------------------------------------------------------
+
+@packed
+struct Nt/UnicodeString {
+    length: UInt16
+    maximum/length: UInt16
+    pad: UInt32
+    buffer: ptr<UInt16>
+}
+
+@packed
+struct Nt/ObjectAttributes {
+    length: UInt32
+    pad1: UInt32
+    root/directory: ptr<Void>
+    object/name: ptr<Nt/UnicodeString>
+    attributes: UInt32
+    pad2: UInt32
+    security/descriptor: ptr<Void>
+    security/quality: ptr<Void>
+}
+
+@packed
+struct Nt/IoStatusBlock {
+    status: UInt32
+    pad: UInt32
+    information: UInt64
+}
+
+@packed
+struct Nt/FileBasicInformation {
+    creation/time: Int64
+    last/access/time: Int64
+    last/write/time: Int64
+    change/time: Int64
+    file/attributes: UInt32
+    pad: UInt32
+}
+
+@packed
+struct Nt/FileStandardInformation {
+    allocation/size: Int64
+    end/of/file: Int64
+    number/of/links: UInt32
+    delete/pending: UInt8
+    directory: UInt8
+    pad: UInt16
+}
+
+@packed
+struct Nt/FileNetworkOpenInformation {
+    creation/time: Int64
+    last/access/time: Int64
+    last/write/time: Int64
+    change/time: Int64
+    allocation/size: Int64
+    end/of/file: Int64
+    file/attributes: UInt32
+    pad: UInt32
+}
+
+@packed
+struct Nt/FileAttributeTagInformation {
+    file/attributes: UInt32
+    reparse/tag: UInt32
+}
+
+@packed
+struct Nt/FileDispositionInformation {
+    delete/file: UInt8
+}
+
+@packed
+struct Nt/FileEndOfFileInformation {
+    end/of/file: Int64
+}
+
+@packed
+struct Nt/FileAllocationInformation {
+    allocation/size: Int64
+}
+
+@packed
+struct Nt/FilePositionInformation {
+    current/byte/offset: Int64
+}
+
+@packed
+struct Nt/FileRenameInformation {
+    replace/if/exists: UInt8
+    pad: [7]UInt8
+    root/directory: ptr<Void>
+    name/length: UInt32
+    name: [1]UInt16
+}
+
+@packed
+struct Nt/FileNameInformation {
+    name/length: UInt32
+    name: [1]UInt16
+}
+
+// FILE_DIRECTORY_INFORMATION.  The name is variable length: a caller that
+// receives this record computes the next record at `next/entry`.
+@packed
+struct Nt/FileDirectoryInformation {
+    next/entry: UInt32
+    file/index: UInt32
+    creation/time: Int64
+    last/access/time: Int64
+    last/write/time: Int64
+    change/time: Int64
+    end/of/file: Int64
+    allocation/size: Int64
+    file/attributes: UInt32
+    file/name/length: UInt32
+    file/name: [1]UInt16
+}
+
+@packed
+struct Nt/FileBothDirectoryInformation {
+    next/entry: UInt32
+    file/index: UInt32
+    creation/time: Int64
+    last/access/time: Int64
+    last/write/time: Int64
+    change/time: Int64
+    end/of/file: Int64
+    allocation/size: Int64
+    file/attributes: UInt32
+    file/name/length: UInt32
+    ea/size: UInt32
+    short/name/length: UInt8
+    pad: UInt8
+    short/name: [12]UInt16
+    file/name: [1]UInt16
+}
+
+@packed
+struct Nt/FileIdBothDirectoryInformation {
+    next/entry: UInt32
+    file/index: UInt32
+    creation/time: Int64
+    last/access/time: Int64
+    last/write/time: Int64
+    change/time: Int64
+    end/of/file: Int64
+    allocation/size: Int64
+    file/attributes: UInt32
+    file/name/length: UInt32
+    ea/size: UInt32
+    short/name/length: UInt8
+    pad: UInt8
+    short/name: [12]UInt16
+    file/id: Int64
+    file/name: [1]UInt16
+}
+
+@packed
+struct Nt/FileIdFullDirectoryInformation {
+    next/entry: UInt32
+    file/index: UInt32
+    creation/time: Int64
+    last/access/time: Int64
+    last/write/time: Int64
+    change/time: Int64
+    end/of/file: Int64
+    allocation/size: Int64
+    file/attributes: UInt32
+    file/name/length: UInt32
+    ea/size: UInt32
+    pad: UInt32
+    file/id: Int64
+    file/name: [1]UInt16
+}
+
+@packed
+struct Nt/OsVersionInfo {
+    size: UInt32
+    major: UInt32
+    minor: UInt32
+    build: UInt32
+    platform: UInt32
+    service/pack: [128]UInt16
+}
+
+@packed
+struct Nt/TimeFields {
+    year: UInt16
+    month: UInt16
+    day: UInt16
+    hour: UInt16
+    minute: UInt16
+    second: UInt16
+    milliseconds: UInt16
+    weekday: UInt16
+}
+
+@packed
+struct Nt/Luid {
+    low: UInt32
+    high: UInt32
+}
+
+// ---------------------------------------------------------------------------
+// NTSTATUS helpers.  NTSTATUS is a 32-bit value; success is status < 0x80000000.
+// ---------------------------------------------------------------------------
+
+let Nt/Status/Success: UInt32 = 0x00000000
+let Nt/Status/Wait/0: UInt32 = 0x00000000
+let Nt/Status/Wait/1: UInt32 = 0x00000001
+let Nt/Status/Wait/2: UInt32 = 0x00000002
+let Nt/Status/Wait/63: UInt32 = 0x0000003F
+let Nt/Status/Timeout: UInt32 = 0x00000102
+let Nt/Status/Pending: UInt32 = 0x00000103
+let Nt/Status/More/Entries: UInt32 = 0x00000105
+let Nt/Status/Notify/Cleanup: UInt32 = 0x0000010B
+let Nt/Status/File/Locked: UInt32 = 0x00000109
+let Nt/Status/Buffer/Overflow: UInt32 = 0x80000005
+let Nt/Status/No/More/Files: UInt32 = 0x80000006
+let Nt/Status/No/More/Entries: UInt32 = 0x8000001A
+let Nt/Status/Buffer/Too/Small: UInt32 = 0xC0000023
+let Nt/Status/Object/Name/Invalid: UInt32 = 0xC0000033
+let Nt/Status/Object/Name/Not/Found: UInt32 = 0xC0000034
+let Nt/Status/Object/Name/Collision: UInt32 = 0xC0000035
+let Nt/Status/Object/Path/Syntax/Bad: UInt32 = 0xC000003B
+let Nt/Status/Object/Path/Not/Found: UInt32 = 0xC000003A
+let Nt/Status/Invalid/Handle: UInt32 = 0xC0000008
+let Nt/Status/Invalid/Parameter: UInt32 = 0xC000000D
+let Nt/Status/Access/Denied: UInt32 = 0xC0000022
+let Nt/Status/Privilege/Not/Held: UInt32 = 0xC0000061
+let Nt/Status/End/Of/File: UInt32 = 0xC0000011
+let Nt/Status/Disk/Full: UInt32 = 0xC000007F
+let Nt/Status/Not/Same/Device: UInt32 = 0xC00000D4
+let Nt/Status/Object/Type/Mismatch: UInt32 = 0xC0000024
+let Nt/Status/Info/Length/Mismatch: UInt32 = 0xC0000004
+let Nt/Status/Not/Supported: UInt32 = 0xC00000BB
+let Nt/Status/Invalid/Info/Class: UInt32 = 0xC0000003
+let Nt/Status/Directory/Not/Empty: UInt32 = 0xC0000101
+let Nt/Status/No/Such/File: UInt32 = 0xC000000F
+let Nt/Status/File/Is/A/Directory: UInt32 = 0xC00000BA
+let Nt/Status/Not/A/Directory: UInt32 = 0xC0000103
+let Nt/Status/Sharing/Violation: UInt32 = 0xC0000043
+let Nt/Status/Delete/Pending: UInt32 = 0xC0000056
+let Nt/Status/Port/Disconnected: UInt32 = 0xC0000037
+let Nt/Status/Invalid/Device/Request: UInt32 = 0xC0000010
+let Nt/Status/IO/Timeout: UInt32 = 0xC00000B5
+let Nt/Status/Cancelled: UInt32 = 0xC0000120
+let Nt/Status/Thread/Is/Exiting: UInt32 = 0xC000004B
+let Nt/Status/Process/Is/Terminating: UInt32 = 0xC000004C
+let Nt/Status/No/Memory: UInt32 = 0xC0000017
+let Nt/Status/Commitment/Limit: UInt32 = 0xC000012D
+let Nt/Status/Insufficient/Resources: UInt32 = 0xC000009A
+let Nt/Status/Illegal/Instruction: UInt32 = 0xC000001D
+
+func Nt/Succeeded(status: UInt32) : Bool {
+    return status < 0x80000000
+}
+
+func Nt/Failed(status: UInt32) : Bool {
+    return status >= 0x80000000
+}
+
+func Nt/Is(status: UInt32, expected: UInt32) : Bool {
+    return status == expected
+}
+
+// True for the informational statuses that are not failures.
+func Nt/Succeeded/Info(status: UInt32) : Bool {
+    return status < 0x80000000
+}
+
+// ---------------------------------------------------------------------------
+// Access masks, share modes, create dispositions and create options.
+// ---------------------------------------------------------------------------
+
+let Nt/Access/File/Read/Data: UInt32 = 0x00000001
+let Nt/Access/File/Write/Data: UInt32 = 0x00000002
+let Nt/Access/File/Append/Data: UInt32 = 0x00000004
+let Nt/Access/File/Read/Ea: UInt32 = 0x00000008
+let Nt/Access/File/Write/Ea: UInt32 = 0x00000010
+let Nt/Access/File/Execute: UInt32 = 0x00000020
+let Nt/Access/File/Delete/Child: UInt32 = 0x00000040
+let Nt/Access/File/Read/Attributes: UInt32 = 0x00000080
+let Nt/Access/File/Write/Attributes: UInt32 = 0x00000100
+let Nt/Access/Delete: UInt32 = 0x00010000
+let Nt/Access/Read/Control: UInt32 = 0x00020000
+let Nt/Access/Write/Dac: UInt32 = 0x00040000
+let Nt/Access/Write/Owner: UInt32 = 0x00080000
+let Nt/Access/Synchronize: UInt32 = 0x00100000
+let Nt/Access/Standard/Rights/Required: UInt32 = 0x000F0000
+let Nt/Access/File/All: UInt32 = 0x001F01FF
+let Nt/Access/File/Generic/Read: UInt32 = 0x00120089
+let Nt/Access/File/Generic/Write: UInt32 = 0x00120116
+let Nt/Access/File/Generic/Execute: UInt32 = 0x001200A0
+
+let Nt/Share/Read: UInt32 = 0x00000001
+let Nt/Share/Write: UInt32 = 0x00000002
+let Nt/Share/Delete: UInt32 = 0x00000004
+let Nt/Share/All: UInt32 = 0x00000007
+
+let Nt/Disposition/Supersede: UInt32 = 0
+let Nt/Disposition/Open: UInt32 = 1
+let Nt/Disposition/Create: UInt32 = 2
+let Nt/Disposition/Open/If: UInt32 = 3
+let Nt/Disposition/Overwrite: UInt32 = 4
+let Nt/Disposition/Overwrite/If: UInt32 = 5
+
+let Nt/File/Option/Directory: UInt32 = 0x00000001
+let Nt/File/Option/Write/Through: UInt32 = 0x00000002
+let Nt/File/Option/Sequential: UInt32 = 0x00000004
+let Nt/File/Option/No/Buffering: UInt32 = 0x00000008
+let Nt/File/Option/Sync/Alert: UInt32 = 0x00000010
+let Nt/File/Option/Sync/Non/Alert: UInt32 = 0x00000020
+let Nt/File/Option/Non/Directory: UInt32 = 0x00000040
+let Nt/File/Option/Open/Reparse: UInt32 = 0x00200000
+let Nt/File/Option/Open/By/Id: UInt32 = 0x00002000
+let Nt/File/Option/Delete/On/Close: UInt32 = 0x00001000
+let Nt/File/Option/Backup/Intent: UInt32 = 0x00004000
+let Nt/File/Option/No/Compression: UInt32 = 0x00008000
+let Nt/File/Option/Random/Access: UInt32 = 0x00000800
+let Nt/File/Option/No/Recall: UInt32 = 0x00400000
+let Nt/File/Option/Open/For/Free/Space: UInt32 = 0x00800000
+
+let Nt/File/Attribute/Readonly: UInt32 = 0x00000001
+let Nt/File/Attribute/Hidden: UInt32 = 0x00000002
+let Nt/File/Attribute/System: UInt32 = 0x00000004
+let Nt/File/Attribute/Directory: UInt32 = 0x00000010
+let Nt/File/Attribute/Archive: UInt32 = 0x00000020
+let Nt/File/Attribute/Device: UInt32 = 0x00000040
+let Nt/File/Attribute/Normal: UInt32 = 0x00000080
+let Nt/File/Attribute/Temporary: UInt32 = 0x00000100
+let Nt/File/Attribute/Sparse: UInt32 = 0x00000200
+let Nt/File/Attribute/Reparse: UInt32 = 0x00000400
+let Nt/File/Attribute/Compressed: UInt32 = 0x00000800
+let Nt/File/Attribute/Offline: UInt32 = 0x00001000
+let Nt/File/Attribute/Not/Indexed: UInt32 = 0x00002000
+let Nt/File/Attribute/Encrypted: UInt32 = 0x00004000
+let Nt/File/Attribute/Virtual: UInt32 = 0x00010000
+
+let Nt/Object/Inherit: UInt32 = 0x00000002
+let Nt/Object/Permanent: UInt32 = 0x00000010
+let Nt/Object/Exclusive: UInt32 = 0x00000020
+let Nt/Object/Case/Insensitive: UInt32 = 0x00000040
+let Nt/Object/Open/If: UInt32 = 0x00000080
+let Nt/Object/Open/Link: UInt32 = 0x00000100
+let Nt/Object/Kernel/Handle: UInt32 = 0x00000200
+let Nt/Object/Force/Access/Check: UInt32 = 0x00000400
+
+let Nt/Wait/All: UInt32 = 0
+let Nt/Wait/Any: UInt32 = 1
+let Nt/Wait/Type/Notification: UInt32 = 0
+let Nt/Wait/Type/Synchronization: UInt32 = 1
+
+// File information classes (FILE_INFORMATION_CLASS).
+let Nt/File/Info/Directory: UInt32 = 1
+let Nt/File/Info/Full/Directory: UInt32 = 2
+let Nt/File/Info/Both/Directory: UInt32 = 3
+let Nt/File/Info/Basic: UInt32 = 4
+let Nt/File/Info/Standard: UInt32 = 5
+let Nt/File/Info/Internal: UInt32 = 6
+let Nt/File/Info/Ea: UInt32 = 7
+let Nt/File/Info/Access: UInt32 = 8
+let Nt/File/Info/Name: UInt32 = 9
+let Nt/File/Info/Rename: UInt32 = 10
+let Nt/File/Info/Link: UInt32 = 11
+let Nt/File/Info/Names: UInt32 = 12
+let Nt/File/Info/Disposition: UInt32 = 13
+let Nt/File/Info/Position: UInt32 = 14
+let Nt/File/Info/Full/Ea: UInt32 = 15
+let Nt/File/Info/Mode: UInt32 = 16
+let Nt/File/Info/Alignment: UInt32 = 17
+let Nt/File/Info/All: UInt32 = 18
+let Nt/File/Info/Allocation: UInt32 = 19
+let Nt/File/Info/End/Of/File: UInt32 = 20
+let Nt/File/Info/Alternate/Name: UInt32 = 21
+let Nt/File/Info/Stream: UInt32 = 22
+let Nt/File/Info/Pipe: UInt32 = 23
+let Nt/File/Info/Pipe/Local: UInt32 = 24
+let Nt/File/Info/Pipe/Remote: UInt32 = 25
+let Nt/File/Info/Completion: UInt32 = 30
+let Nt/File/Info/Move/Cluster: UInt32 = 31
+let Nt/File/Info/Quota: UInt32 = 32
+let Nt/File/Info/Reparse: UInt32 = 33
+let Nt/File/Info/Network/Open: UInt32 = 34
+let Nt/File/Info/Attribute/Tag: UInt32 = 35
+let Nt/File/Info/Tracking: UInt32 = 36
+let Nt/File/Info/Id/Both/Directory: UInt32 = 37
+let Nt/File/Info/Id/Full/Directory: UInt32 = 38
+let Nt/File/Info/Short/Name: UInt32 = 40
+let Nt/File/Info/Io/Status/Block/Range: UInt32 = 42
+let Nt/File/Info/Io/Priority/Hint: UInt32 = 43
+let Nt/File/Info/Hard/Link: UInt32 = 46
+let Nt/File/Info/Normalized/Name: UInt32 = 48
+let Nt/File/Info/Attribute/Cache: UInt32 = 52
+let Nt/File/Info/Standard/Link: UInt32 = 54
+let Nt/File/Info/Rename/Ex: UInt32 = 65
+let Nt/File/Info/Desired/Storage/Class: UInt32 = 67
+let Nt/File/Info/Stat: UInt32 = 68
+let Nt/File/Info/Case/Sensitive: UInt32 = 71
+let Nt/File/Info/Link/Ex: UInt32 = 72
+
+// Virtual memory.
+let Nt/Mem/Commit: UInt32 = 0x00001000
+let Nt/Mem/Reserve: UInt32 = 0x00002000
+let Nt/Mem/Decommit: UInt32 = 0x00004000
+let Nt/Mem/Release: UInt32 = 0x00008000
+let Nt/Mem/Free: UInt32 = 0x00010000
+let Nt/Mem/Private: UInt32 = 0x00020000
+let Nt/Mem/Mapped: UInt32 = 0x00040000
+let Nt/Mem/Reset: UInt32 = 0x00080000
+let Nt/Mem/Top/Down: UInt32 = 0x00100000
+let Nt/Mem/Write/Watch: UInt32 = 0x00200000
+let Nt/Mem/Large/Pages: UInt32 = 0x20000000
+let Nt/Mem/Physical: UInt32 = 0x00400000
+
+let Nt/Page/No/Access: UInt32 = 0x01
+let Nt/Page/Read/Only: UInt32 = 0x02
+let Nt/Page/Read/Write: UInt32 = 0x04
+let Nt/Page/Write/Copy: UInt32 = 0x08
+let Nt/Page/Execute: UInt32 = 0x10
+let Nt/Page/Execute/Read: UInt32 = 0x20
+let Nt/Page/Execute/Read/Write: UInt32 = 0x40
+let Nt/Page/Guard: UInt32 = 0x100
+let Nt/Page/No/Cache: UInt32 = 0x200
+let Nt/Page/Write/Combine: UInt32 = 0x400
+
+// Memory information classes.
+let Nt/Memory/Info/Basic: UInt32 = 0
+let Nt/Memory/Info/Working/Set: UInt32 = 1
+let Nt/Memory/Info/Mapped/File: UInt32 = 2
+let Nt/Memory/Info/Image: UInt32 = 3
+
+// Synchronization objects.
+let Nt/Event/Query/State: UInt32 = 0x0001
+let Nt/Event/Modify/State: UInt32 = 0x0002
+let Nt/Event/All/Access: UInt32 = 0x001F0003
+let Nt/Mutant/Query/State: UInt32 = 0x0001
+let Nt/Mutant/All/Access: UInt32 = 0x001F0001
+let Nt/Semaphore/Query/State: UInt32 = 0x0001
+let Nt/Semaphore/Modify/State: UInt32 = 0x0002
+let Nt/Semaphore/All/Access: UInt32 = 0x001F0003
+let Nt/Timer/Query/State: UInt32 = 0x0001
+let Nt/Timer/Modify/State: UInt32 = 0x0002
+let Nt/Timer/All/Access: UInt32 = 0x001F0003
+
+// Sections.
+let Nt/Section/Query: UInt32 = 0x0001
+let Nt/Section/Map/Write: UInt32 = 0x0002
+let Nt/Section/Map/Read: UInt32 = 0x0004
+let Nt/Section/Map/Execute: UInt32 = 0x0008
+let Nt/Section/Extend: UInt32 = 0x0010
+let Nt/Section/Map/Execute/Explicit: UInt32 = 0x0020
+let Nt/Section/All/Access: UInt32 = 0x000F001F
+
+// Processes and threads.
+let Nt/Process/Terminate: UInt32 = 0x0001
+let Nt/Process/Create/Thread: UInt32 = 0x0002
+let Nt/Process/Set/Session: UInt32 = 0x0004
+let Nt/Process/Vm/Operation: UInt32 = 0x0008
+let Nt/Process/Vm/Read: UInt32 = 0x0010
+let Nt/Process/Vm/Write: UInt32 = 0x0020
+let Nt/Process/Dup/Handle: UInt32 = 0x0040
+let Nt/Process/Create/Process: UInt32 = 0x0080
+let Nt/Process/Set/Quota: UInt32 = 0x0100
+let Nt/Process/Set/Info: UInt32 = 0x0200
+let Nt/Process/Query/Info: UInt32 = 0x0400
+let Nt/Process/Suspend/Resume: UInt32 = 0x0800
+let Nt/Process/Query/Limited: UInt32 = 0x1000
+let Nt/Process/Set/Limited: UInt32 = 0x2000
+let Nt/Process/All/Access: UInt32 = 0x001FFFFF
+
+let Nt/Thread/Terminate: UInt32 = 0x0001
+let Nt/Thread/Suspend/Resume: UInt32 = 0x0002
+let Nt/Thread/Alert: UInt32 = 0x0004
+let Nt/Thread/Get/Context: UInt32 = 0x0008
+let Nt/Thread/Set/Context: UInt32 = 0x0010
+let Nt/Thread/Set/Info: UInt32 = 0x0020
+let Nt/Thread/Query/Info: UInt32 = 0x0040
+let Nt/Thread/Set/Token: UInt32 = 0x0080
+let Nt/Thread/Impersonate: UInt32 = 0x0100
+let Nt/Thread/Direct/Impersonation: UInt32 = 0x0200
+let Nt/Thread/All/Access: UInt32 = 0x001FFFFF
+
+// Tokens.
+let Nt/Token/Assign/Primary: UInt32 = 0x0001
+let Nt/Token/Duplicate: UInt32 = 0x0002
+let Nt/Token/Impersonate: UInt32 = 0x0004
+let Nt/Token/Query: UInt32 = 0x0008
+let Nt/Token/Query/Source: UInt32 = 0x0010
+let Nt/Token/Adjust/Privileges: UInt32 = 0x0020
+let Nt/Token/Adjust/Groups: UInt32 = 0x0040
+let Nt/Token/Adjust/Default: UInt32 = 0x0080
+let Nt/Token/Adjust/Session: UInt32 = 0x0100
+let Nt/Token/Read: UInt32 = 0x00020008
+let Nt/Token/Write: UInt32 = 0x000200E0
+let Nt/Token/All/Access: UInt32 = 0x000F01FF
+
+let Nt/Process/Info/Basic: UInt32 = 0
+let Nt/Process/Info/Io/Counters: UInt32 = 2
+let Nt/Process/Info/Vm/Counters: UInt32 = 3
+let Nt/Process/Info/Times: UInt32 = 4
+let Nt/Process/Info/Priority: UInt32 = 22
+let Nt/Process/Info/Image/Name: UInt32 = 27
+let Nt/Process/Info/Command/Line: UInt32 = 60
+let Nt/Process/Info/Handle/Count: UInt32 = 20
+
+let Nt/Thread/Info/Basic: UInt32 = 0
+let Nt/Thread/Info/Times: UInt32 = 1
+let Nt/Thread/Info/Priority: UInt32 = 2
+let Nt/Thread/Info/Affinity: UInt32 = 4
+let Nt/Thread/Info/Impersonation/Token: UInt32 = 5
+let Nt/Thread/Info/Hide/From/Debugger: UInt32 = 17
+let Nt/Thread/Info/Win32/Start/Address: UInt32 = 9
+let Nt/Thread/Info/Is/Io/Pending: UInt32 = 16
+let Nt/Thread/Info/Ideal/Processor: UInt32 = 13
+
+let Nt/Token/Info/User: UInt32 = 1
+let Nt/Token/Info/Groups: UInt32 = 2
+let Nt/Token/Info/Privileges: UInt32 = 3
+let Nt/Token/Info/Owner: UInt32 = 4
+let Nt/Token/Info/Primary/Group: UInt32 = 5
+let Nt/Token/Info/Default/Dacl: UInt32 = 6
+let Nt/Token/Info/Source: UInt32 = 7
+let Nt/Token/Info/Type: UInt32 = 8
+let Nt/Token/Info/Statistics: UInt32 = 10
+let Nt/Token/Info/Session/Id: UInt32 = 12
+let Nt/Token/Info/Elevation/Type: UInt32 = 18
+let Nt/Token/Info/Elevation: UInt32 = 20
+let Nt/Token/Info/Integrity/Level: UInt32 = 25
+let Nt/Token/Info/Ui/Access: UInt32 = 26
+let Nt/Token/Info/Is/App/Container: UInt32 = 29
+
+// Registry.
+let Nt/Reg/Key/Query/Value: UInt32 = 0x0001
+let Nt/Reg/Key/Set/Value: UInt32 = 0x0002
+let Nt/Reg/Key/Create/Sub: UInt32 = 0x0004
+let Nt/Reg/Key/Enum/Sub: UInt32 = 0x0008
+let Nt/Reg/Key/Notify: UInt32 = 0x0010
+let Nt/Reg/Key/Create/Link: UInt32 = 0x0020
+let Nt/Reg/Key/Wow/64: UInt32 = 0x0100
+let Nt/Reg/Key/Wow/32: UInt32 = 0x0200
+let Nt/Reg/Key/Read: UInt32 = 0x00020019
+let Nt/Reg/Key/Write: UInt32 = 0x00020006
+let Nt/Reg/Key/All: UInt32 = 0x000F003F
+
+let Nt/Reg/Type/None: UInt32 = 0
+let Nt/Reg/Type/String: UInt32 = 1
+let Nt/Reg/Type/Expand/String: UInt32 = 2
+let Nt/Reg/Type/Binary: UInt32 = 3
+let Nt/Reg/Type/Dword: UInt32 = 4
+let Nt/Reg/Type/Dword/Big/Endian: UInt32 = 5
+let Nt/Reg/Type/Link: UInt32 = 6
+let Nt/Reg/Type/Multi/String: UInt32 = 7
+let Nt/Reg/Type/Resource/List: UInt32 = 8
+let Nt/Reg/Type/Full/Resource/Descriptor: UInt32 = 9
+let Nt/Reg/Type/Resource/Requirements: UInt32 = 10
+let Nt/Reg/Type/Qword: UInt32 = 11
+
+let Nt/Reg/Value/Basic: UInt32 = 0
+let Nt/Reg/Value/Full: UInt32 = 1
+let Nt/Reg/Value/Partial: UInt32 = 2
+let Nt/Reg/Key/Basic: UInt32 = 0
+let Nt/Reg/Key/Node: UInt32 = 1
+let Nt/Reg/Key/Full: UInt32 = 2
+
+// IO completion ports.
+let Nt/Iocp/All/Access: UInt32 = 0x001F0003
+let Nt/Iocp/Query/State: UInt32 = 0x0001
+let Nt/Iocp/Modify/State: UInt32 = 0x0002
+
+// Device I/O control codes used by the NT layer.
+let Nt/Io/Status/Block/Size: UInt32 = 16
+let Nt/Unicode/String/Size: UInt32 = 16
+let Nt/Object/Attributes/Size: UInt32 = 48
+
+// UTF-16 path helpers live in NT/Text; this is the maximum NT path in units.
+let Nt/Path/Max/Units: UInt64 = 32767
+
+func Nt/UnicodeString/set(target: ptr<Nt/UnicodeString>, buffer: ptr<UInt16>, units: UInt32) : Void {
+    target\length = (units * 2) as UInt16
+    target\maximum/length = (units * 2) as UInt16
+    target\pad = 0
+    target\buffer = buffer
+}
+
+func Nt/UnicodeString/clear(target: ptr<Nt/UnicodeString>) : Void {
+    target\length = 0
+    target\maximum/length = 0
+    target\pad = 0
+    target\buffer = nil
+}
+
+func Nt/ObjectAttributes/init(target: ptr<Nt/ObjectAttributes>, name: ptr<Nt/UnicodeString>, flags: UInt32, root/directory: UInt64) : Void {
+    target\length = 48
+    target\pad1 = 0
+    target\root/directory = cast<ptr<Void>>(root/directory)
+    target\object/name = name
+    target\attributes = flags
+    target\pad2 = 0
+    target\security/descriptor = nil
+    target\security/quality = nil
+}
+
+func Nt/IoStatusBlock/clear(target: ptr<Nt/IoStatusBlock>) : Void {
+    target\status = 0
+    target\pad = 0
+    target\information = 0
+}

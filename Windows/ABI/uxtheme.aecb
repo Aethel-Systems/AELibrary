@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: uxtheme.dll
+// `use "../ABI/uxtheme.aecb"` + @link(dll: \uxtheme, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\uxtheme
+[Dll/uxtheme]: [uxtheme.dll]

@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: kernel32.dll
+// `use "../ABI/kernel32.aecb"` + @link(dll: \kernel32, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\kernel32
+[Dll/kernel32]: [kernel32.dll]

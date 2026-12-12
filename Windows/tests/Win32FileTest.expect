@@ -1,0 +1,25 @@
+ok mkdir
+ok create
+ok write
+ok flush
+ok size
+ok handle information
+ok create new collision
+ok attributes
+ok attribute data
+ok read
+ok read at
+ok copy
+ok move
+ok delete
+ok find
+ok space
+ok drive type
+ok full path
+ok long path
+ok volume
+ok logical drives
+ok replace
+ok delete payload
+ok rmdir
+RESULT: PASS

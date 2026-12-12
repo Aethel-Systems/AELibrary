@@ -1,0 +1,428 @@
+// ---------------------------------------------------------------------------
+// NtFileTest - AELibrary NT file layer gate.
+//
+// Exercises create/open, the write/read roundtrip, explicit-offset transfers,
+// the current position and all three seek modes, end of file, asynchronous
+// transfers with an event, delete, rename (with and without replace), hard
+// links and delete-on-close.  Everything happens under one scratch directory
+// that the test creates and removes again.
+//
+// Paths are written with forward slashes: the RTL DOS converter normalises them
+// to backslashes exactly like the loader, which keeps the Aethelium string
+// literal free of C style backslash escapes.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Heap
+import CORE\NT\Runtime
+import CORE\NT\File
+import CORE\NT\Directory
+import CORE\NT\Info
+import CORE\NT\Sync
+
+func Test/Remove(path: ptr<UInt8>) : Void {
+    Nt/File/Delete(path)
+}
+
+func Test/Mkdir(path: ptr<UInt8>) : Bool {
+    var handle: UInt64 = 0
+    let status: UInt32 = Nt/Dir/Create(path, &handle)
+    if !Nt/Succeeded(status) {
+        return false
+    }
+    return Nt/File/Close(handle)
+}
+
+// Create `path` with `length` bytes of `value`.
+func Test/Make(path: ptr<UInt8>, value: UInt8, length: UInt64) : Bool {
+    var handle: UInt64 = 0
+    let opened: UInt32 = Nt/File/Create/Write(path, &handle)
+    if !Nt/Succeeded(opened) {
+        return false
+    }
+    var buffer: [64]UInt8
+    var i: UInt64 = 0
+    while i < length && i < 64 {
+        buffer[i] = value
+        i = i + 1
+    }
+    var written: UInt64 = 0
+    let status: UInt32 = Nt/File/Write(handle, &buffer[0], length as UInt32, nil, &written)
+    Nt/File/Flush(handle)
+    let closed: Bool = Nt/File/Close(handle)
+    if !Nt/Succeeded(status) {
+        return false
+    }
+    if written != length {
+        return false
+    }
+    return closed
+}
+
+// True when `path` holds exactly `length` bytes of `value`.
+func Test/Content(path: ptr<UInt8>, value: UInt8, length: UInt64) : Bool {
+    var buffer: [64]UInt8
+    var transferred: UInt64 = 0
+    let status: UInt32 = Nt/File/Read/All(path, &buffer[0], 64, &transferred)
+    if !Nt/Succeeded(status) {
+        return false
+    }
+    if transferred != length {
+        return false
+    }
+    var i: UInt64 = 0
+    while i < length {
+        if buffer[i] != value {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Create `path` with the byte sequence 48, 49, 50, ... ("01234567").
+func Test/Sequence(path: ptr<UInt8>, length: UInt64) : Bool {
+    var buffer: [64]UInt8
+    var i: UInt64 = 0
+    while i < length && i < 64 {
+        buffer[i] = (48 + i) as UInt8
+        i = i + 1
+    }
+    var transferred: UInt64 = 0
+    let status: UInt32 = Nt/File/Write/All(path, &buffer[0], length, &transferred)
+    if !Nt/Succeeded(status) {
+        return false
+    }
+    return transferred == length
+}
+
+@entry
+func app/start() : Int32 {
+    // Scratch state: drop anything a previous run left behind.
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/round.txt"))
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/offsets.txt"))
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/delete.txt"))
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/rename.txt"))
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/renamed.txt"))
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/link.txt"))
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/link2.txt"))
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/temporary.txt"))
+    Nt/Dir/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file"))
+    if !Test/Mkdir(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file")) {
+        print("nt-file: FAIL scratch directory")
+        return 1
+    }
+    print("nt-file: scratch directory")
+
+    // -----------------------------------------------------------------------
+    // Write / read roundtrip.
+    // -----------------------------------------------------------------------
+    if !Test/Make(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/round.txt"), 82, 8) {
+        print("nt-file: FAIL create/write round.txt")
+        return 2
+    }
+    if !Test/Content(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/round.txt"), 82, 8) {
+        print("nt-file: FAIL read round.txt")
+        return 3
+    }
+    print("nt-file: write+read roundtrip")
+
+    // -----------------------------------------------------------------------
+    // Explicit offsets, seek and position.
+    // -----------------------------------------------------------------------
+    if !Test/Sequence(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/offsets.txt"), 8) {
+        print("nt-file: FAIL write offsets.txt")
+        return 4
+    }
+    var handle: UInt64 = 0
+    var status: UInt32 = Nt/File/Open/Read(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/offsets.txt"), &handle)
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL open offsets.txt", status)
+        return 5
+    }
+    var piece: [4]UInt8
+    var got: UInt64 = 0
+    status = Nt/File/Read/At(handle, &piece[0], 2, 2, &got)
+    if !Nt/Succeeded(status) || got != 2 || piece[0] != 50 || piece[1] != 51 {
+        print("nt-file: FAIL read at offset", status, got)
+        Nt/File/Close(handle)
+        return 6
+    }
+    status = Nt/File/Read/At(handle, &piece[0], 2, 6, &got)
+    if !Nt/Succeeded(status) || got != 2 || piece[0] != 54 || piece[1] != 55 {
+        print("nt-file: FAIL read at tail", status, got)
+        Nt/File/Close(handle)
+        return 7
+    }
+    print("nt-file: explicit offsets")
+
+    status = Nt/File/Seek(handle, 4, Nt/File/Seek/Set)
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL seek set", status)
+        Nt/File/Close(handle)
+        return 8
+    }
+    status = Nt/File/Read(handle, &piece[0], 1, nil, &got)
+    if !Nt/Succeeded(status) || got != 1 || piece[0] != 52 {
+        print("nt-file: FAIL read at current position", status, got)
+        Nt/File/Close(handle)
+        return 9
+    }
+    var position: Int64 = 0
+    status = Nt/File/Position(handle, &position)
+    if !Nt/Succeeded(status) || position != 5 {
+        print("nt-file: FAIL position after read", status, position)
+        Nt/File/Close(handle)
+        return 10
+    }
+    status = Nt/File/Seek(handle, 0, Nt/File/Seek/End)
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL seek end", status)
+        Nt/File/Close(handle)
+        return 11
+    }
+    Nt/File/Position(handle, &position)
+    if position != 8 {
+        print("nt-file: FAIL position at end", position)
+        Nt/File/Close(handle)
+        return 12
+    }
+    status = Nt/File/Seek(handle, 0 - 2, Nt/File/Seek/End)
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL seek end relative", status)
+        Nt/File/Close(handle)
+        return 13
+    }
+    Nt/File/Position(handle, &position)
+    if position != 6 {
+        print("nt-file: FAIL position end relative", position)
+        Nt/File/Close(handle)
+        return 14
+    }
+    status = Nt/File/Seek(handle, 2, Nt/File/Seek/Current)
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL seek current", status)
+        Nt/File/Close(handle)
+        return 15
+    }
+    Nt/File/Position(handle, &position)
+    if position != 8 {
+        print("nt-file: FAIL position current", position)
+        Nt/File/Close(handle)
+        return 16
+    }
+    print("nt-file: seek set/current/end")
+
+    // -----------------------------------------------------------------------
+    // End of file.
+    // -----------------------------------------------------------------------
+    status = Nt/File/Seek(handle, 0, Nt/File/Seek/Set)
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL seek reset", status)
+        Nt/File/Close(handle)
+        return 17
+    }
+    status = Nt/File/Read/At(handle, &piece[0], 4, 8, &got)
+    if status != Nt/Status/End/Of/File {
+        print("nt-file: FAIL read past end returned", status)
+        Nt/File/Close(handle)
+        return 18
+    }
+    print("nt-file: end of file")
+    Nt/File/Close(handle)
+
+    // -----------------------------------------------------------------------
+    // Asynchronous write and read through an event.
+    // -----------------------------------------------------------------------
+    var event: UInt64 = 0
+    status = Nt/Sync/Event/Create(&event, nil, Nt/Wait/Type/Notification, false)
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL create event", status)
+        return 19
+    }
+    var async/file: UInt64 = 0
+    status = Nt/File/Open(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/offsets.txt"), 0x00100003, Nt/Share/All, Nt/Disposition/Open, Nt/File/Option/Non/Directory, &async/file)
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL open async", status)
+        Nt/Runtime/close(event)
+        return 20
+    }
+    var payload: [8]UInt8
+    var i: UInt64 = 0
+    while i < 8 {
+        payload[i] = 87 as UInt8
+        i = i + 1
+    }
+    var ios: Nt/IoStatusBlock
+    status = Nt/File/Write/Async(async/file, event, &payload[0], 8, 0, &ios)
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL async write issue", status)
+        Nt/File/Close(async/file)
+        Nt/Runtime/close(event)
+        return 21
+    }
+    if status == Nt/Status/Pending {
+        if Nt/Sync/Wait(event, 5000) != Nt/Status/Success {
+            print("nt-file: FAIL async write wait")
+            Nt/File/Close(async/file)
+            Nt/Runtime/close(event)
+            return 22
+        }
+    }
+    if Nt/File/Async/Status(&ios) != Nt/Status/Success || Nt/File/Async/Bytes(&ios) != 8 {
+        print("nt-file: FAIL async write result", Nt/File/Async/Status(&ios), Nt/File/Async/Bytes(&ios))
+        Nt/File/Close(async/file)
+        Nt/Runtime/close(event)
+        return 23
+    }
+    Nt/Sync/Event/Reset(event, nil)
+    var echoed: [8]UInt8
+    status = Nt/File/Read/Async(async/file, event, &echoed[0], 8, 0, &ios)
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL async read issue", status)
+        Nt/File/Close(async/file)
+        Nt/Runtime/close(event)
+        return 24
+    }
+    if status == Nt/Status/Pending {
+        if Nt/Sync/Wait(event, 5000) != Nt/Status/Success {
+            print("nt-file: FAIL async read wait")
+            Nt/File/Close(async/file)
+            Nt/Runtime/close(event)
+            return 25
+        }
+    }
+    if Nt/File/Async/Status(&ios) != Nt/Status/Success || Nt/File/Async/Bytes(&ios) != 8 {
+        print("nt-file: FAIL async read result", Nt/File/Async/Status(&ios), Nt/File/Async/Bytes(&ios))
+        Nt/File/Close(async/file)
+        Nt/Runtime/close(event)
+        return 26
+    }
+    i = 0
+    while i < 8 {
+        if echoed[i] != 87 {
+            print("nt-file: FAIL async read data", i)
+            Nt/File/Close(async/file)
+            Nt/Runtime/close(event)
+            return 27
+        }
+        i = i + 1
+    }
+    Nt/File/Close(async/file)
+    Nt/Runtime/close(event)
+    print("nt-file: asynchronous transfer")
+
+    // -----------------------------------------------------------------------
+    // Delete.
+    // -----------------------------------------------------------------------
+    if !Test/Make(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/delete.txt"), 68, 4) {
+        print("nt-file: FAIL create delete.txt")
+        return 28
+    }
+    status = Nt/File/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/delete.txt"))
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL delete", status)
+        return 29
+    }
+    if Nt/Info/Exists(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/delete.txt")) {
+        print("nt-file: FAIL deleted file still exists")
+        return 30
+    }
+    print("nt-file: delete")
+
+    // -----------------------------------------------------------------------
+    // Rename, with and without replace.
+    // -----------------------------------------------------------------------
+    if !Test/Make(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/rename.txt"), 79, 4) {
+        print("nt-file: FAIL create rename.txt")
+        return 31
+    }
+    if !Test/Make(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/renamed.txt"), 84, 4) {
+        print("nt-file: FAIL create renamed.txt")
+        return 32
+    }
+    status = Nt/File/Rename(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/rename.txt"), cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/renamed.txt"), false)
+    if status != Nt/Status/Object/Name/Collision {
+        print("nt-file: FAIL rename without replace returned", status)
+        return 33
+    }
+    status = Nt/File/Rename(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/rename.txt"), cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/renamed.txt"), true)
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL rename with replace", status)
+        return 34
+    }
+    if Nt/Info/Exists(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/rename.txt")) {
+        print("nt-file: FAIL rename source still exists")
+        return 35
+    }
+    if !Test/Content(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/renamed.txt"), 79, 4) {
+        print("nt-file: FAIL rename destination content")
+        return 36
+    }
+    print("nt-file: rename")
+
+    // -----------------------------------------------------------------------
+    // Hard link.
+    // -----------------------------------------------------------------------
+    if !Test/Make(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/link.txt"), 76, 6) {
+        print("nt-file: FAIL create link.txt")
+        return 37
+    }
+    status = Nt/File/Link(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/link.txt"), cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/link2.txt"))
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL link", status)
+        return 38
+    }
+    if !Test/Content(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/link2.txt"), 76, 6) {
+        print("nt-file: FAIL link content")
+        return 39
+    }
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/link.txt"))
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/link2.txt"))
+    print("nt-file: hard link")
+
+    // -----------------------------------------------------------------------
+    // Delete on close.
+    // -----------------------------------------------------------------------
+    var temporary: UInt64 = 0
+    status = Nt/File/Temporary(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/temporary.txt"), Nt/Access/File/Generic/Write, &temporary)
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL open temporary", status)
+        return 40
+    }
+    var four: [4]UInt8
+    four[0] = 68 as UInt8
+    four[1] = 69 as UInt8
+    four[2] = 70 as UInt8
+    four[3] = 71 as UInt8
+    status = Nt/File/Write(temporary, &four[0], 4, nil, &got)
+    if !Nt/Succeeded(status) || got != 4 {
+        print("nt-file: FAIL write temporary", status, got)
+        Nt/File/Close(temporary)
+        return 41
+    }
+    if !Nt/File/Close(temporary) {
+        print("nt-file: FAIL close temporary")
+        return 42
+    }
+    if Nt/Info/Exists(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/temporary.txt")) {
+        print("nt-file: FAIL temporary survived close")
+        return 43
+    }
+    print("nt-file: delete on close")
+
+    // -----------------------------------------------------------------------
+    // Cleanup: the directory must be empty before it can go.
+    // -----------------------------------------------------------------------
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/round.txt"))
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/offsets.txt"))
+    Test/Remove(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file/renamed.txt"))
+    status = Nt/Dir/Delete(cast<ptr<UInt8>>("C:/Users/jyld/aetheltest/nt-file"))
+    if !Nt/Succeeded(status) {
+        print("nt-file: FAIL remove scratch directory", status)
+        return 44
+    }
+    print("nt-file: cleanup")
+    print("nt-file: PASS")
+    return 0
+}

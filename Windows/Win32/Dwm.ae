@@ -1,0 +1,302 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Dwm - Desktop Window Manager + uxtheme for win64.
+//
+// DwmExtendFrameIntoClientArea turns the non-client frame into glass; the
+// attribute setters cover dark mode, rounded corners and the Mica/Acrylic
+// system backdrop that Aura uses.  DwmSetWindowAttribute is typed per value
+// size, so each convenience wrapper passes the documented width.
+//
+// Every call returns Bool and leaves the HRESULT in Win32/Dwm/last/status for
+// diagnostics.  uxtheme is included for themed drawing (OpenThemeData /
+// DrawThemeBackground) and for SetWindowTheme when an app wants native parts.
+//
+// MARGINS 16, DWM_BLURBEHIND 20.
+// ---------------------------------------------------------------------------
+
+use "../ABI/dwmapi.aecb"
+use "../ABI/uxtheme.aecb"
+
+let Win32/Dwm/ATTR/NCRENDERING/ENABLED: UInt32 = 1
+let Win32/Dwm/ATTR/NCRENDERING/POLICY: UInt32 = 2
+let Win32/Dwm/ATTR/TRANSITIONS/FORCEDISABLED: UInt32 = 3
+let Win32/Dwm/ATTR/ALLOW/NCPAINT: UInt32 = 4
+let Win32/Dwm/ATTR/CAPTION/BUTTON/BOUNDS: UInt32 = 5
+let Win32/Dwm/ATTR/NONCLIENT/RTL/LAYOUT: UInt32 = 6
+let Win32/Dwm/ATTR/FORCE/ICONIC/REPRESENTATION: UInt32 = 7
+let Win32/Dwm/ATTR/FLIP3D/POLICY: UInt32 = 8
+let Win32/Dwm/ATTR/EXTENDED/FRAME/BOUNDS: UInt32 = 9
+let Win32/Dwm/ATTR/HAS/ICONIC/BITMAP: UInt32 = 10
+let Win32/Dwm/ATTR/DISALLOW/PEEK: UInt32 = 11
+let Win32/Dwm/ATTR/EXCLUDED/FROM/PEEK: UInt32 = 12
+let Win32/Dwm/ATTR/CLOAK: UInt32 = 13
+let Win32/Dwm/ATTR/CLOAKED: UInt32 = 14
+let Win32/Dwm/ATTR/FREEZE/REPRESENTATION: UInt32 = 15
+let Win32/Dwm/ATTR/PASSIVE/UPDATE/MODE: UInt32 = 16
+let Win32/Dwm/ATTR/USE/HOST/BACKDROP/BRUSH: UInt32 = 17
+let Win32/Dwm/ATTR/USE/IMMERSIVE/DARK/MODE: UInt32 = 20
+let Win32/Dwm/ATTR/WINDOW/CORNER/PREFERENCE: UInt32 = 33
+let Win32/Dwm/ATTR/BORDER/COLOR: UInt32 = 34
+let Win32/Dwm/ATTR/CAPTION/COLOR: UInt32 = 35
+let Win32/Dwm/ATTR/TEXT/COLOR: UInt32 = 36
+let Win32/Dwm/ATTR/VISIBLE/FRAME/BORDER/THICKNESS: UInt32 = 37
+let Win32/Dwm/ATTR/SYSTEMBACKDROP/TYPE: UInt32 = 38
+
+let Win32/Dwm/NCRENDERING/USEWINDOWSTYLE: UInt32 = 0
+let Win32/Dwm/NCRENDERING/DISABLED: UInt32 = 1
+let Win32/Dwm/NCRENDERING/ENABLED: UInt32 = 2
+
+let Win32/Dwm/CORNER/DEFAULT: UInt32 = 0
+let Win32/Dwm/CORNER/DONOTROUND: UInt32 = 1
+let Win32/Dwm/CORNER/ROUND: UInt32 = 2
+let Win32/Dwm/CORNER/ROUND/SMALL: UInt32 = 3
+
+let Win32/Dwm/BACKDROP/AUTO: UInt32 = 0
+let Win32/Dwm/BACKDROP/NONE: UInt32 = 1
+let Win32/Dwm/BACKDROP/MAIN/WINDOW: UInt32 = 2
+let Win32/Dwm/BACKDROP/TRANSIENT/WINDOW: UInt32 = 3
+let Win32/Dwm/BACKDROP/TABBED/WINDOW: UInt32 = 4
+
+let Win32/Dwm/BB/ENABLE: UInt32 = 0x00000001
+let Win32/Dwm/BB/BLUR/REGION: UInt32 = 0x00000002
+let Win32/Dwm/BB/TRANSITION/ON/MAXIMIZED: UInt32 = 0x00000004
+
+let Win32/Dwm/COLOR/NONE: UInt32 = 0xFFFFFFFF
+
+var Win32/Dwm/status/value: Int32 = 0
+
+@packed
+struct Win32/Dwm/Margins {
+    left: Int32
+    right: Int32
+    top: Int32
+    bottom: Int32
+}
+
+@packed
+struct Win32/Dwm/Rect {
+    left: Int32
+    top: Int32
+    right: Int32
+    bottom: Int32
+}
+
+@packed
+struct Win32/Dwm/BlurBehind {
+    flags: UInt32
+    enable: Int32
+    region: UInt64
+    transition/on/maximized: Int32
+}
+
+@link(dll: "dwmapi", symbol: "DwmIsCompositionEnabled")
+extern func Win32/Dwm/IsCompositionEnabled(enabled: ptr<Int32>) : Int32
+
+@link(dll: "dwmapi", symbol: "DwmExtendFrameIntoClientArea")
+extern func Win32/Dwm/ExtendFrame(hwnd: UInt64, margins: ptr<Win32/Dwm/Margins>) : Int32
+
+@link(dll: "dwmapi", symbol: "DwmSetWindowAttribute")
+extern func Win32/Dwm/SetWindowAttribute(hwnd: UInt64, attribute: UInt32,
+                                         value: ptr<Void>, size: UInt32) : Int32
+
+@link(dll: "dwmapi", symbol: "DwmGetWindowAttribute")
+extern func Win32/Dwm/GetWindowAttribute(hwnd: UInt64, attribute: UInt32,
+                                         value: ptr<Void>, size: UInt32) : Int32
+
+@link(dll: "dwmapi", symbol: "DwmEnableBlurBehindWindow")
+extern func Win32/Dwm/EnableBlurBehind(hwnd: UInt64, blur: ptr<Win32/Dwm/BlurBehind>) : Int32
+
+@link(dll: "dwmapi", symbol: "DwmFlush")
+extern func Win32/Dwm/FlushRaw() : Int32
+
+@link(dll: "dwmapi", symbol: "DwmGetColorizationColor")
+extern func Win32/Dwm/GetColorizationColorRaw(color: ptr<UInt32>, opaque: ptr<Int32>) : Int32
+
+@link(dll: "uxtheme", symbol: "IsThemeActive")
+extern func Win32/Dwm/IsThemeActiveRaw() : Int32
+
+@link(dll: "uxtheme", symbol: "SetWindowTheme")
+extern func Win32/Dwm/SetWindowThemeRaw(hwnd: UInt64, app: ptr<UInt16>,
+                                        id/list: ptr<UInt16>) : Int32
+
+@link(dll: "uxtheme", symbol: "OpenThemeData")
+extern func Win32/Dwm/OpenThemeDataRaw(hwnd: UInt64, class/list: ptr<UInt16>) : UInt64
+
+@link(dll: "uxtheme", symbol: "CloseThemeData")
+extern func Win32/Dwm/CloseThemeDataRaw(theme: UInt64) : Int32
+
+@link(dll: "uxtheme", symbol: "DrawThemeBackground")
+extern func Win32/Dwm/DrawThemeBackgroundRaw(theme: UInt64, dc: UInt64, part: Int32,
+                                             state: Int32, rect: ptr<Win32/Dwm/Rect>,
+                                             clip: ptr<Win32/Dwm/Rect>) : Int32
+
+func Win32/Dwm/last/status() : Int32 {
+    return Win32/Dwm/status/value
+}
+
+func Win32/Dwm/margins/set(margins: ptr<Win32/Dwm/Margins>, left: Int32, right: Int32,
+                           top: Int32, bottom: Int32) : Void {
+    margins\left = left
+    margins\right = right
+    margins\top = top
+    margins\bottom = bottom
+}
+
+func Win32/Dwm/margins/glass(margins: ptr<Win32/Dwm/Margins>) : Void {
+    margins\left = -1
+    margins\right = -1
+    margins\top = -1
+    margins\bottom = -1
+}
+
+func Win32/Dwm/margins/none(margins: ptr<Win32/Dwm/Margins>) : Void {
+    margins\left = 0
+    margins\right = 0
+    margins\top = 0
+    margins\bottom = 0
+}
+
+func Win32/Dwm/composition/enabled() : Bool {
+    var enabled: Int32 = 0
+    let status: Int32 = Win32/Dwm/IsCompositionEnabled(&enabled)
+    Win32/Dwm/status/value = status
+    return status == 0 && enabled != 0
+}
+
+func Win32/Dwm/extend/frame(hwnd: UInt64, margins: ptr<Win32/Dwm/Margins>) : Bool {
+    let status: Int32 = Win32/Dwm/ExtendFrame(hwnd, margins)
+    Win32/Dwm/status/value = status
+    return status == 0
+}
+
+// The whole client area becomes glass, which is how Aura enables Mica.
+func Win32/Dwm/glass/frame(hwnd: UInt64) : Bool {
+    var margins: Win32/Dwm/Margins
+    Win32/Dwm/margins/glass(&margins)
+    return Win32/Dwm/extend/frame(hwnd, &margins)
+}
+
+func Win32/Dwm/attribute/set(hwnd: UInt64, attribute: UInt32, value: ptr<Void>,
+                             size: UInt32) : Bool {
+    let status: Int32 = Win32/Dwm/SetWindowAttribute(hwnd, attribute, value, size)
+    Win32/Dwm/status/value = status
+    return status == 0
+}
+
+func Win32/Dwm/attribute/get(hwnd: UInt64, attribute: UInt32, value: ptr<Void>,
+                             size: UInt32) : Bool {
+    let status: Int32 = Win32/Dwm/GetWindowAttribute(hwnd, attribute, value, size)
+    Win32/Dwm/status/value = status
+    return status == 0
+}
+
+func Win32/Dwm/attribute/set/u32(hwnd: UInt64, attribute: UInt32, value: UInt32) : Bool {
+    var payload: UInt32 = value
+    return Win32/Dwm/attribute/set(hwnd, attribute, cast<ptr<Void>>(&payload), 4)
+}
+
+func Win32/Dwm/attribute/get/u32(hwnd: UInt64, attribute: UInt32, value: ptr<UInt32>) : Bool {
+    return Win32/Dwm/attribute/get(hwnd, attribute, cast<ptr<Void>>(value), 4)
+}
+
+func Win32/Dwm/attribute/set/rect(hwnd: UInt64, attribute: UInt32,
+                                  left: Int32, top: Int32, right: Int32, bottom: Int32) : Bool {
+    var payload: Win32/Dwm/Margins
+    payload\left = left
+    payload\right = right
+    payload\top = top
+    payload\bottom = bottom
+    return Win32/Dwm/attribute/set(hwnd, attribute, cast<ptr<Void>>(&payload), 16)
+}
+
+func Win32/Dwm/dark/mode(hwnd: UInt64, enabled: Bool) : Bool {
+    var value: UInt32 = 0
+    if enabled {
+        value = 1
+    }
+    return Win32/Dwm/attribute/set/u32(hwnd, Win32/Dwm/ATTR/USE/IMMERSIVE/DARK/MODE, value)
+}
+
+func Win32/Dwm/corner(hwnd: UInt64, preference: UInt32) : Bool {
+    return Win32/Dwm/attribute/set/u32(hwnd, Win32/Dwm/ATTR/WINDOW/CORNER/PREFERENCE,
+                                       preference)
+}
+
+func Win32/Dwm/backdrop(hwnd: UInt64, kind: UInt32) : Bool {
+    return Win32/Dwm/attribute/set/u32(hwnd, Win32/Dwm/ATTR/SYSTEMBACKDROP/TYPE, kind)
+}
+
+func Win32/Dwm/border/color(hwnd: UInt64, color: UInt32) : Bool {
+    return Win32/Dwm/attribute/set/u32(hwnd, Win32/Dwm/ATTR/BORDER/COLOR, color)
+}
+
+func Win32/Dwm/caption/color(hwnd: UInt64, color: UInt32) : Bool {
+    return Win32/Dwm/attribute/set/u32(hwnd, Win32/Dwm/ATTR/CAPTION/COLOR, color)
+}
+
+func Win32/Dwm/text/color(hwnd: UInt64, color: UInt32) : Bool {
+    return Win32/Dwm/attribute/set/u32(hwnd, Win32/Dwm/ATTR/TEXT/COLOR, color)
+}
+
+func Win32/Dwm/blur/behind(hwnd: UInt64, enable: Bool, region: UInt64) : Bool {
+    var blur: Win32/Dwm/BlurBehind
+    blur\flags = Win32/Dwm/BB/ENABLE
+    blur\enable = 0
+    if enable {
+        blur\enable = 1
+    }
+    if region != 0 {
+        blur\flags = blur\flags | Win32/Dwm/BB/BLUR/REGION
+    }
+    blur\region = region
+    blur\transition/on/maximized = 0
+    let status: Int32 = Win32/Dwm/EnableBlurBehind(hwnd, &blur)
+    Win32/Dwm/status/value = status
+    return status == 0
+}
+
+func Win32/Dwm/flush() : Bool {
+    let status: Int32 = Win32/Dwm/FlushRaw()
+    Win32/Dwm/status/value = status
+    return status == 0
+}
+
+func Win32/Dwm/colorization(color: ptr<UInt32>, opaque: ptr<Int32>) : Bool {
+    let status: Int32 = Win32/Dwm/GetColorizationColorRaw(color, opaque)
+    Win32/Dwm/status/value = status
+    return status == 0
+}
+
+// ---------------------------------------------------------------------------
+// uxtheme.
+// ---------------------------------------------------------------------------
+
+func Win32/Dwm/theme/active() : Bool {
+    return Win32/Dwm/IsThemeActiveRaw() != 0
+}
+
+func Win32/Dwm/theme/set(hwnd: UInt64, app: ptr<UInt16>, id/list: ptr<UInt16>) : Bool {
+    let status: Int32 = Win32/Dwm/SetWindowThemeRaw(hwnd, app, id/list)
+    Win32/Dwm/status/value = status
+    return status == 0
+}
+
+func Win32/Dwm/theme/open(hwnd: UInt64, class/list: ptr<UInt16>) : UInt64 {
+    return Win32/Dwm/OpenThemeDataRaw(hwnd, class/list)
+}
+
+func Win32/Dwm/theme/close(theme: UInt64) : Bool {
+    if theme == 0 {
+        return true
+    }
+    let status: Int32 = Win32/Dwm/CloseThemeDataRaw(theme)
+    Win32/Dwm/status/value = status
+    return status == 0
+}
+
+func Win32/Dwm/theme/draw(theme: UInt64, dc: UInt64, part: Int32, state: Int32,
+                          rect: ptr<Win32/Dwm/Rect>,
+                          clip: ptr<Win32/Dwm/Rect>) : Bool {
+    let status: Int32 = Win32/Dwm/DrawThemeBackgroundRaw(theme, dc, part, state, rect, clip)
+    Win32/Dwm/status/value = status
+    return status == 0
+}

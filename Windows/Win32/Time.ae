@@ -1,0 +1,439 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/Win32/Time - Win32 clocks, calendars and timers.
+//
+// Owner split: Base owns the monotonic tick counter (GetTickCount64) and
+// GetSystemTimeAsFileTime because they are the primitives the rest of the base
+// layer needs; Time owns the calendar/time-zone surface and imports Base for
+// those two.  No import is declared twice in the layer.
+//
+// Time is expressed in three representations, all converted explicitly:
+//   * Win32/Time/SystemTime  - UTC or local calendar fields (16 bytes)
+//   * Int64                  - FILETIME in 100 ns ticks since 1601-01-01
+//                              (Win32/Time/FileTime mirrors it as two DWORDs)
+//   * Int64 seconds          - Unix epoch, via Win32/Time/unix/seconds
+//
+// Structures:
+//   Win32/Time/SystemTime           <-> SYSTEMTIME            (16 bytes)
+//   Win32/Time/FileTime             <-> FILETIME              (8 bytes)
+//   Win32/Time/TimeZoneInformation  <-> TIME_ZONE_INFORMATION (172 bytes)
+//   Win32/Time/LargeInteger         <-> LARGE_INTEGER         (8 bytes)
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\Win32\Base
+
+use "../ABI/kernel32.aecb"
+use "../ABI/winmm.aecb"
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+// Seconds from the FILETIME epoch (1601-01-01) to the Unix epoch (1970-01-01).
+let Win32/Time/Unix/Epoch/Seconds: Int64 = 11644473600
+let Win32/Time/Ticks/Per/Second: Int64 = 10000000
+
+let Win32/Time/Zone/Id/Unknown: UInt32 = 0
+let Win32/Time/Zone/Id/Standard: UInt32 = 1
+let Win32/Time/Zone/Id/Daylight: UInt32 = 2
+let Win32/Time/Zone/Id/Invalid: UInt32 = 0xFFFFFFFF
+
+let Win32/Time/Error/Success: UInt32 = 0
+let Win32/Time/Timer/No/Error: UInt32 = 0
+
+// ---------------------------------------------------------------------------
+// Structures
+// ---------------------------------------------------------------------------
+
+@packed
+struct Win32/Time/SystemTime {
+    year: UInt16
+    month: UInt16
+    day/of/week: UInt16
+    day: UInt16
+    hour: UInt16
+    minute: UInt16
+    second: UInt16
+    milliseconds: UInt16
+}
+
+@packed
+struct Win32/Time/FileTime {
+    low: UInt32
+    high: UInt32
+}
+
+@packed
+struct Win32/Time/TimeZoneInformation {
+    bias: Int32
+    standard/name: [32]UInt16
+    standard/date: Win32/Time/SystemTime
+    standard/bias: Int32
+    daylight/name: [32]UInt16
+    daylight/date: Win32/Time/SystemTime
+    daylight/bias: Int32
+}
+
+@packed
+struct Win32/Time/LargeInteger {
+    quad: Int64
+}
+
+func Win32/Time/SystemTime/size() : UInt64 {
+    return 16
+}
+
+func Win32/Time/FileTime/size() : UInt64 {
+    return 8
+}
+
+func Win32/Time/TimeZoneInformation/size() : UInt64 {
+    return 172
+}
+
+// ---------------------------------------------------------------------------
+// Structure helpers.
+// ---------------------------------------------------------------------------
+
+func Win32/Time/SystemTime/clear(target: ptr<Win32/Time/SystemTime>) : Void {
+    if target == nil {
+        return
+    }
+    target\year = 0
+    target\month = 0
+    target\day/of/week = 0
+    target\day = 0
+    target\hour = 0
+    target\minute = 0
+    target\second = 0
+    target\milliseconds = 0
+}
+
+// Fill a SYSTEMTIME from loose integers (the field order above).
+func Win32/Time/SystemTime/set(target: ptr<Win32/Time/SystemTime>, year: UInt16, month: UInt16, day: UInt16, hour: UInt16, minute: UInt16, second: UInt16, milliseconds: UInt16) : Void {
+    if target == nil {
+        return
+    }
+    target\year = year
+    target\month = month
+    target\day/of/week = 0
+    target\day = day
+    target\hour = hour
+    target\minute = minute
+    target\second = second
+    target\milliseconds = milliseconds
+}
+
+func Win32/Time/SystemTime/valid(target: ptr<Win32/Time/SystemTime>) : Bool {
+    if target == nil {
+        return false
+    }
+    return target\year >= 1601 && target\month >= 1 && target\month <= 12 && target\day >= 1 && target\day <= 31 && target\hour <= 23 && target\minute <= 59 && target\second <= 60
+}
+
+func Win32/Time/FileTime/to/ticks(target: ptr<Win32/Time/FileTime>) : Int64 {
+    if target == nil {
+        return 0
+    }
+    return ((target\high as Int64) << 32) | (target\low as Int64)
+}
+
+func Win32/Time/FileTime/from/ticks(target: ptr<Win32/Time/FileTime>, ticks: Int64) : Void {
+    if target == nil {
+        return
+    }
+    let bits: UInt64 = ticks as UInt64
+    target\low = (bits & 0xFFFFFFFF) as UInt32
+    target\high = (bits >> 32) as UInt32
+}
+
+// ---------------------------------------------------------------------------
+// kernel32 externs (real PE IAT imports).
+// ---------------------------------------------------------------------------
+
+@link(dll: \kernel32, symbol: "GetSystemTime")
+extern func Win32/Time/GetSystemTime(target: ptr<Win32/Time/SystemTime>) : Void
+
+@link(dll: \kernel32, symbol: "GetLocalTime")
+extern func Win32/Time/GetLocalTime(target: ptr<Win32/Time/SystemTime>) : Void
+
+@link(dll: \kernel32, symbol: "SetSystemTime")
+extern func Win32/Time/SetSystemTime(target: ptr<Win32/Time/SystemTime>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetSystemTimePreciseAsFileTime")
+extern func Win32/Time/GetSystemTimePreciseAsFileTime(target: ptr<Int64>) : Void
+
+@link(dll: \kernel32, symbol: "SystemTimeToFileTime")
+extern func Win32/Time/SystemTimeToFileTime(target: ptr<Win32/Time/SystemTime>, value: ptr<Int64>) : UInt32
+
+@link(dll: \kernel32, symbol: "FileTimeToSystemTime")
+extern func Win32/Time/FileTimeToSystemTime(value: ptr<Int64>, target: ptr<Win32/Time/SystemTime>) : UInt32
+
+@link(dll: \kernel32, symbol: "FileTimeToLocalFileTime")
+extern func Win32/Time/FileTimeToLocalFileTime(value: ptr<Int64>, local: ptr<Int64>) : UInt32
+
+@link(dll: \kernel32, symbol: "LocalFileTimeToFileTime")
+extern func Win32/Time/LocalFileTimeToFileTime(local: ptr<Int64>, value: ptr<Int64>) : UInt32
+
+@link(dll: \kernel32, symbol: "GetTimeZoneInformation")
+extern func Win32/Time/GetTimeZoneInformation(info: ptr<Win32/Time/TimeZoneInformation>) : UInt32
+
+@link(dll: \kernel32, symbol: "QueryPerformanceCounter")
+extern func Win32/Time/QueryPerformanceCounter(counter: ptr<Int64>) : UInt32
+
+@link(dll: \kernel32, symbol: "QueryPerformanceFrequency")
+extern func Win32/Time/QueryPerformanceFrequency(frequency: ptr<Int64>) : UInt32
+
+@link(dll: \winmm, symbol: "timeBeginPeriod")
+extern func Win32/Time/timeBeginPeriod(period: UInt32) : UInt32
+
+@link(dll: \winmm, symbol: "timeEndPeriod")
+extern func Win32/Time/timeEndPeriod(period: UInt32) : UInt32
+
+// ---------------------------------------------------------------------------
+// Clocks.
+// ---------------------------------------------------------------------------
+
+func Win32/Time/system/time(target: ptr<Win32/Time/SystemTime>) : Bool {
+    if target == nil {
+        return false
+    }
+    Win32/Time/SystemTime/clear(target)
+    Win32/Time/GetSystemTime(target)
+    return Win32/Time/SystemTime/valid(target)
+}
+
+func Win32/Time/local/time(target: ptr<Win32/Time/SystemTime>) : Bool {
+    if target == nil {
+        return false
+    }
+    Win32/Time/SystemTime/clear(target)
+    Win32/Time/GetLocalTime(target)
+    return Win32/Time/SystemTime/valid(target)
+}
+
+// SetSystemTime needs SeSystemtimePrivilege; the wrapper is provided for
+// completeness and is not exercised by the test suite.
+func Win32/Time/set/system/time(target: ptr<Win32/Time/SystemTime>) : Bool {
+    if target == nil || !Win32/Time/SystemTime/valid(target) {
+        return false
+    }
+    return Win32/Time/SetSystemTime(target) != 0
+}
+
+// FILETIME of "now" in 100 ns ticks since 1601 (Base owns the import).
+func Win32/Time/file/time() : Int64 {
+    return Win32/Base/system/time/as/file/time()
+}
+
+func Win32/Time/precise/file/time() : Int64 {
+    var now: Int64 = 0
+    Win32/Time/GetSystemTimePreciseAsFileTime(&now)
+    return now
+}
+
+func Win32/Time/file/time/to/system(value: Int64, target: ptr<Win32/Time/SystemTime>) : Bool {
+    if target == nil {
+        return false
+    }
+    var ticks: Int64 = value
+    Win32/Time/SystemTime/clear(target)
+    return Win32/Time/FileTimeToSystemTime(&ticks, target) != 0
+}
+
+func Win32/Time/system/time/to/file(target: ptr<Win32/Time/SystemTime>, value: ptr<Int64>) : Bool {
+    if target == nil || value == nil {
+        return false
+    }
+    value[0] = 0
+    return Win32/Time/SystemTimeToFileTime(target, value) != 0
+}
+
+func Win32/Time/file/time/to/local(value: Int64, local: ptr<Int64>) : Bool {
+    if local == nil {
+        return false
+    }
+    var ticks: Int64 = value
+    local[0] = 0
+    return Win32/Time/FileTimeToLocalFileTime(&ticks, local) != 0
+}
+
+func Win32/Time/local/file/time/to/file(local: Int64, value: ptr<Int64>) : Bool {
+    if value == nil {
+        return false
+    }
+    var ticks: Int64 = local
+    value[0] = 0
+    return Win32/Time/LocalFileTimeToFileTime(&ticks, value) != 0
+}
+
+func Win32/Time/zone/information(info: ptr<Win32/Time/TimeZoneInformation>) : UInt32 {
+    if info == nil {
+        return Win32/Time/Zone/Id/Invalid
+    }
+    return Win32/Time/GetTimeZoneInformation(info)
+}
+
+// ---------------------------------------------------------------------------
+// Performance counters and timer resolution.
+// ---------------------------------------------------------------------------
+
+func Win32/Time/performance/counter(counter: ptr<Int64>) : Bool {
+    if counter == nil {
+        return false
+    }
+    counter[0] = 0
+    return Win32/Time/QueryPerformanceCounter(counter) != 0
+}
+
+func Win32/Time/performance/frequency(frequency: ptr<Int64>) : Bool {
+    if frequency == nil {
+        return false
+    }
+    frequency[0] = 0
+    return Win32/Time/QueryPerformanceFrequency(frequency) != 0
+}
+
+func Win32/Time/period/begin(milliseconds: UInt32) : Bool {
+    if milliseconds == 0 {
+        return false
+    }
+    return Win32/Time/timeBeginPeriod(milliseconds) == Win32/Time/Timer/No/Error
+}
+
+func Win32/Time/period/end(milliseconds: UInt32) : Bool {
+    if milliseconds == 0 {
+        return false
+    }
+    return Win32/Time/timeEndPeriod(milliseconds) == Win32/Time/Timer/No/Error
+}
+
+// ---------------------------------------------------------------------------
+// Unix epoch helpers.
+// ---------------------------------------------------------------------------
+
+func Win32/Time/filetime/from/unix(seconds: Int64) : Int64 {
+    return (seconds + Win32/Time/Unix/Epoch/Seconds) * Win32/Time/Ticks/Per/Second
+}
+
+func Win32/Time/unix/from/filetime(ticks: Int64) : Int64 {
+    let seconds: Int64 = ticks ÷ Win32/Time/Ticks/Per/Second
+    return seconds - Win32/Time/Unix/Epoch/Seconds
+}
+
+func Win32/Time/unix/seconds() : Int64 {
+    return Win32/Time/unix/from/filetime(Win32/Time/file/time())
+}
+
+func Win32/Time/unix/seconds/precise() : Int64 {
+    return Win32/Time/unix/from/filetime(Win32/Time/precise/file/time())
+}
+
+// ---------------------------------------------------------------------------
+// ISO 8601 formatting.
+// ---------------------------------------------------------------------------
+
+func Win32/Time/append/char(buffer: ptr<UInt8>, capacity: UInt64, position: ptr<UInt64>, value: UInt8) : Bool {
+    if position[0] + 2 > capacity {
+        return false
+    }
+    buffer[position[0]] = value
+    position[0] = position[0] + 1
+    buffer[position[0]] = 0
+    return true
+}
+
+// Append a zero-padded decimal with at least `width` digits.
+func Win32/Time/append/padded(buffer: ptr<UInt8>, capacity: UInt64, position: ptr<UInt64>, value: UInt64, width: UInt64) : Bool {
+    var digits: [24]UInt8
+    var count: UInt64 = 0
+    var work: UInt64 = value
+    while work > 0 {
+        digits[count] = (48 + (work % 10)) as UInt8
+        work = work ÷ 10
+        count = count + 1
+    }
+    if count == 0 {
+        digits[0] = 48
+        count = 1
+    }
+    if position[0] + count + 1 > capacity {
+        return false
+    }
+    var padding: UInt64 = 0
+    if count < width {
+        padding = width - count
+    }
+    var i: UInt64 = 0
+    while i < padding {
+        buffer[position[0] + i] = 48
+        i = i + 1
+    }
+    var j: UInt64 = 0
+    while j < count {
+        buffer[position[0] + padding + j] = digits[count - 1 - j]
+        j = j + 1
+    }
+    position[0] = position[0] + padding + count
+    buffer[position[0]] = 0
+    return true
+}
+
+// Format a SYSTEMTIME as `YYYY-MM-DDTHH:MM:SSZ` (UTC, no fractional seconds).
+// Returns the byte count (20 on success) or 0 when the buffer is too small.
+func Win32/Time/format/iso8601(fields: ptr<Win32/Time/SystemTime>, buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    if fields == nil || buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    if !Win32/Time/SystemTime/valid(fields) {
+        return 0
+    }
+    var position: UInt64 = 0
+    if !Win32/Time/append/padded(buffer, capacity, &position, fields\year as UInt64, 4) {
+        return 0
+    }
+    if !Win32/Time/append/char(buffer, capacity, &position, 45) {
+        return 0
+    }
+    if !Win32/Time/append/padded(buffer, capacity, &position, fields\month as UInt64, 2) {
+        return 0
+    }
+    if !Win32/Time/append/char(buffer, capacity, &position, 45) {
+        return 0
+    }
+    if !Win32/Time/append/padded(buffer, capacity, &position, fields\day as UInt64, 2) {
+        return 0
+    }
+    if !Win32/Time/append/char(buffer, capacity, &position, 84) {
+        return 0
+    }
+    if !Win32/Time/append/padded(buffer, capacity, &position, fields\hour as UInt64, 2) {
+        return 0
+    }
+    if !Win32/Time/append/char(buffer, capacity, &position, 58) {
+        return 0
+    }
+    if !Win32/Time/append/padded(buffer, capacity, &position, fields\minute as UInt64, 2) {
+        return 0
+    }
+    if !Win32/Time/append/char(buffer, capacity, &position, 58) {
+        return 0
+    }
+    if !Win32/Time/append/padded(buffer, capacity, &position, fields\second as UInt64, 2) {
+        return 0
+    }
+    if !Win32/Time/append/char(buffer, capacity, &position, 90) {
+        return 0
+    }
+    return position
+}
+
+// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
+func Win32/Time/iso8601(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    var now: Win32/Time/SystemTime
+    if !Win32/Time/system/time(&now) {
+        return 0
+    }
+    return Win32/Time/format/iso8601(&now, buffer, capacity)
+}

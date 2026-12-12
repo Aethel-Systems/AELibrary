@@ -1,0 +1,711 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/NT/Registry - the native configuration manager surface.
+//
+// Keys are opened by NT object path (`\Registry\Machine\Software\...`,
+// `\Registry\User\<SID>\...`) or relative to a parent key handle.  Nothing here
+// goes through Advapi32: NtOpenKey/NtCreateKey/NtSetValueKey/... are the same
+// calls RegOpenKeyEx is built from, with two important differences that this
+// module makes explicit:
+//
+//   * the value information class numbers are the *native* ones
+//     (KeyValuePartialInformation = 2, KeyValueFullInformation = 1), which are
+//     the reverse of one of the "friendly" tables floating around;
+//   * an NTSTATUS of STATUS_BUFFER_OVERFLOW (0x80000005) is a *success*: it
+//     means "the buffer was too small, the required size is in ResultLength".
+//
+// Every helper therefore returns the raw NTSTATUS and never claims success
+// after a failed syscall.  All keys are closed with Nt/Runtime/close
+// (Nt/Reg/close); a key handle owns nothing else, so closing it is enough.
+//
+// String helpers exchange UTF-8 text with the caller and UTF-16 (REG_SZ) with
+// the registry; binary helpers move bytes verbatim.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+
+use "../ABI/ntdll.aecb"
+
+// STATUS_NO_MORE_ENTRIES: the end of an enumeration.  (NT/Types declares
+// STATUS_NO_MORE_FILES, which is the *directory* enumeration status and not the
+// same value.)
+let Nt/Reg/Status/No/More/Entries: UInt32 = 0x8000001A
+
+// KEY_VALUE_INFORMATION_CLASS (native numbering).
+let Nt/Reg/Info/Value/Basic: UInt32 = 0
+let Nt/Reg/Info/Value/Full: UInt32 = 1
+let Nt/Reg/Info/Value/Partial: UInt32 = 2
+let Nt/Reg/Info/Value/Full/Align: UInt32 = 3
+let Nt/Reg/Info/Value/Partial/Align: UInt32 = 4
+
+// KEY_INFORMATION_CLASS (native numbering).
+let Nt/Reg/Info/Key/Basic: UInt32 = 0
+let Nt/Reg/Info/Key/Node: UInt32 = 1
+let Nt/Reg/Info/Key/Full: UInt32 = 2
+
+// Create options.
+let Nt/Reg/Option/Volatile: UInt32 = 0x00000001
+let Nt/Reg/Option/Non/Volatile: UInt32 = 0x00000000
+
+// Notify filters.
+let Nt/Reg/Notify/Name: UInt32 = 0x00000001
+let Nt/Reg/Notify/Attributes: UInt32 = 0x00000002
+let Nt/Reg/Notify/Last/Set: UInt32 = 0x00000004
+let Nt/Reg/Notify/Security: UInt32 = 0x00000008
+
+// Size of the widest value this module exchanges with one call.
+let Nt/Reg/Value/Max: UInt64 = 1024
+
+// KEY_BASIC_INFORMATION.  Name is at offset 16.
+struct Nt/Reg/KeyBasic {
+    last/write/time: Int64
+    title/index: UInt32
+    name/length: UInt32
+    name: [512]UInt16
+}
+
+// KEY_FULL_INFORMATION, prefix only (the class name follows at offset 44).
+struct Nt/Reg/KeyFull {
+    last/write/time: Int64
+    title/index: UInt32
+    class/offset: UInt32
+    class/length: UInt32
+    sub/keys: UInt32
+    maximum/name/length: UInt32
+    maximum/class/length: UInt32
+    values: UInt32
+    maximum/value/name/length: UInt32
+    maximum/value/data/length: UInt32
+}
+
+// KEY_VALUE_BASIC_INFORMATION.  Name is at offset 12.
+struct Nt/Reg/ValueBasic {
+    title/index: UInt32
+    kind: UInt32
+    name/length: UInt32
+    name: [512]UInt16
+}
+
+// KEY_VALUE_PARTIAL_INFORMATION.  Data is at offset 12.
+struct Nt/Reg/ValuePartial {
+    title/index: UInt32
+    kind: UInt32
+    data/length: UInt32
+    data: [1024]UInt8
+}
+
+// KEY_VALUE_FULL_INFORMATION.  Name is at offset 20, the data follows the name
+// at DataOffset (which is why this struct is only used for name+type).
+struct Nt/Reg/ValueFull {
+    title/index: UInt32
+    kind: UInt32
+    data/offset: UInt32
+    data/length: UInt32
+    name/length: UInt32
+    name: [512]UInt16
+}
+
+@link(dll: \ntdll, symbol: "NtOpenKey")
+extern func Nt/Reg/ex/Open(key/out: ptr<UInt64>, desired/access: UInt32,
+                           object/attributes: ptr<Nt/ObjectAttributes>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtOpenKeyEx")
+extern func Nt/Reg/ex/OpenEx(key/out: ptr<UInt64>, desired/access: UInt32,
+                             object/attributes: ptr<Nt/ObjectAttributes>,
+                             open/options: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtCreateKey")
+extern func Nt/Reg/ex/Create(key/out: ptr<UInt64>, desired/access: UInt32,
+                             object/attributes: ptr<Nt/ObjectAttributes>,
+                             title/index: UInt32, class/name: ptr<Nt/UnicodeString>,
+                             create/options: UInt32, disposition: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtSetValueKey")
+extern func Nt/Reg/ex/SetValue(key: UInt64, value/name: ptr<Nt/UnicodeString>,
+                               title/index: UInt32, kind: UInt32,
+                               data: ptr<Void>, data/length: UInt32) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueryValueKey")
+extern func Nt/Reg/ex/QueryValue(key: UInt64, value/name: ptr<Nt/UnicodeString>,
+                                 info/class: UInt32, info: ptr<Void>,
+                                 length: UInt32, result/length: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtEnumerateKey")
+extern func Nt/Reg/ex/EnumKey(key: UInt64, index: UInt32, info/class: UInt32,
+                              info: ptr<Void>, length: UInt32,
+                              result/length: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtEnumerateValueKey")
+extern func Nt/Reg/ex/EnumValue(key: UInt64, index: UInt32, info/class: UInt32,
+                                info: ptr<Void>, length: UInt32,
+                                result/length: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtDeleteKey")
+extern func Nt/Reg/ex/DeleteKey(key: UInt64) : UInt32
+
+@link(dll: \ntdll, symbol: "NtDeleteValueKey")
+extern func Nt/Reg/ex/DeleteValue(key: UInt64, value/name: ptr<Nt/UnicodeString>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueryKey")
+extern func Nt/Reg/ex/QueryKey(key: UInt64, info/class: UInt32, info: ptr<Void>,
+                               length: UInt32, result/length: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtFlushKey")
+extern func Nt/Reg/ex/FlushKey(key: UInt64) : UInt32
+
+@link(dll: \ntdll, symbol: "NtRenameKey")
+extern func Nt/Reg/ex/RenameKey(key: UInt64, new/name: ptr<Nt/UnicodeString>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtNotifyChangeKey")
+extern func Nt/Reg/ex/NotifyKey(key: UInt64, event: UInt64, apc: UInt64,
+                                apc/context: ptr<Void>, io/status: ptr<Nt/IoStatusBlock>,
+                                completion/filter: UInt32, watch/tree: UInt8,
+                                buffer: ptr<Void>, buffer/length: UInt32,
+                                asynchronous: UInt8) : UInt32
+
+// ---------------------------------------------------------------------------
+// Names.
+// ---------------------------------------------------------------------------
+
+// Build a UNICODE_STRING over an ASCII/UTF-8 registry name.  Returns the unit
+// count, or Nt/Text/Failed when the name does not fit.
+func Nt/Reg/wide(name: ptr<UInt8>, storage: ptr<UInt16>, capacity: UInt64,
+                 target: ptr<Nt/UnicodeString>) : UInt64 {
+    if name == nil {
+        return Nt/Text/Failed
+    }
+    if name[0] == 0 {
+        // An empty value name is the default (unnamed) value and is legal.
+        Nt/UnicodeString/set(target, storage, 0)
+        storage[0] = 0
+        return 0
+    }
+    let units: UInt64 = Nt/Text/ascii/to/utf16(name, storage, capacity)
+    if units == Nt/Text/Failed {
+        return Nt/Text/Failed
+    }
+    Nt/UnicodeString/set(target, storage, units as UInt32)
+    return units
+}
+
+// ---------------------------------------------------------------------------
+// Key lifecycle.
+// ---------------------------------------------------------------------------
+
+// Open `path` below `root/handle` (0 = the root of the registry namespace).
+func Nt/Reg/open(root/handle: UInt64, path: ptr<UInt8>, desired/access: UInt32,
+                 key/out: ptr<UInt64>) : UInt32 {
+    var storage: [512]UInt16
+    var name: Nt/UnicodeString
+    var object: Nt/ObjectAttributes
+    var handle: UInt64 = 0
+    key/out[0] = 0
+    let units: UInt64 = Nt/Reg/wide(path, &storage[0], 512, &name)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    Nt/ObjectAttributes/init(&object, &name, Nt/Object/Case/Insensitive, root/handle)
+    let status: UInt32 = Nt/Reg/ex/Open(&handle, desired/access, &object)
+    if Nt/Succeeded(status) {
+        key/out[0] = handle
+    }
+    return status
+}
+
+func Nt/Reg/open/ex(root/handle: UInt64, path: ptr<UInt8>, desired/access: UInt32,
+                    open/options: UInt32, key/out: ptr<UInt64>) : UInt32 {
+    var storage: [512]UInt16
+    var name: Nt/UnicodeString
+    var object: Nt/ObjectAttributes
+    var handle: UInt64 = 0
+    key/out[0] = 0
+    let units: UInt64 = Nt/Reg/wide(path, &storage[0], 512, &name)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    Nt/ObjectAttributes/init(&object, &name, Nt/Object/Case/Insensitive, root/handle)
+    let status: UInt32 = Nt/Reg/ex/OpenEx(&handle, desired/access, &object, open/options)
+    if Nt/Succeeded(status) {
+        key/out[0] = handle
+    }
+    return status
+}
+
+// Create (or open) `path`.  `created/out` receives 1 when the key was created
+// and 0 when an existing key was opened (REG_CREATED_NEW_KEY /
+// REG_OPENED_EXISTING_KEY).
+func Nt/Reg/create(root/handle: UInt64, path: ptr<UInt8>, desired/access: UInt32,
+                   key/out: ptr<UInt64>, created/out: ptr<UInt32>) : UInt32 {
+    var storage: [512]UInt16
+    var name: Nt/UnicodeString
+    var object: Nt/ObjectAttributes
+    var handle: UInt64 = 0
+    var disposition: UInt32 = 0
+    key/out[0] = 0
+    if created/out != nil {
+        created/out[0] = 0
+    }
+    let units: UInt64 = Nt/Reg/wide(path, &storage[0], 512, &name)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    Nt/ObjectAttributes/init(&object, &name, Nt/Object/Case/Insensitive, root/handle)
+    let status: UInt32 = Nt/Reg/ex/Create(&handle, desired/access, &object, 0, nil,
+                                           Nt/Reg/Option/Non/Volatile, &disposition)
+    if Nt/Succeeded(status) {
+        key/out[0] = handle
+        if created/out != nil {
+            created/out[0] = disposition
+        }
+    }
+    return status
+}
+
+func Nt/Reg/create/volatile(root/handle: UInt64, path: ptr<UInt8>, desired/access: UInt32,
+                            key/out: ptr<UInt64>, created/out: ptr<UInt32>) : UInt32 {
+    var storage: [512]UInt16
+    var name: Nt/UnicodeString
+    var object: Nt/ObjectAttributes
+    var handle: UInt64 = 0
+    var disposition: UInt32 = 0
+    key/out[0] = 0
+    if created/out != nil {
+        created/out[0] = 0
+    }
+    let units: UInt64 = Nt/Reg/wide(path, &storage[0], 512, &name)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    Nt/ObjectAttributes/init(&object, &name, Nt/Object/Case/Insensitive, root/handle)
+    let status: UInt32 = Nt/Reg/ex/Create(&handle, desired/access, &object, 0, nil,
+                                           Nt/Reg/Option/Volatile, &disposition)
+    if Nt/Succeeded(status) {
+        key/out[0] = handle
+        if created/out != nil {
+            created/out[0] = disposition
+        }
+    }
+    return status
+}
+
+func Nt/Reg/delete/key(key: UInt64) : UInt32 {
+    return Nt/Reg/ex/DeleteKey(key)
+}
+
+func Nt/Reg/delete/value(key: UInt64, name: ptr<UInt8>) : UInt32 {
+    var storage: [512]UInt16
+    var value/name: Nt/UnicodeString
+    if Nt/Reg/wide(name, &storage[0], 512, &value/name) == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    return Nt/Reg/ex/DeleteValue(key, &value/name)
+}
+
+func Nt/Reg/flush(key: UInt64) : UInt32 {
+    return Nt/Reg/ex/FlushKey(key)
+}
+
+func Nt/Reg/rename(key: UInt64, name: ptr<UInt8>) : UInt32 {
+    var storage: [512]UInt16
+    var new/name: Nt/UnicodeString
+    if Nt/Reg/wide(name, &storage[0], 512, &new/name) == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    return Nt/Reg/ex/RenameKey(key, &new/name)
+}
+
+func Nt/Reg/close(key: UInt64) : Bool {
+    return Nt/Runtime/close(key)
+}
+
+// ---------------------------------------------------------------------------
+// Typed value writers.
+// ---------------------------------------------------------------------------
+
+func Nt/Reg/set/string/key(key: UInt64, name: ptr<UInt8>, kind: UInt32, text: ptr<UInt8>) : UInt32 {
+    var storage: [512]UInt16
+    var wide: [1024]UInt16
+    var value/name: Nt/UnicodeString
+    if Nt/Reg/wide(name, &storage[0], 512, &value/name) == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    let units: UInt64 = Nt/Text/utf8/to/utf16(text, &wide[0], 1024)
+    if units == Nt/Text/Failed {
+        return Nt/Status/Invalid/Parameter
+    }
+    var copy: [1024]UInt16
+    var index: UInt64 = 0
+    while index <= units {
+        copy[index] = wide[index]
+        index = index + 1
+    }
+    let byte/count: UInt32 = ((units + 1) * 2) as UInt32
+    return Nt/Reg/ex/SetValue(key, &value/name, 0, kind, &copy[0] as ptr<Void>, byte/count)
+}
+
+func Nt/Reg/set/string(key: UInt64, name: ptr<UInt8>, text: ptr<UInt8>) : UInt32 {
+    return Nt/Reg/set/string/key(key, name, Nt/Reg/Type/String, text)
+}
+
+func Nt/Reg/set/expand/string(key: UInt64, name: ptr<UInt8>, text: ptr<UInt8>) : UInt32 {
+    return Nt/Reg/set/string/key(key, name, Nt/Reg/Type/Expand/String, text)
+}
+
+func Nt/Reg/set/dword(key: UInt64, name: ptr<UInt8>, value: UInt32) : UInt32 {
+    var storage: [512]UInt16
+    var value/name: Nt/UnicodeString
+    var data: UInt32 = value
+    if Nt/Reg/wide(name, &storage[0], 512, &value/name) == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    return Nt/Reg/ex/SetValue(key, &value/name, 0, Nt/Reg/Type/Dword, &data as ptr<Void>, 4)
+}
+
+func Nt/Reg/set/qword(key: UInt64, name: ptr<UInt8>, value: UInt64) : UInt32 {
+    var storage: [512]UInt16
+    var value/name: Nt/UnicodeString
+    var data: UInt64 = value
+    if Nt/Reg/wide(name, &storage[0], 512, &value/name) == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    return Nt/Reg/ex/SetValue(key, &value/name, 0, Nt/Reg/Type/Qword, &data as ptr<Void>, 8)
+}
+
+func Nt/Reg/set/binary/key(key: UInt64, name: ptr<UInt8>, kind: UInt32,
+                           data: ptr<UInt8>, size: UInt32) : UInt32 {
+    var storage: [512]UInt16
+    var value/name: Nt/UnicodeString
+    if Nt/Reg/wide(name, &storage[0], 512, &value/name) == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    return Nt/Reg/ex/SetValue(key, &value/name, 0, kind, data as ptr<Void>, size)
+}
+
+func Nt/Reg/set/binary(key: UInt64, name: ptr<UInt8>, data: ptr<UInt8>, size: UInt32) : UInt32 {
+    return Nt/Reg/set/binary/key(key, name, Nt/Reg/Type/Binary, data, size)
+}
+
+// ---------------------------------------------------------------------------
+// Typed value readers.
+//
+// `needed/out` always receives the byte count the value would need, so a
+// caller that got STATUS_BUFFER_TOO_SMALL can resize and retry.
+// ---------------------------------------------------------------------------
+
+// Read one value into the KEY_VALUE_PARTIAL_INFORMATION scratch buffer.
+func Nt/Reg/read/partial(key: UInt64, name: ptr<UInt8>, info: ptr<Nt/Reg/ValuePartial>,
+                         result/out: ptr<UInt32>) : UInt32 {
+    var storage: [512]UInt16
+    var value/name: Nt/UnicodeString
+    var result: UInt32 = 0
+    if result/out != nil {
+        result/out[0] = 0
+    }
+    if info == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    if Nt/Reg/wide(name, &storage[0], 512, &value/name) == Nt/Text/Failed {
+        return Nt/Status/Object/Name/Invalid
+    }
+    info\title/index = 0
+    info\kind = 0
+    info\data/length = 0
+    info\data[0] = 0
+    // `info` is already a pointer parameter here, so it is passed as-is.
+    let status: UInt32 = Nt/Reg/ex/QueryValue(key, &value/name, Nt/Reg/Info/Value/Partial,
+                                               info as ptr<Void>, 1036, &result)
+    if result/out != nil {
+        result/out[0] = result
+    }
+    return status
+}
+
+func Nt/Reg/get/binary(key: UInt64, name: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64,
+                       needed/out: ptr<UInt64>) : UInt32 {
+    var info: Nt/Reg/ValuePartial
+    var result: UInt32 = 0
+    if needed/out != nil {
+        needed/out[0] = 0
+    }
+    if buffer == nil || capacity == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    let status: UInt32 = Nt/Reg/read/partial(key, name, &info, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    let length: UInt64 = info\data/length as UInt64
+    if needed/out != nil {
+        needed/out[0] = length
+    }
+    if length > capacity {
+        return Nt/Status/Buffer/Too/Small
+    }
+    var index: UInt64 = 0
+    while index < length {
+        buffer[index] = info\data[index]
+        index = index + 1
+    }
+    return status
+}
+
+func Nt/Reg/get/string(key: UInt64, name: ptr<UInt8>, buffer: ptr<UInt8>, capacity: UInt64,
+                       needed/out: ptr<UInt64>) : UInt32 {
+    var info: Nt/Reg/ValuePartial
+    var result: UInt32 = 0
+    var wide: [513]UInt16
+    var index: UInt64 = 0
+    if needed/out != nil {
+        needed/out[0] = 0
+    }
+    if buffer == nil || capacity == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    buffer[0] = 0
+    let status: UInt32 = Nt/Reg/read/partial(key, name, &info, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    if info\kind != Nt/Reg/Type/String && info\kind != Nt/Reg/Type/Expand/String {
+        return Nt/Status/Object/Type/Mismatch
+    }
+    var units: UInt64 = (info\data/length as UInt64) ÷ 2
+    if units > 512 {
+        units = 512
+    }
+    while index < units {
+        wide[index] = ((info\data[index * 2] as UInt16) | ((info\data[index * 2 + 1] as UInt16) << 8))
+        index = index + 1
+    }
+    wide[units] = 0
+    // Trim one trailing NUL if the value carried it inside its length.
+    if units > 0 && wide[units - 1] == 0 {
+        units = units - 1
+        wide[units] = 0
+    }
+    let needed: UInt64 = units + 1
+    if needed/out != nil {
+        needed/out[0] = needed
+    }
+    if needed > capacity {
+        return Nt/Status/Buffer/Too/Small
+    }
+    let written: UInt64 = Nt/Text/utf16/to/utf8(&wide[0], buffer, capacity)
+    if written == Nt/Text/Failed {
+        return Nt/Status/Buffer/Too/Small
+    }
+    return status
+}
+
+func Nt/Reg/get/dword(key: UInt64, name: ptr<UInt8>, value/out: ptr<UInt32>) : UInt32 {
+    var info: Nt/Reg/ValuePartial
+    var result: UInt32 = 0
+    if value/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    value/out[0] = 0
+    let status: UInt32 = Nt/Reg/read/partial(key, name, &info, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    if info\kind != Nt/Reg/Type/Dword {
+        return Nt/Status/Object/Type/Mismatch
+    }
+    if info\data/length < 4 {
+        return Nt/Status/Info/Length/Mismatch
+    }
+    value/out[0] = (info\data[0] as UInt32) | ((info\data[1] as UInt32) << 8) |
+                   ((info\data[2] as UInt32) << 16) | ((info\data[3] as UInt32) << 24)
+    return status
+}
+
+func Nt/Reg/get/qword(key: UInt64, name: ptr<UInt8>, value/out: ptr<UInt64>) : UInt32 {
+    var info: Nt/Reg/ValuePartial
+    var result: UInt32 = 0
+    var index: UInt64 = 0
+    var assembled: UInt64 = 0
+    var shift: UInt64 = 0
+    if value/out == nil {
+        return Nt/Status/Invalid/Parameter
+    }
+    value/out[0] = 0
+    let status: UInt32 = Nt/Reg/read/partial(key, name, &info, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    if info\kind != Nt/Reg/Type/Qword {
+        return Nt/Status/Object/Type/Mismatch
+    }
+    if info\data/length < 8 {
+        return Nt/Status/Info/Length/Mismatch
+    }
+    while index < 8 {
+        assembled = assembled | ((info\data[index] as UInt64) << shift)
+        shift = shift + 8
+        index = index + 1
+    }
+    value/out[0] = assembled
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Enumeration.
+// ---------------------------------------------------------------------------
+
+// Copy one subkey name (index `index`) into `buffer` as UTF-8.  `written/out`
+// is the byte count written excluding the terminating NUL.
+func Nt/Reg/enum/key/sub(key: UInt64, index: UInt32, buffer: ptr<UInt8>, capacity: UInt64,
+                         written/out: ptr<UInt64>) : UInt32 {
+    var info: Nt/Reg/KeyBasic
+    var result: UInt32 = 0
+    var wide: [513]UInt16
+    var unit: UInt64 = 0
+    var units: UInt64 = 0
+    if written/out != nil {
+        written/out[0] = 0
+    }
+    if buffer == nil || capacity == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    buffer[0] = 0
+    info\last/write/time = 0
+    info\title/index = 0
+    info\name/length = 0
+    info\name[0] = 0
+    let status: UInt32 = Nt/Reg/ex/EnumKey(key, index, Nt/Reg/Info/Key/Basic,
+                                            &info as ptr<Void>, 1040, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    units = (info\name/length as UInt64) ÷ 2
+    if units > 512 {
+        units = 512
+    }
+    while unit < units {
+        wide[unit] = info\name[unit]
+        unit = unit + 1
+    }
+    wide[units] = 0
+    let count: UInt64 = Nt/Text/utf16/to/utf8(&wide[0], buffer, capacity)
+    if count == Nt/Text/Failed {
+        return Nt/Status/Buffer/Too/Small
+    }
+    if written/out != nil {
+        written/out[0] = count
+    }
+    return status
+}
+
+// Copy one value name (index `index`) into `buffer` as UTF-8 and report its
+// REG_* type through `kind/out`.
+func Nt/Reg/enum/value(key: UInt64, index: UInt32, buffer: ptr<UInt8>, capacity: UInt64,
+                       written/out: ptr<UInt64>, kind/out: ptr<UInt32>) : UInt32 {
+    var info: Nt/Reg/ValueFull
+    var result: UInt32 = 0
+    var wide: [513]UInt16
+    var unit: UInt64 = 0
+    var units: UInt64 = 0
+    if written/out != nil {
+        written/out[0] = 0
+    }
+    if kind/out != nil {
+        kind/out[0] = 0
+    }
+    if buffer == nil || capacity == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    buffer[0] = 0
+    info\title/index = 0
+    info\kind = 0
+    info\data/offset = 0
+    info\data/length = 0
+    info\name/length = 0
+    info\name[0] = 0
+    let status: UInt32 = Nt/Reg/ex/EnumValue(key, index, Nt/Reg/Info/Value/Full,
+                                              &info as ptr<Void>, 1044, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    if kind/out != nil {
+        kind/out[0] = info\kind
+    }
+    units = (info\name/length as UInt64) ÷ 2
+    if units > 512 {
+        units = 512
+    }
+    while unit < units {
+        wide[unit] = info\name[unit]
+        unit = unit + 1
+    }
+    wide[units] = 0
+    let count: UInt64 = Nt/Text/utf16/to/utf8(&wide[0], buffer, capacity)
+    if count == Nt/Text/Failed {
+        return Nt/Status/Buffer/Too/Small
+    }
+    if written/out != nil {
+        written/out[0] = count
+    }
+    return status
+}
+
+// Count the subkeys and values of one key.
+func Nt/Reg/counts(key: UInt64, subkeys/out: ptr<UInt32>, values/out: ptr<UInt32>) : UInt32 {
+    var info: Nt/Reg/KeyFull
+    var result: UInt32 = 0
+    if subkeys/out != nil {
+        subkeys/out[0] = 0
+    }
+    if values/out != nil {
+        values/out[0] = 0
+    }
+    info\last/write/time = 0
+    info\title/index = 0
+    info\class/offset = 0
+    info\class/length = 0
+    info\sub/keys = 0
+    info\maximum/name/length = 0
+    info\maximum/class/length = 0
+    info\values = 0
+    info\maximum/value/name/length = 0
+    info\maximum/value/data/length = 0
+    let status: UInt32 = Nt/Reg/ex/QueryKey(key, Nt/Reg/Info/Key/Full, &info as ptr<Void>, 44, &result)
+    if Nt/Failed(status) {
+        return status
+    }
+    if subkeys/out != nil {
+        subkeys/out[0] = info\sub/keys
+    }
+    if values/out != nil {
+        values/out[0] = info\values
+    }
+    return status
+}
+
+// ---------------------------------------------------------------------------
+// Change notification.
+//
+// Pass `event` (a kernel event handle) and `asynchronous` 1 to arm the
+// notification and return STATUS_PENDING; the event is signalled when the key
+// changes.  With `event` 0 and `asynchronous` 0 the call blocks until a change
+// happens, which is only useful on a worker thread.
+// ---------------------------------------------------------------------------
+
+func Nt/Reg/notify(key: UInt64, event: UInt64, io/status: ptr<Nt/IoStatusBlock>,
+                   filter: UInt32, watch/tree: Bool, buffer: ptr<Void>, length: UInt32,
+                   asynchronous: Bool) : UInt32 {
+    var tree: UInt8 = 0
+    var nowait: UInt8 = 0
+    if watch/tree {
+        tree = 1
+    }
+    if asynchronous {
+        nowait = 1
+    }
+    if io/status == nil || event == 0 {
+        return Nt/Status/Invalid/Parameter
+    }
+    Nt/IoStatusBlock/clear(io/status)
+    return Nt/Reg/ex/NotifyKey(key, event, 0, nil, io/status, filter, tree,
+                               buffer, length, nowait)
+}

@@ -1,0 +1,126 @@
+// ---------------------------------------------------------------------------
+// DarwinModuleTest - dlopen/dlsym/dlclose/dlerror and dyld image introspection.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\File
+import CORE\Darwin\Dyld
+
+func Test/Append/Unsigned(buffer: ptr<UInt8>, position: Int32,
+                          value: UInt64) : Int32 {
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = value
+    if current == 0 {
+        buffer[position] = 48
+        return position + 1
+    }
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    while count > 0 {
+        count = count - 1
+        buffer[position] = digits[count]
+        position = position + 1
+    }
+    return position
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var text: [16]UInt8
+    let count: Int32 = Test/Append/Unsigned(&text[0], 0, cast<UInt64>(code))
+    text[count] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(count + 1))
+    return code
+}
+
+@entry
+func app/start() : Int32 {
+    let images: UInt32 = Darwin/Module/image/count()
+    if images < 2 {
+        return Test/Fail(1)
+    }
+    if Darwin/Module/image/name(0) == nil {
+        return Test/Fail(2)
+    }
+    if Darwin/Module/image/header(0) == 0 {
+        return Test/Fail(3)
+    }
+    let slide: Int64 = Darwin/Module/image/slide(0)
+    if slide == 0 && images == 0 {
+        return Test/Fail(5)
+    }
+    var index: UInt32 = 0
+    while index < images {
+        let name: ptr<UInt8> = Darwin/Module/image/name(index)
+        if name == nil {
+            return Test/Fail(5)
+        }
+        if name[0] == 0 {
+            return Test/Fail(6)
+        }
+        index = index + 1
+    }
+
+    var handle: UInt64 = 0
+    if Darwin/Module/load(cast<ptr<UInt8>>("/usr/lib/libSystem.B.dylib"),
+                          &handle) != 0 {
+        return Test/Fail(7)
+    }
+    if handle == 0 {
+        return Test/Fail(8)
+    }
+
+    var address: UInt64 = 0
+    if Darwin/Module/symbol(handle, cast<ptr<UInt8>>("getpid"), &address) != 0 {
+        return Test/Fail(9)
+    }
+    if address == 0 {
+        return Test/Fail(10)
+    }
+    if Darwin/Module/symbol(handle, cast<ptr<UInt8>>("write"), &address) != 0 {
+        return Test/Fail(11)
+    }
+    if address == 0 {
+        return Test/Fail(12)
+    }
+    if Darwin/Module/symbol(handle, cast<ptr<UInt8>>("malloc"), &address) != 0 {
+        return Test/Fail(13)
+    }
+    if address == 0 {
+        return Test/Fail(14)
+    }
+
+    // A missing symbol returns failure and leaves a diagnostic behind.
+    address = 0
+    if Darwin/Module/symbol(handle,
+                            cast<ptr<UInt8>>("aelprobe-no-such-symbol"),
+                            &address) == 0 {
+        return Test/Fail(15)
+    }
+    if address != 0 {
+        return Test/Fail(16)
+    }
+    if Darwin/Module/error() == nil {
+        return Test/Fail(17)
+    }
+
+    // RTLD_DEFAULT resolves the same exports without an explicit handle.
+    var direct: UInt64 = 0
+    if Darwin/Module/symbol(Darwin/Module/Default,
+                            cast<ptr<UInt8>>("write"), &direct) != 0 {
+        return Test/Fail(18)
+    }
+    if direct == 0 {
+        return Test/Fail(19)
+    }
+    if Darwin/Module/unload(handle) != 0 {
+        return Test/Fail(20)
+    }
+
+    print("DarwinModuleTest: ok")
+    return 0
+}

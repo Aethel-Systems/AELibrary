@@ -1,3 +1,24 @@
+// ---------------------------------------------------------------------------
+// Core/IO/winNativeNamespaceIo - Windows native namespace compatibility layer.
+//
+// Public structs, constants and signatures are unchanged.  The text helpers now
+// delegate to NT/Text, handle close delegates to NT/Runtime, and file open /
+// directory query delegate to NT/Device and NT/Directory.
+//
+// The object-manager calls (object directories, symbolic links, privilege
+// adjustment) have no NT wrapper module yet, so they bind the ntdll entry points
+// directly through the NT import contract (real PE IAT entries), under names
+// local to this file.  UInt64 "pointer" parameters stay raw addresses.
+// ---------------------------------------------------------------------------
+
+import CORE\NT\Types
+import CORE\NT\Text
+import CORE\NT\Runtime
+import CORE\NT\Device
+import CORE\NT\Directory
+
+use "../../ABI/ntdll.aecb"
+
 struct Win/IO/Native/UnicodeString {
     length: UInt16
     maximum/length: UInt16
@@ -50,59 +71,91 @@ let Win/IO/Native/FILE/OPEN/FOR/BACKUP/INTENT = 0x4000
 let Win/IO/Native/FILE/OPEN/REPARSE/POINT = 0x00200000
 let Win/IO/Native/FILE/DIRECTORY/INFORMATION = 1
 
+@link(dll: \ntdll, symbol: "RtlAdjustPrivilege")
+extern func Win/IO/Native/ex/AdjustPrivilege(privilege: UInt32, enable: UInt8,
+                                             current/thread: UInt8,
+                                             previous: ptr<UInt8>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtOpenDirectoryObject")
+extern func Win/IO/Native/ex/OpenDirectoryObject(handle/out: ptr<UInt64>,
+                                                 desired/access: UInt32,
+                                                 attrs: ptr<Nt/ObjectAttributes>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQueryDirectoryObject")
+extern func Win/IO/Native/ex/QueryDirectoryObject(handle: UInt64, buffer: ptr<Void>,
+                                                  length: UInt32, single: UInt8,
+                                                  restart: UInt8, context: ptr<UInt32>,
+                                                  return/length: ptr<UInt32>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtOpenSymbolicLinkObject")
+extern func Win/IO/Native/ex/OpenSymbolicLink(handle/out: ptr<UInt64>,
+                                              desired/access: UInt32,
+                                              attrs: ptr<Nt/ObjectAttributes>) : UInt32
+
+@link(dll: \ntdll, symbol: "NtQuerySymbolicLinkObject")
+extern func Win/IO/Native/ex/QuerySymbolicLink(handle: UInt64,
+                                               target: ptr<Nt/UnicodeString>,
+                                               return/length: ptr<UInt32>) : UInt32
+
+// Length of a NUL terminated ASCII string passed as a raw address.
 func Win/IO/Native/ascii/length(text: UInt64) : UInt64 {
-    let count: UInt64 = 0
-    let view: ptr<UInt8> = cast<ptr<UInt8>>(text)
-    while view[count] != 0 {
-        count = count + 1
+    if text == 0 {
+        return 0
     }
-    return count
+    return Nt/Text/ascii/length(cast<ptr<UInt8>>(text))
 }
 
+// ASCII -> UTF-16 in the provided 520 unit buffer, publishing the result through
+// a Win/IO/Native/UnicodeString.  Returns the UnicodeString address.
 func Win/IO/Native/unicode/init/ascii(target: ptr<Win/IO/Native/UnicodeString>,
                                       storage: ptr<Win/IO/Native/UnicodeBuffer520>,
                                       text: UInt64) : UInt64 {
-    let index: UInt64 = 0
-    let source: ptr<UInt8> = cast<ptr<UInt8>>(text)
-
-    while source[index] != 0 {
-        if index >= 519 {
-            break
-        }
-        storage\chars[index] = source[index] as UInt16
-        index = index + 1
+    if target == nil || storage == nil {
+        return 0
     }
-
-    storage\chars[index] = 0
-    target\length = cast<UInt16>(index * 2)
-    target\maximum/length = cast<UInt16>((index * 2) + 2)
+    var units: UInt64 = 0
+    if text != 0 {
+        units = Nt/Text/ascii/to/utf16(cast<ptr<UInt8>>(text), &storage\chars[0], 520)
+        if units == Nt/Text/Failed {
+            units = 0
+        }
+    } else {
+        storage\chars[0] = 0
+    }
+    target\length = (units * 2) as UInt16
+    target\maximum/length = ((units * 2) + 2) as UInt16
     target\buffer = cast<UInt64>(&storage\chars[0])
     return cast<UInt64>(target)
 }
 
+// ASCII -> UTF-16 in the provided 260 unit buffer.
 func Win/IO/Native/unicode/init/ascii260(target: ptr<Win/IO/Native/UnicodeString>,
                                          storage: ptr<Win/IO/Native/UnicodeBuffer260>,
                                          text: UInt64) : UInt64 {
-    let index: UInt64 = 0
-    let source: ptr<UInt8> = cast<ptr<UInt8>>(text)
-
-    while source[index] != 0 {
-        if index >= 259 {
-            break
-        }
-        storage\chars[index] = source[index] as UInt16
-        index = index + 1
+    if target == nil || storage == nil {
+        return 0
     }
-
-    storage\chars[index] = 0
-    target\length = cast<UInt16>(index * 2)
-    target\maximum/length = cast<UInt16>((index * 2) + 2)
+    var units: UInt64 = 0
+    if text != 0 {
+        units = Nt/Text/ascii/to/utf16(cast<ptr<UInt8>>(text), &storage\chars[0], 260)
+        if units == Nt/Text/Failed {
+            units = 0
+        }
+    } else {
+        storage\chars[0] = 0
+    }
+    target\length = (units * 2) as UInt16
+    target\maximum/length = ((units * 2) + 2) as UInt16
     target\buffer = cast<UInt64>(&storage\chars[0])
     return cast<UInt64>(target)
 }
 
+// Point the UnicodeString at the caller's 520 unit buffer, empty.
 func Win/IO/Native/unicode/reset/buffer520(target: ptr<Win/IO/Native/UnicodeString>,
                                            storage: ptr<Win/IO/Native/UnicodeBuffer520>) : UInt64 {
+    if target == nil || storage == nil {
+        return 0
+    }
     storage\chars[0] = 0
     target\length = 0
     target\maximum/length = 1040
@@ -110,10 +163,14 @@ func Win/IO/Native/unicode/reset/buffer520(target: ptr<Win/IO/Native/UnicodeStri
     return cast<UInt64>(target)
 }
 
+// Fill the legacy OBJECT_ATTRIBUTES (x64 layout) for an object name.
 func Win/IO/Native/object/init(target: ptr<Win/IO/Native/ObjectAttributes>,
                                name: ptr<Win/IO/Native/UnicodeString>,
                                attrs: UInt64,
                                root/directory: UInt64) : UInt64 {
+    if target == nil {
+        return 0
+    }
     target\length = 48
     target\root/directory = root/directory
     target\object/name = cast<UInt64>(name)
@@ -123,33 +180,50 @@ func Win/IO/Native/object/init(target: ptr<Win/IO/Native/ObjectAttributes>,
     return cast<UInt64>(target)
 }
 
+// NT_SUCCESS for a 32-bit NTSTATUS carried in a UInt64.  The original compared
+// the whole 64-bit value against zero, so every 0x8xxxxxxx error read as success;
+// the low 32 bits are the status and are judged in the NT signed sense here.
 func Win/IO/Native/nt/success(status: UInt64) : UInt64 {
-    if cast<Int64>(status) >= 0 {
+    if (status as UInt32) < 0x80000000 {
         return 1
     }
     return 0
 }
 
 func Win/IO/Native/handle/close(handle: UInt64) : UInt64 {
-    win {
-        return NtClose(handle)
+    if Nt/Runtime/close(handle) {
+        return 1
     }
+    return 0
 }
 
 func Win/IO/Native/privilege/enable(privilege: UInt64,
                                     current/thread: UInt64,
                                     previous/out: UInt64) : UInt64 {
-    win {
-        return RtlAdjustPrivilege(privilege, 1, current/thread, previous/out)
+    var before: UInt8 = 0
+    var reference: ptr<UInt8> = nil
+    if previous/out != 0 {
+        reference = &before
     }
+    let status: UInt32 = Win/IO/Native/ex/AdjustPrivilege(privilege as UInt32,
+                                                         1,
+                                                         current/thread as UInt8,
+                                                         reference)
+    if previous/out != 0 {
+        cast<ptr<UInt8>>(previous/out)[0] = before
+    }
+    return status as UInt64
 }
 
 func Win/IO/Native/object/directory/open(handle/out: UInt64,
                                          desired/access: UInt64,
                                          attrs: ptr<Win/IO/Native/ObjectAttributes>) : UInt64 {
-    win {
-        return NtOpenDirectoryObject(handle/out, desired/access, attrs)
+    if handle/out == 0 {
+        return Nt/Status/Invalid/Parameter as UInt64
     }
+    return Win/IO/Native/ex/OpenDirectoryObject(cast<ptr<UInt64>>(handle/out),
+                                                desired/access as UInt32,
+                                                cast<ptr<Nt/ObjectAttributes>>(attrs)) as UInt64
 }
 
 func Win/IO/Native/object/directory/query(handle: UInt64,
@@ -159,49 +233,69 @@ func Win/IO/Native/object/directory/query(handle: UInt64,
                                           restart/scan: UInt64,
                                           context: UInt64,
                                           return/length: UInt64) : UInt64 {
-    win {
-        return NtQueryDirectoryObject(handle,
-                                      arena,
-                                      arena/size,
-                                      single/entry,
-                                      restart/scan,
-                                      context,
-                                      return/length)
+    if arena == nil || return/length == 0 {
+        return Nt/Status/Invalid/Parameter as UInt64
     }
+    return Win/IO/Native/ex/QueryDirectoryObject(handle,
+                                                 cast<ptr<Void>>(arena),
+                                                 arena/size as UInt32,
+                                                 single/entry as UInt8,
+                                                 restart/scan as UInt8,
+                                                 cast<ptr<UInt32>>(context),
+                                                 cast<ptr<UInt32>>(return/length)) as UInt64
 }
 
 func Win/IO/Native/object/symbolic/open(handle/out: UInt64,
                                         desired/access: UInt64,
                                         attrs: ptr<Win/IO/Native/ObjectAttributes>) : UInt64 {
-    win {
-        return NtOpenSymbolicLinkObject(handle/out, desired/access, attrs)
+    if handle/out == 0 {
+        return Nt/Status/Invalid/Parameter as UInt64
     }
+    return Win/IO/Native/ex/OpenSymbolicLink(cast<ptr<UInt64>>(handle/out),
+                                             desired/access as UInt32,
+                                             cast<ptr<Nt/ObjectAttributes>>(attrs)) as UInt64
 }
 
 func Win/IO/Native/object/symbolic/query(handle: UInt64,
                                          target: ptr<Win/IO/Native/UnicodeString>,
                                          return/length: UInt64) : UInt64 {
-    win {
-        return NtQuerySymbolicLinkObject(handle, target, return/length)
+    if target == nil || return/length == 0 {
+        return Nt/Status/Invalid/Parameter as UInt64
     }
+    return Win/IO/Native/ex/QuerySymbolicLink(handle,
+                                              cast<ptr<Nt/UnicodeString>>(target),
+                                              cast<ptr<UInt32>>(return/length)) as UInt64
 }
 
+// Open an object with the caller's prepared OBJECT_ATTRIBUTES.  This is the
+// NtOpenFile contract expressed through NT/Device (FILE_OPEN disposition).
 func Win/IO/Native/file/open(handle/out: UInt64,
                              desired/access: UInt64,
                              attrs: ptr<Win/IO/Native/ObjectAttributes>,
                              io/status: ptr<Win/IO/Native/IoStatusBlock>,
                              share/access: UInt64,
                              open/options: UInt64) : UInt64 {
-    win {
-        return NtOpenFile(handle/out,
-                          desired/access,
-                          attrs,
-                          io/status,
-                          share/access,
-                          open/options)
+    if handle/out == 0 {
+        return Nt/Status/Invalid/Parameter as UInt64
     }
+    if io/status != nil {
+        io/status\status = 0
+        io/status\information = 0
+    }
+    return Nt/Device/ex/CreateFile(cast<ptr<UInt64>>(handle/out),
+                                   desired/access as UInt32,
+                                   cast<ptr<Nt/ObjectAttributes>>(attrs),
+                                   cast<ptr<Nt/IoStatusBlock>>(io/status),
+                                   nil,
+                                   0,
+                                   share/access as UInt32,
+                                   Nt/Disposition/Open,
+                                   open/options as UInt32,
+                                   nil,
+                                   0) as UInt64
 }
 
+// Enumerate a directory object with the caller's arena and IO status block.
 func Win/IO/Native/file/query/directory(handle: UInt64,
                                         event: UInt64,
                                         apc/routine: UInt64,
@@ -213,17 +307,22 @@ func Win/IO/Native/file/query/directory(handle: UInt64,
                                         single/entry: UInt64,
                                         file/name: UInt64,
                                         restart/scan: UInt64) : UInt64 {
-    win {
-        return NtQueryDirectoryFile(handle,
-                                    event,
-                                    apc/routine,
-                                    apc/context,
-                                    io/status,
-                                    arena,
-                                    arena/size,
-                                    info/class,
-                                    single/entry,
-                                    file/name,
-                                    restart/scan)
+    if arena == nil {
+        return Nt/Status/Invalid/Parameter as UInt64
     }
+    if io/status != nil {
+        io/status\status = 0
+        io/status\information = 0
+    }
+    return Nt/Dir/Io/Query(handle,
+                           event,
+                           cast<ptr<Void>>(apc/routine),
+                           cast<ptr<Void>>(apc/context),
+                           cast<ptr<Nt/IoStatusBlock>>(io/status),
+                           cast<ptr<UInt8>>(arena),
+                           arena/size as UInt32,
+                           info/class as UInt32,
+                           single/entry as UInt8,
+                           cast<ptr<Nt/UnicodeString>>(file/name),
+                           restart/scan as UInt8) as UInt64
 }
