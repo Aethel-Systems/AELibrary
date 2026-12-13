@@ -75,7 +75,7 @@ func Darwin/Time/unix/millis() : Int64 {
     if Darwin/Time/Value(&value, nil) != 0 {
         return -1
     }
-    return value\seconds * 1000 + value\micros ÷ 1000
+    return value\seconds * 1000 + (value\micros as Int64) ÷ 1000
 }
 
 func Darwin/Time/unix/micros() : Int64 {
@@ -83,7 +83,7 @@ func Darwin/Time/unix/micros() : Int64 {
     if Darwin/Time/Value(&value, nil) != 0 {
         return -1
     }
-    return value\seconds * 1000000 + value\micros
+    return value\seconds * 1000000 + (value\micros as Int64)
 }
 
 func Darwin/Time/monotonic/nanos() : UInt64 {

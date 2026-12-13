@@ -1,0 +1,183 @@
+// ---------------------------------------------------------------------------
+// DarwinCoreThreadTest - exercises the Darwin/Core Thread facade.
+//
+// Two real Aethelium workers run concurrently, each waiting for the other's
+// ready flag: the handshake can only complete if both threads are live at the
+// same time.  Join also returns each worker's result word.
+//
+// Build/run on the Mac:
+//   aethelc Darwin/tests/DarwinCoreThreadTest.ae --format macos -o /tmp/DarwinCoreThreadTest
+//   /tmp/DarwinCoreThreadTest
+// ---------------------------------------------------------------------------
+
+import CORE\Thread\Thread
+import CORE\Darwin\System
+import CORE\Darwin\File
+
+var g/a/slot: UInt64 = 0
+var g/b/slot: UInt64 = 0
+var g/a/ready: UInt64 = 0
+var g/b/ready: UInt64 = 0
+var g/detached/count: UInt64 = 0
+var g/main/self: UInt64 = 0
+
+// pthread start routine ABI: void *entry(void *context).
+func Worker/A(context: UInt64) : UInt64 {
+    g/a/slot = Thread/Self()
+    g/a/ready = 1
+    var spins: UInt64 = 0
+    while g/b/ready == 0 {
+        Thread/Yield()
+        spins = spins + 1
+        if spins > 1000000 {
+            break
+        }
+    }
+    return context + 7
+}
+
+func Worker/B(context: UInt64) : UInt64 {
+    g/b/slot = Thread/Self()
+    g/b/ready = 1
+    var spins: UInt64 = 0
+    while g/a/ready == 0 {
+        Thread/Yield()
+        spins = spins + 1
+        if spins > 1000000 {
+            break
+        }
+    }
+    return context * 2
+}
+
+func Worker/Detached(context: UInt64) : UInt64 {
+    g/detached/count = g/detached/count + 1
+    return context
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var text: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = cast<UInt64>(code)
+    var digits: [24]UInt8
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    var position: Int32 = 0
+    while count > 0 {
+        count = count - 1
+        text[position] = digits[count]
+        position = position + 1
+    }
+    text[position] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(position + 1))
+    return code
+}
+
+@entry
+func app/start() : Int32 {
+    g/main/self = Thread/Self()
+    if g/main/self == 0 {
+        return Test/Fail(1)
+    }
+    if Thread/Stack/Size(g/main/self) == 0 {
+        return Test/Fail(2)
+    }
+    if Thread/Set/Name(cast<ptr<UInt8>>("ael-core-main")) != 0 {
+        return Test/Fail(3)
+    }
+    if Thread/Mach/Self() == 0 {
+        return Test/Fail(4)
+    }
+
+    let a/entry: UInt64 = cast<UInt64>(Worker/A)
+    let b/entry: UInt64 = cast<UInt64>(Worker/B)
+    if a/entry == 0 || b/entry == 0 {
+        return Test/Fail(5)
+    }
+
+    var thread/a: UInt64 = 0
+    if Thread/Create(a/entry, 5, &thread/a) != 0 {
+        return Test/Fail(6)
+    }
+    var thread/b: UInt64 = 0
+    if Thread/Create(b/entry, 9, &thread/b) != 0 {
+        return Test/Fail(7)
+    }
+    if thread/a == 0 || thread/b == 0 {
+        return Test/Fail(8)
+    }
+    if thread/a == g/main/self || thread/b == g/main/self {
+        return Test/Fail(9)
+    }
+
+    var result/a: UInt64 = 0
+    if Thread/Join/Value(thread/a, &result/a) != 0 {
+        return Test/Fail(10)
+    }
+    var result/b: UInt64 = 0
+    if Thread/Join/Value(thread/b, &result/b) != 0 {
+        return Test/Fail(11)
+    }
+    if result/a != 12 {
+        return Test/Fail(12)
+    }
+    if result/b != 18 {
+        return Test/Fail(13)
+    }
+
+    // Both bodies ran, on their own thread handles, concurrently.
+    if g/a/ready != 1 || g/b/ready != 1 {
+        return Test/Fail(14)
+    }
+    if g/a/slot == 0 || g/b/slot == 0 {
+        return Test/Fail(15)
+    }
+    if g/a/slot == g/b/slot {
+        return Test/Fail(16)
+    }
+    if g/a/slot == g/main/self || g/b/slot == g/main/self {
+        return Test/Fail(17)
+    }
+
+    // Detached lifecycle: the worker must run even though nobody joins it.
+    let detached/entry: UInt64 = cast<UInt64>(Worker/Detached)
+    var thread/detached: UInt64 = 0
+    if Thread/Create(detached/entry, 1, &thread/detached) != 0 {
+        return Test/Fail(18)
+    }
+    if Thread/Detach(thread/detached) != 0 {
+        return Test/Fail(19)
+    }
+    var waited: Int32 = 0
+    while g/detached/count == 0 && waited < 2000 {
+        Thread/Sleep/Millis(5)
+        waited = waited + 5
+    }
+    if g/detached/count != 1 {
+        return Test/Fail(20)
+    }
+
+    // Scheduling helpers.
+    if Thread/Sleep/Millis(2) != 0 {
+        return Test/Fail(21)
+    }
+    if Thread/Sleep/Micros(1000) != 0 {
+        return Test/Fail(22)
+    }
+    if Thread/Sleep/Nanos(1000000) != 0 {
+        return Test/Fail(23)
+    }
+    if Thread/Yield() != 0 {
+        return Test/Fail(24)
+    }
+    if Thread/Error() != 0 {
+        return Test/Fail(25)
+    }
+
+    print("DarwinCoreThreadTest: ok")
+    return 0
+}

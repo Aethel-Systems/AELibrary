@@ -1,0 +1,99 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/tests/AbiNestedFieldTest - AArch64 nested member access.
+//
+// AArch64 codegen used to resolve only one level of `obj\field` (and only when
+// the base was a plain identifier).  `cmd\rect\x` therefore read offset 0, and
+// a nested store such as `cmd\rect\y = v` emitted no store at all -- silently.
+// Base+offset (`&cmd\rect`) was already correct, which is why the defect only
+// showed up in nested reads/writes.
+//
+// This gate checks, against a raw byte view of the same memory:
+//   * nested read       cmd\rect\x
+//   * nested write      cmd\rect\y = 6.5
+//   * second-level      cmd\radius = 2.5
+//   * address-of member &cmd\rect\x  (then write through it)
+//   * nested access on a struct *value* (not a pointer)
+//
+// Layout (@packed): kind 0, flags 4, rect 8..24 (x8 y12 w16 h20), radius 24.
+// Expected output: "AbiNestedFieldTest: ok".
+// ---------------------------------------------------------------------------
+
+@packed
+struct Probe/Rect {
+    x: Float32
+    y: Float32
+    w: Float32
+    h: Float32
+}
+
+@packed
+struct Probe/Command {
+    kind: UInt32
+    flags: UInt32
+    rect: Probe/Rect
+    radius: Float32
+}
+
+var Probe/memory: [64]UInt8
+var Probe/radii: [8]UInt8
+
+@entry
+func app/start() : Int32 {
+    let raw: ptr<UInt8> = &Probe/memory[0]
+    var index: UInt64 = 0
+    while index < 64 {
+        raw[index] = 0
+        index = index + 1
+    }
+    let command: ptr<Probe/Command> = cast<ptr<Probe/Command>>(raw)
+    let x/slot: ptr<Float32> = cast<ptr<Float32>>(&raw[8])
+    let y/slot: ptr<Float32> = cast<ptr<Float32>>(&raw[12])
+    let radius/slot: ptr<Float32> = cast<ptr<Float32>>(&raw[24])
+
+    // Nested read.
+    x/slot[0] = 4.25
+    if command\rect\x != 4.25 {
+        print("AbiNestedFieldTest: FAIL nested read", command\rect\x)
+        return 1
+    }
+    print("ok nested read cmd rect x")
+
+    // Nested store: write through the struct path, verify through raw memory.
+    command\rect\y = 6.5
+    if y/slot[0] != 6.5 {
+        print("AbiNestedFieldTest: FAIL nested store", y/slot[0])
+        return 2
+    }
+    print("ok nested store cmd rect y")
+
+    // Second-level scalar after a nested struct member.
+    command\radius = 2.5
+    if radius/slot[0] != 2.5 {
+        print("AbiNestedFieldTest: FAIL sibling field", radius/slot[0])
+        return 3
+    }
+    print("ok sibling field after nested member")
+
+    // Address-of a nested scalar, then write through the pointer.
+    let px: ptr<Float32> = &command\rect\x
+    px[0] = 1.5
+    if command\rect\x != 1.5 {
+        print("AbiNestedFieldTest: FAIL address-of nested field", command\rect\x)
+        return 4
+    }
+    print("ok address-of nested field")
+
+    // Nested access on a struct value (address comes from the frame, not a
+    // loaded pointer).
+    var local: Probe/Command
+    local\kind = 7
+    local\rect\x = 3.25
+    if local\kind != 7 || local\rect\x != 3.25 {
+        print("AbiNestedFieldTest: FAIL struct value nested access")
+        return 5
+    }
+    print("ok nested access on struct value")
+
+    print("AbiNestedFieldTest: ok")
+    return 0
+}

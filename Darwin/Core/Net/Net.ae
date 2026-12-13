@@ -1,0 +1,367 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/Core/Net
+//
+// The Darwin compatibility facade over Darwin/System/socket.ae.
+//
+//     let listener: Int32 = Net/Tcp()
+//     Net/Set/Reuse/Address(listener)
+//     Net/Bind/Any(listener, 0)             // 0 -> kernel chooses the port
+//     let port: UInt16 = Net/Local/Port(listener)
+//     Net/Listen(listener, 16)
+//
+// Error convention (uniform across Darwin/Core): 0 (or a byte count) on
+// success, a negative errno on failure; `Net/Error()` reports the positive
+// errno.  `Net/Status/Would/Block` and `Net/Status/Timed/Out` are provided so
+// timeout results can be recognised without importing Darwin/System directly.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\File
+import CORE\Darwin\Socket
+
+// Values mirror Darwin/Net/* in Darwin/System/socket.ae; a constant may not be
+// initialised from another module's constant (the SD-2 fold gate rejects it).
+const Net/Family/Inet:           Int32 = 2       // Darwin/Net/Family/Inet
+const Net/Family/Inet6:          Int32 = 30      // Darwin/Net/Family/Inet6
+const Net/Type/Stream:           Int32 = 1       // Darwin/Net/Type/Stream
+const Net/Type/Datagram:         Int32 = 2       // Darwin/Net/Type/Datagram
+const Net/Protocol/Tcp:          Int32 = 6       // Darwin/Net/Protocol/Tcp
+const Net/Protocol/Udp:          Int32 = 17      // Darwin/Net/Protocol/Udp
+const Net/Level/Socket:          Int32 = 0xFFFF  // Darwin/Net/Level/Socket
+const Net/Level/Tcp:             Int32 = 6       // Darwin/Net/Level/Tcp
+const Net/Option/Reuse/Address:  Int32 = 0x0004  // Darwin/Net/Option/Reuse/Address
+const Net/Option/Reuse/Port:     Int32 = 0x0200  // Darwin/Net/Option/Reuse/Port
+const Net/Option/Keep/Alive:     Int32 = 0x0008  // Darwin/Net/Option/Keep/Alive
+const Net/Option/Send/Timeout:   Int32 = 0x1005  // SO_SNDTIMEO <sys/socket.h>
+const Net/Option/Receive/Timeout: Int32 = 0x1006 // SO_RCVTIMEO <sys/socket.h>
+const Net/Option/Tcp/No/Delay:   Int32 = 0x01    // Darwin/Net/Option/Tcp/No/Delay
+const Net/Shutdown/Read:         Int32 = 0       // Darwin/Net/Shutdown/Read
+const Net/Shutdown/Write:        Int32 = 1       // Darwin/Net/Shutdown/Write
+const Net/Shutdown/Both:         Int32 = 2       // Darwin/Net/Shutdown/Both
+
+const Net/Status/Would/Block:    Int32 = 35      // Darwin/Status/Would/Block
+const Net/Status/Timed/Out:      Int32 = 60      // Darwin/Status/Timed/Out
+
+// Structure sizes the kernel expects for the address arguments.
+const Net/Address/In/Size:       UInt32 = 16
+const Net/Timeval/Size:          UInt32 = 16
+
+var g/net/error: Int32 = 0
+
+func Net/Error() : Int32 {
+    return g/net/error
+}
+
+func Net/Succeed() : Void {
+    g/net/error = 0
+}
+
+func Net/Fail(code: Int32) : Int32 {
+    if code <= 0 {
+        code = 1
+    }
+    g/net/error = code
+    return -code
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor creation
+// ---------------------------------------------------------------------------
+
+func Net/Socket(family: Int32, kind: Int32, protocol/id: Int32) : Int32 {
+    let descriptor: Int32 = Darwin/Net/socket(family, kind, protocol/id)
+    if descriptor < 0 {
+        return Net/Fail(Darwin/Errno/value())
+    }
+    Net/Succeed()
+    return descriptor
+}
+
+func Net/Tcp() : Int32 {
+    return Net/Socket(Net/Family/Inet, Net/Type/Stream, Net/Protocol/Tcp)
+}
+
+func Net/Udp() : Int32 {
+    return Net/Socket(Net/Family/Inet, Net/Type/Datagram, Net/Protocol/Udp)
+}
+
+// ---------------------------------------------------------------------------
+// Address construction and resolution
+// ---------------------------------------------------------------------------
+
+// Fill a sockaddr_in from dotted-quad text ("127.0.0.1", "0.0.0.0").
+func Net/Address/In(host: ptr<UInt8>, port: UInt16,
+                    out/address: ptr<Darwin/SockAddr/In>) : Int32 {
+    if !Darwin/Net/In/Set(out/address, host, port) {
+        return Net/Fail(Darwin/Status/Invalid/Argument)
+    }
+    Net/Succeed()
+    return 0
+}
+
+// Resolve a host name to an IPv4 sockaddr_in (getaddrinfo).  `service` may be
+// nil for a plain host lookup.
+func Net/Resolve(host: ptr<UInt8>, service: ptr<UInt8>,
+                 out/address: ptr<Darwin/SockAddr/In>) : Int32 {
+    var found: ptr<Darwin/AddrInfo> = nil
+    let code: Int32 = Darwin/Net/resolve(host, service, &found)
+    if code != 0 || found == nil {
+        return Net/Fail(code)
+    }
+    if found\family != Net/Family/Inet {
+        Darwin/Net/Addr/Info/Free(found)
+        return Net/Fail(Darwin/Status/Invalid/Argument)
+    }
+    let source: ptr<UInt8> = cast<ptr<UInt8>>(found\address)
+    let target: ptr<UInt8> = cast<ptr<UInt8>>(out/address)
+    var index: UInt32 = 0
+    while index < Net/Address/In/Size {
+        target[index] = source[index]
+        index = index + 1
+    }
+    Darwin/Net/Addr/Info/Free(found)
+    Net/Succeed()
+    return 0
+}
+
+func Net/Address/Text(address: ptr<Darwin/SockAddr/In>, buffer: ptr<UInt8>,
+                      capacity: UInt64) : ptr<UInt8> {
+    return Darwin/Net/In/Address/Text(address, buffer, capacity)
+}
+
+// ---------------------------------------------------------------------------
+// Bind / listen / accept / connect
+// ---------------------------------------------------------------------------
+
+func Net/Bind(descriptor: Int32, address: ptr<Darwin/SockAddr>,
+              length: UInt32) : Int32 {
+    let result: Int32 = Darwin/Net/bind(descriptor, address, length)
+    if result != 0 {
+        return Net/Fail(Darwin/Errno/value())
+    }
+    Net/Succeed()
+    return 0
+}
+
+func Net/Bind/Inet(descriptor: Int32, host: ptr<UInt8>,
+                   port: UInt16) : Int32 {
+    var local: Darwin/SockAddr/In
+    if Net/Address/In(host, port, &local) != 0 {
+        return -g/net/error
+    }
+    return Net/Bind(descriptor, cast<ptr<Darwin/SockAddr>>(&local),
+                    Net/Address/In/Size)
+}
+
+// Bind to every local address; port 0 asks the kernel for an ephemeral port.
+func Net/Bind/Any(descriptor: Int32, port: UInt16) : Int32 {
+    return Net/Bind/Inet(descriptor, cast<ptr<UInt8>>("0.0.0.0"), port)
+}
+
+func Net/Listen(descriptor: Int32, backlog: Int32) : Int32 {
+    let result: Int32 = Darwin/Net/listen(descriptor, backlog)
+    if result != 0 {
+        return Net/Fail(Darwin/Errno/value())
+    }
+    Net/Succeed()
+    return 0
+}
+
+func Net/Accept(descriptor: Int32) : Int32 {
+    let client: Int32 = Darwin/Net/accept(descriptor, nil, nil)
+    if client < 0 {
+        return Net/Fail(Darwin/Errno/value())
+    }
+    Net/Succeed()
+    return client
+}
+
+func Net/Accept/From(descriptor: Int32,
+                     out/peer: ptr<Darwin/SockAddr/In>) : Int32 {
+    var length: UInt32 = Net/Address/In/Size
+    let client: Int32 = Darwin/Net/accept(descriptor,
+                                          cast<ptr<Darwin/SockAddr>>(out/peer),
+                                          &length)
+    if client < 0 {
+        return Net/Fail(Darwin/Errno/value())
+    }
+    Net/Succeed()
+    return client
+}
+
+func Net/Connect(descriptor: Int32, address: ptr<Darwin/SockAddr>,
+                 length: UInt32) : Int32 {
+    let result: Int32 = Darwin/Net/connect(descriptor, address, length)
+    if result != 0 {
+        return Net/Fail(Darwin/Errno/value())
+    }
+    Net/Succeed()
+    return 0
+}
+
+func Net/Connect/Inet(descriptor: Int32, host: ptr<UInt8>,
+                      port: UInt16) : Int32 {
+    var remote: Darwin/SockAddr/In
+    if Net/Address/In(host, port, &remote) != 0 {
+        return -g/net/error
+    }
+    return Net/Connect(descriptor, cast<ptr<Darwin/SockAddr>>(&remote),
+                       Net/Address/In/Size)
+}
+
+// Connect using an address produced by Net/Resolve.
+func Net/Connect/Address(descriptor: Int32,
+                         address: ptr<Darwin/SockAddr/In>) : Int32 {
+    return Net/Connect(descriptor, cast<ptr<Darwin/SockAddr>>(address),
+                       Net/Address/In/Size)
+}
+
+// ---------------------------------------------------------------------------
+// Data transfer
+// ---------------------------------------------------------------------------
+
+func Net/Send(descriptor: Int32, buffer: ptr<UInt8>, count: UInt64) : Int64 {
+    let total: Int64 = Darwin/Net/send(descriptor, buffer, count, 0)
+    if total < 0 {
+        return -cast<Int64>(Net/Fail(Darwin/Errno/value()))
+    }
+    Net/Succeed()
+    return total
+}
+
+func Net/Recv(descriptor: Int32, buffer: ptr<UInt8>, count: UInt64) : Int64 {
+    let total: Int64 = Darwin/Net/recv(descriptor, buffer, count, 0)
+    if total < 0 {
+        return -cast<Int64>(Net/Fail(Darwin/Errno/value()))
+    }
+    Net/Succeed()
+    return total
+}
+
+func Net/Send/To(descriptor: Int32, buffer: ptr<UInt8>, count: UInt64,
+                 address: ptr<Darwin/SockAddr>,
+                 length: UInt32) : Int64 {
+    let total: Int64 = Darwin/Net/Send/To(descriptor, buffer, count, 0,
+                                          address, length)
+    if total < 0 {
+        return -cast<Int64>(Net/Fail(Darwin/Errno/value()))
+    }
+    Net/Succeed()
+    return total
+}
+
+// Send to a sockaddr_in (the common datagram case).
+func Net/Send/To/In(descriptor: Int32, buffer: ptr<UInt8>, count: UInt64,
+                    address: ptr<Darwin/SockAddr/In>) : Int64 {
+    return Net/Send/To(descriptor, buffer, count,
+                       cast<ptr<Darwin/SockAddr>>(address),
+                       Net/Address/In/Size)
+}
+
+func Net/Recv/From(descriptor: Int32, buffer: ptr<UInt8>, count: UInt64,
+                   out/peer: ptr<Darwin/SockAddr/In>) : Int64 {
+    var length: UInt32 = Net/Address/In/Size
+    let total: Int64 = Darwin/Net/Receive/From(descriptor, buffer, count, 0,
+                                               cast<ptr<Darwin/SockAddr>>(out/peer),
+                                               &length)
+    if total < 0 {
+        return -cast<Int64>(Net/Fail(Darwin/Errno/value()))
+    }
+    Net/Succeed()
+    return total
+}
+
+func Net/Shutdown(descriptor: Int32, how: Int32) : Int32 {
+    let result: Int32 = Darwin/Net/shutdown(descriptor, how)
+    if result != 0 {
+        return Net/Fail(Darwin/Errno/value())
+    }
+    Net/Succeed()
+    return 0
+}
+
+func Net/Close(descriptor: Int32) : Int32 {
+    let result: Int32 = Darwin/Net/close(descriptor)
+    if result != 0 {
+        return Net/Fail(Darwin/Errno/value())
+    }
+    Net/Succeed()
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------
+
+func Net/Set/Option(descriptor: Int32, level: Int32, option: Int32,
+                    value: ptr<UInt8>, length: UInt32) : Int32 {
+    let result: Int32 = Darwin/Net/set(descriptor, level, option, value, length)
+    if result != 0 {
+        return Net/Fail(Darwin/Errno/value())
+    }
+    Net/Succeed()
+    return 0
+}
+
+func Net/Set/Reuse/Address(descriptor: Int32) : Int32 {
+    var enabled: Int32 = 1
+    return Net/Set/Option(descriptor, Net/Level/Socket,
+                          Net/Option/Reuse/Address,
+                          cast<ptr<UInt8>>(&enabled), 4)
+}
+
+func Net/Set/Keep/Alive(descriptor: Int32) : Int32 {
+    var enabled: Int32 = 1
+    return Net/Set/Option(descriptor, Net/Level/Socket, Net/Option/Keep/Alive,
+                          cast<ptr<UInt8>>(&enabled), 4)
+}
+
+func Net/Set/Tcp/No/Delay(descriptor: Int32) : Int32 {
+    var enabled: Int32 = 1
+    return Net/Set/Option(descriptor, Net/Level/Tcp, Net/Option/Tcp/No/Delay,
+                          cast<ptr<UInt8>>(&enabled), 4)
+}
+
+// millis == 0 disables the timeout.
+func Net/Set/Timeout(descriptor: Int32, option: Int32,
+                     millis: UInt64) : Int32 {
+    var value: Darwin/Timeval
+    value\seconds = cast<Int64>(millis ÷ 1000)
+    value\micros = cast<Int64>(millis - (millis ÷ 1000) * 1000) * 1000
+    return Net/Set/Option(descriptor, Net/Level/Socket, option,
+                          cast<ptr<UInt8>>(&value), Net/Timeval/Size)
+}
+
+func Net/Set/Receive/Timeout(descriptor: Int32, millis: UInt64) : Int32 {
+    return Net/Set/Timeout(descriptor, Net/Option/Receive/Timeout, millis)
+}
+
+func Net/Set/Send/Timeout(descriptor: Int32, millis: UInt64) : Int32 {
+    return Net/Set/Timeout(descriptor, Net/Option/Send/Timeout, millis)
+}
+
+// ---------------------------------------------------------------------------
+// Introspection
+// ---------------------------------------------------------------------------
+
+func Net/Local/Address(descriptor: Int32,
+                       out/address: ptr<Darwin/SockAddr/In>) : Int32 {
+    var length: UInt32 = Net/Address/In/Size
+    let result: Int32 = Darwin/Net/Local/Name(descriptor,
+                                              cast<ptr<Darwin/SockAddr>>(out/address),
+                                              &length)
+    if result != 0 {
+        return Net/Fail(Darwin/Errno/value())
+    }
+    Net/Succeed()
+    return 0
+}
+
+// Local TCP/UDP port, or 0 when the descriptor has no bound address yet.
+func Net/Local/Port(descriptor: Int32) : UInt16 {
+    var address: Darwin/SockAddr/In
+    if Net/Local/Address(descriptor, &address) != 0 {
+        return 0
+    }
+    return Darwin/Net/In/Port(&address)
+}

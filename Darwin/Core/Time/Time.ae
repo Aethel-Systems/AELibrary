@@ -1,0 +1,162 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/Core/Time
+//
+// The Darwin compatibility facade over Darwin/System/time.ae: wall-clock and
+// monotonic readings, ISO-8601 / strftime formatting, and sleep helpers.
+//
+//     var stamp: [32]UInt8
+//     Time/Iso8601(&stamp[0], 32)        // "2026-12-13T11:22:33Z"
+//
+// Calendar conversion writes through a caller-owned struct: structs are never
+// returned by value in Aethelium.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\Time
+
+// ---------------------------------------------------------------------------
+// Wall clock (Unix epoch)
+// ---------------------------------------------------------------------------
+
+// All three readings come from clock_gettime(CLOCK_REALTIME), i.e. the same
+// kernel source.  Two spellings below are deliberate, not accidents:
+//
+//   * CLOCK_REALTIME is the literal 0 (its Darwin <time.h> value) instead of
+//     the imported Darwin/Time/Clock/Real constant, and
+//   * the Timespec address is bound to a typed pointer before the call.
+//
+// The direct form `Darwin/Time/Clock/Get(Darwin/Time/Clock/Real, &value)` is
+// compiled in this module to an argument-push sequence that leaves SP 8 bytes
+// out of alignment on arm64 (`sub sp, sp, #8` then `str x0, [sp]`), so the call
+// dies with EXC_ARM_SP_ALIGN.  The bound-pointer form emits plain register
+// arguments and is safe.  Re-run DarwinCoreTimeTest before "tidying" either.
+//
+// Darwin/Time/unix/millis and /micros are also not used: Darwin's `struct
+// timeval` stores tv_usec in a 32-bit suseconds_t, whereas Darwin/System's
+// Timeval declares an Int64 field, so a kernel-filled timeval read through that
+// struct picks up the padding word.  CLOCK_REALTIME is a Timespec (Int64
+// seconds + Int64 nanoseconds) and has no such ambiguity.
+func Time/Unix/Seconds() : Int64 {
+    var value: Darwin/Timespec
+    let target: ptr<Darwin/Timespec> = &value
+    if Darwin/Time/Clock/Get(0, target) != 0 {
+        return -1
+    }
+    return value\seconds
+}
+
+func Time/Unix/Millis() : Int64 {
+    var value: Darwin/Timespec
+    let target: ptr<Darwin/Timespec> = &value
+    if Darwin/Time/Clock/Get(0, target) != 0 {
+        return -1
+    }
+    return value\seconds * 1000 + value\nanos ÷ 1000000
+}
+
+func Time/Unix/Micros() : Int64 {
+    var value: Darwin/Timespec
+    let target: ptr<Darwin/Timespec> = &value
+    if Darwin/Time/Clock/Get(0, target) != 0 {
+        return -1
+    }
+    return value\seconds * 1000000 + value\nanos ÷ 1000
+}
+
+// ---------------------------------------------------------------------------
+// Monotonic clock (intervals; unaffected by wall-clock adjustment)
+// ---------------------------------------------------------------------------
+
+func Time/Monotonic/Nanos() : UInt64 {
+    return Darwin/Time/monotonic/nanos()
+}
+
+func Time/Monotonic/Micros() : UInt64 {
+    return Darwin/Time/monotonic/micros()
+}
+
+func Time/Monotonic/Millis() : UInt64 {
+    return Darwin/Time/monotonic/millis()
+}
+
+// ---------------------------------------------------------------------------
+// Formatting
+// ---------------------------------------------------------------------------
+
+// RFC 3339 / ISO 8601 for the current instant, in UTC:
+// "YYYY-MM-DDTHH:MM:SSZ" (20 bytes) plus a NUL.  Returns the byte count, or 0
+// when the buffer is too small or the clock cannot be read.
+func Time/Iso8601(buffer: ptr<UInt8>, capacity: UInt64) : UInt64 {
+    var now: Darwin/Timespec
+    let target: ptr<Darwin/Timespec> = &now
+    if Darwin/Time/Clock/Get(0, target) != 0 {
+        return 0
+    }
+    return Time/Iso8601/At(buffer, capacity, now\seconds)
+}
+
+// ISO 8601 in UTC for an explicit Unix instant.
+func Time/Iso8601/At(buffer: ptr<UInt8>, capacity: UInt64,
+                     seconds: Int64) : UInt64 {
+    return Darwin/Time/format/utc(buffer, capacity,
+                                  cast<ptr<UInt8>>("%Y-%m-%dT%H:%M:%SZ"),
+                                  seconds)
+}
+
+// strftime pattern applied to an explicit Unix instant, in UTC.
+func Time/Format/Utc(buffer: ptr<UInt8>, capacity: UInt64, text: ptr<UInt8>,
+                     seconds: Int64) : UInt64 {
+    return Darwin/Time/format/utc(buffer, capacity, text, seconds)
+}
+
+// strftime pattern applied to the current instant, in local time.
+func Time/Format/Local(buffer: ptr<UInt8>, capacity: UInt64,
+                       text: ptr<UInt8>) : UInt64 {
+    return Darwin/Time/format(buffer, capacity, text)
+}
+
+// Break an instant into calendar fields (struct tm through the pointer).
+func Time/Utc/Breakdown(out/value: ptr<Darwin/Tm>, seconds: Int64) : Bool {
+    return Darwin/Time/utc(out/value, seconds)
+}
+
+func Time/Local/Breakdown(out/value: ptr<Darwin/Tm>, seconds: Int64) : Bool {
+    return Darwin/Time/local(out/value, seconds)
+}
+
+// struct tm stores the year as "years since 1900" and the month from 0; these
+// helpers expose the calendar values a caller usually wants.
+func Time/Year/Of(value: ptr<Darwin/Tm>) : Int32 {
+    return value\year + 1900
+}
+
+func Time/Month/Of(value: ptr<Darwin/Tm>) : Int32 {
+    return value\month + 1
+}
+
+// ---------------------------------------------------------------------------
+// Sleep helpers (0 on success, negative error code on failure)
+// ---------------------------------------------------------------------------
+
+func Time/Sleep/Nanos(nanos: UInt64) : Int32 {
+    var request: Darwin/Timespec
+    request\seconds = cast<Int64>(nanos ÷ 1000000000)
+    request\nanos = cast<Int64>(nanos - cast<UInt64>(request\seconds) * 1000000000)
+    let slept: Int32 = Darwin/Time/Nano/Sleep(&request, nil)
+    if slept != 0 {
+        return -Darwin/Errno/value()
+    }
+    return 0
+}
+
+func Time/Sleep/Micros(micros: UInt64) : Int32 {
+    return Time/Sleep/Nanos(micros * 1000)
+}
+
+func Time/Sleep/Millis(millis: UInt64) : Int32 {
+    return Time/Sleep/Nanos(millis * 1000000)
+}
+
+func Time/Sleep/Seconds(seconds: UInt64) : Int32 {
+    return Time/Sleep/Nanos(seconds * 1000000000)
+}

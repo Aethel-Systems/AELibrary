@@ -1,0 +1,217 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/Core/Process
+//
+// The Darwin compatibility facade over Darwin/System/process.ae: process
+// identity, spawn+wait, signal delivery, environment and argv access.
+//
+//     let pid: Int32 = Process/Id()
+//     Process/Env/Set(nil, nil)                     // not this: see Env/Set
+//     let value: ptr<UInt8> = Env/Get(name)
+//
+// `argv`/`envp` are `char * const []` vectors: a caller builds them in memory
+// (e.g. with Mem/Alloc) and terminates them with a nil slot:
+//
+//     let table: ptr<ptr<UInt8>> = cast<ptr<ptr<UInt8>>>(Mem/Alloc(32))
+//     table[0] = program
+//     table[1] = nil
+//     Process/Spawn(program, table, nil, &pid)
+//
+// Error convention (uniform across Darwin/Core): 0 on success (or the natural
+// count/descriptor value), a negative error code on failure; `Process/Error()`
+// reports the positive code.  posix_spawn reports its error directly instead of
+// through errno, and this facade preserves that.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\Process
+
+const Process/Signal/Interrupt: Int32 = 2   // Darwin/Process/Signal/Interrupt
+const Process/Signal/Kill:      Int32 = 9   // Darwin/Process/Signal/Kill
+const Process/Signal/Terminate: Int32 = 15  // Darwin/Process/Signal/Terminate
+const Process/Signal/Stop:      Int32 = 17  // Darwin/Process/Signal/Stop
+const Process/Signal/Continue:  Int32 = 19  // Darwin/Process/Signal/Continue
+
+var g/process/error: Int32 = 0
+
+func Process/Error() : Int32 {
+    return g/process/error
+}
+
+func Process/Succeed() : Void {
+    g/process/error = 0
+}
+
+func Process/Fail(code: Int32) : Int32 {
+    if code <= 0 {
+        code = 1
+    }
+    g/process/error = code
+    return -code
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+func Process/Id() : Int32 {
+    return Darwin/Process/Id()
+}
+
+func Process/Parent/Id() : Int32 {
+    return Darwin/Process/Parent/Id()
+}
+
+func Process/User/Id() : Int32 {
+    return Darwin/Process/User/Id()
+}
+
+func Process/Effective/User/Id() : Int32 {
+    return Darwin/Process/Effective/User/Id()
+}
+
+func Process/Group/Id() : Int32 {
+    return Darwin/Process/Group/Id()
+}
+
+func Process/Effective/Group/Id() : Int32 {
+    return Darwin/Process/Effective/Group/Id()
+}
+
+// ---------------------------------------------------------------------------
+// Spawn and wait
+// ---------------------------------------------------------------------------
+
+// posix_spawn: argv[0] is the program name by convention; envp == nil passes an
+// empty environment.
+func Process/Spawn(path: ptr<UInt8>, argv: ptr<ptr<UInt8>>,
+                   envp: ptr<ptr<UInt8>>, out/pid: ptr<Int32>) : Int32 {
+    var pid: Int32 = 0
+    let result: Int32 = Darwin/Process/Spawn(&pid, path, nil, nil, argv, envp)
+    if result != 0 {
+        return Process/Fail(result)
+    }
+    out/pid[0] = pid
+    Process/Succeed()
+    return 0
+}
+
+// Wait for one child; on success returns its pid and writes the wait(2) status.
+func Process/Wait(pid: Int32, out/status: ptr<Int32>) : Int32 {
+    var status: Int32 = 0
+    let reaped: Int32 = Darwin/Process/Wait/Id(pid, &status, 0)
+    if reaped < 0 {
+        return Process/Fail(Darwin/Errno/value())
+    }
+    out/status[0] = status
+    Process/Succeed()
+    return reaped
+}
+
+// ---------------------------------------------------------------------------
+// wait(2) status decoding
+// ---------------------------------------------------------------------------
+
+func Process/Status/Exited(status: Int32) : Bool {
+    return Darwin/Process/Status/Exited(status)
+}
+
+func Process/Status/Code(status: Int32) : Int32 {
+    return Darwin/Process/Status/Exit/Code(status)
+}
+
+func Process/Status/Signalled(status: Int32) : Bool {
+    return Darwin/Process/Status/Signalled(status)
+}
+
+func Process/Status/Signal(status: Int32) : Int32 {
+    return Darwin/Process/Status/Signal(status)
+}
+
+// ---------------------------------------------------------------------------
+// Signals and termination
+// ---------------------------------------------------------------------------
+
+func Process/Signal/Send(pid: Int32, number: Int32) : Int32 {
+    let result: Int32 = Darwin/Process/Signal/Send(pid, number)
+    if result != 0 {
+        return Process/Fail(Darwin/Errno/value())
+    }
+    Process/Succeed()
+    return 0
+}
+
+func Process/Signal/Raise(number: Int32) : Int32 {
+    let result: Int32 = Darwin/Process/Signal/Raise(number)
+    if result != 0 {
+        return Process/Fail(Darwin/Errno/value())
+    }
+    Process/Succeed()
+    return 0
+}
+
+// exit(3): flush nothing, run no further Aethelium code.
+func Process/Exit(status: Int32) : Void {
+    Darwin/Process/Terminate(status)
+}
+
+// ---------------------------------------------------------------------------
+// Environment
+// ---------------------------------------------------------------------------
+
+func Env/Get(name: ptr<UInt8>) : ptr<UInt8> {
+    return Darwin/Env/Get(name)
+}
+
+func Env/Set(name: ptr<UInt8>, value: ptr<UInt8>) : Int32 {
+    let result: Int32 = Darwin/Env/Set(name, value, 1)
+    if result != 0 {
+        return Process/Fail(Darwin/Errno/value())
+    }
+    Process/Succeed()
+    return 0
+}
+
+func Env/Unset(name: ptr<UInt8>) : Int32 {
+    let result: Int32 = Darwin/Env/Unset(name)
+    if result != 0 {
+        return Process/Fail(Darwin/Errno/value())
+    }
+    Process/Succeed()
+    return 0
+}
+
+func Env/Vector() : ptr<ptr<UInt8>> {
+    return Darwin/Args/Environment()
+}
+
+func Env/Count() : Int32 {
+    let vector: ptr<ptr<UInt8>> = Env/Vector()
+    if vector == nil {
+        return 0
+    }
+    var total: Int32 = 0
+    loop {
+        let entry: ptr<UInt8> = vector[total]
+        if entry == nil {
+            break
+        }
+        total = total + 1
+    }
+    return total
+}
+
+// ---------------------------------------------------------------------------
+// argv
+// ---------------------------------------------------------------------------
+
+func Args/Vector() : ptr<ptr<UInt8>> {
+    return Darwin/Args/Vector()
+}
+
+func Args/Count() : Int32 {
+    return Darwin/Args/count()
+}
+
+func Args/Get(index: Int32) : ptr<UInt8> {
+    return Darwin/Args/get(index)
+}

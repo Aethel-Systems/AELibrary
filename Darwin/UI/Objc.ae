@@ -1,0 +1,589 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Darwin/UI/Objc - the Objective-C runtime bridge for AethUI.
+//
+// macOS frameworks are bound at runtime: the process only imports libSystem
+// (`dlopen`/`dlsym`/string helpers), then this module loads libobjc, AppKit,
+// CoreFoundation, CoreGraphics, CoreText and QuartzCore and resolves the handful
+// of symbols the backend needs.  That keeps `--format macos` images free of a
+// hard-coded framework list and lets the backend run on any install layout.
+//
+// Every platform call goes through `darwin/call` (AAPCS64): the builtin is the
+// only way to put a CGFloat into d0..d7 or an NSRect into four consecutive
+// double registers.  `NSRect`/`NSPoint` arguments are therefore passed as their
+// component doubles, and struct *returns* go through `NSInvocation`, which
+// copies the ABI result into caller memory without the backend ever needing a
+// vector-register return.
+//
+// Rules this module follows (the compiler is strict):
+//   * one call per statement - a call is never nested inside another call;
+//   * aggregates are never returned or assigned by value (field-by-field only);
+//   * a float literal is a Double; a Float32 argument needs a Float32 variable.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+
+// --- libSystem ---------------------------------------------------------------
+
+@link(dylib: \System, symbol: "dlopen")
+extern func Darwin/UI/Objc/Dl/Open(path: ptr<UInt8>, mode: Int32) : ptr<UInt8>
+
+@link(dylib: \System, symbol: "dlsym")
+extern func Darwin/UI/Objc/Dl/Symbol(handle: UInt64, name: ptr<UInt8>) : ptr<UInt8>
+
+@link(dylib: \System, symbol: "dlerror")
+extern func Darwin/UI/Objc/Dl/Error() : ptr<UInt8>
+
+@link(dylib: \System, symbol: "usleep")
+extern func Darwin/UI/Objc/Sleep(microseconds: UInt32) : Int32
+
+@link(dylib: \System, symbol: "strlen")
+extern func Darwin/UI/Objc/Text/Length(text: ptr<UInt8>) : UInt64
+
+@link(dylib: \System, symbol: "strcmp")
+extern func Darwin/UI/Objc/Text/Compare(a: ptr<UInt8>, b: ptr<UInt8>) : Int32
+
+@link(dylib: \System, symbol: "strncmp")
+extern func Darwin/UI/Objc/Text/Compare/N(a: ptr<UInt8>, b: ptr<UInt8>, count: UInt64) : Int32
+
+@link(dylib: \System, symbol: "memcpy")
+extern func Darwin/UI/Objc/Text/Copy(dst: ptr<UInt8>, src: ptr<UInt8>, count: UInt64) : ptr<UInt8>
+
+@link(dylib: \System, symbol: "memset")
+extern func Darwin/UI/Objc/Text/Fill(dst: ptr<UInt8>, value: Int32, count: UInt64) : ptr<UInt8>
+
+// --- dlopen modes (Darwin values) -------------------------------------------
+
+let Darwin/UI/Objc/Lazy: Int32 = 1
+let Darwin/UI/Objc/Now: Int32 = 2
+let Darwin/UI/Objc/Local: Int32 = 4
+let Darwin/UI/Objc/Global: Int32 = 8
+let Darwin/UI/Objc/Default/Handle: UInt64 = 0xFFFFFFFFFFFFFFFE
+
+// --- framework slots --------------------------------------------------------
+
+let Darwin/UI/Objc/Lib/Objc: UInt32 = 0
+let Darwin/UI/Objc/Lib/Core/Foundation: UInt32 = 1
+let Darwin/UI/Objc/Lib/Core/Graphics: UInt32 = 2
+let Darwin/UI/Objc/Lib/Core/Text: UInt32 = 3
+let Darwin/UI/Objc/Lib/Quartz/Core: UInt32 = 4
+let Darwin/UI/Objc/Lib/App/Kit: UInt32 = 5
+let Darwin/UI/Objc/Lib/Image/IO: UInt32 = 6
+let Darwin/UI/Objc/Lib/Count: UInt32 = 7
+
+// A 4-double scratch value.  It is the largest struct return the backend reads
+// (NSRect / CGRect); NSPoint and NSRange simply use the first half.
+@packed
+struct Darwin/UI/Objc/Geom {
+    a: Double
+    b: Double
+    c: Double
+    d: Double
+}
+
+@packed
+struct Darwin/UI/Objc/State {
+    started: Bool
+    msgSend: ptr<UInt8>
+    msgSend/Super: ptr<UInt8>
+    getClass: ptr<UInt8>
+    selRegister: ptr<UInt8>
+    poolPush: ptr<UInt8>
+    poolPop: ptr<UInt8>
+    object/Retain: ptr<UInt8>
+    object/Release: ptr<UInt8>
+    handles: [8]UInt64
+    handle/Count: UInt32
+    pool/Depth: UInt32
+}
+
+var Darwin/UI/Objc/state: Darwin/UI/Objc/State
+
+// ---------------------------------------------------------------------------
+// Loading and symbol lookup
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Objc/Load(path: ptr<UInt8>) : Bool {
+    if path == nil {
+        return false
+    }
+    let modes: Int32 = Darwin/UI/Objc/Now | Darwin/UI/Objc/Global
+    let handle: ptr<UInt8> = Darwin/UI/Objc/Dl/Open(path, modes)
+    if handle == nil {
+        return false
+    }
+    let slot: UInt32 = Darwin/UI/Objc/state\handle/Count
+    if slot < 8 {
+        Darwin/UI/Objc/state\handles[slot] = cast<UInt64>(handle)
+        Darwin/UI/Objc/state\handle/Count = slot + 1
+    }
+    return true
+}
+
+// Resolve one symbol: the global namespace first (every framework is loaded
+// RTLD_GLOBAL), then each framework handle explicitly.
+func Darwin/UI/Objc/Find(name: ptr<UInt8>) : ptr<UInt8> {
+    if name == nil {
+        return nil
+    }
+    let global: ptr<UInt8> = Darwin/UI/Objc/Dl/Symbol(Darwin/UI/Objc/Default/Handle, name)
+    if global != nil {
+        return global
+    }
+    var index: UInt32 = 0
+    while index < Darwin/UI/Objc/state\handle/Count {
+        let handle: UInt64 = Darwin/UI/Objc/state\handles[index]
+        let found: ptr<UInt8> = Darwin/UI/Objc/Dl/Symbol(handle, name)
+        if found != nil {
+            return found
+        }
+        index = index + 1
+    }
+    return nil
+}
+
+// Value of an exported data symbol (`kCTFontAttributeName` and friends): the
+// symbol address is the address of a pointer-sized CFStringRef variable.
+func Darwin/UI/Objc/Constant(name: ptr<UInt8>) : ptr<UInt8> {
+    let address: ptr<UInt8> = Darwin/UI/Objc/Find(name)
+    if address == nil {
+        return nil
+    }
+    let slot: ptr<UInt64> = cast<ptr<UInt64>>(address)
+    return cast<ptr<UInt8>>(slot[0])
+}
+
+func Darwin/UI/Objc/Start() : Bool {
+    if Darwin/UI/Objc/state\started {
+        return true
+    }
+    let objc/path: ptr<UInt8> = cast<ptr<UInt8>>("/usr/lib/libobjc.A.dylib")
+    let foundation/path: ptr<UInt8> = cast<ptr<UInt8>>("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    let graphics/path: ptr<UInt8> = cast<ptr<UInt8>>("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    let text/path: ptr<UInt8> = cast<ptr<UInt8>>("/System/Library/Frameworks/CoreText.framework/CoreText")
+    let quartz/path: ptr<UInt8> = cast<ptr<UInt8>>("/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
+    let imageio/path: ptr<UInt8> = cast<ptr<UInt8>>("/System/Library/Frameworks/ImageIO.framework/ImageIO")
+    let appkit/path: ptr<UInt8> = cast<ptr<UInt8>>("/System/Library/Frameworks/AppKit.framework/AppKit")
+
+    if !Darwin/UI/Objc/Load(objc/path) {
+        return false
+    }
+    if !Darwin/UI/Objc/Load(foundation/path) {
+        return false
+    }
+    if !Darwin/UI/Objc/Load(graphics/path) {
+        return false
+    }
+    if !Darwin/UI/Objc/Load(text/path) {
+        return false
+    }
+    if !Darwin/UI/Objc/Load(quartz/path) {
+        return false
+    }
+    if !Darwin/UI/Objc/Load(imageio/path) {
+        return false
+    }
+    // AppKit last: it pulls in Foundation/Graphics and needs the runtime ready.
+    if !Darwin/UI/Objc/Load(appkit/path) {
+        return false
+    }
+
+    let msg/send/name: ptr<UInt8> = cast<ptr<UInt8>>("objc_msgSend")
+    let get/class/name: ptr<UInt8> = cast<ptr<UInt8>>("objc_getClass")
+    let sel/name: ptr<UInt8> = cast<ptr<UInt8>>("sel_registerName")
+    let push/name: ptr<UInt8> = cast<ptr<UInt8>>("objc_autoreleasePoolPush")
+    let pop/name: ptr<UInt8> = cast<ptr<UInt8>>("objc_autoreleasePoolPop")
+    let retain/name: ptr<UInt8> = cast<ptr<UInt8>>("objc_retain")
+    let release/name: ptr<UInt8> = cast<ptr<UInt8>>("objc_release")
+
+    let libobjc: UInt64 = Darwin/UI/Objc/state\handles[Darwin/UI/Objc/Lib/Objc]
+    Darwin/UI/Objc/state\msgSend = Darwin/UI/Objc/Dl/Symbol(libobjc, msg/send/name)
+    Darwin/UI/Objc/state\getClass = Darwin/UI/Objc/Dl/Symbol(libobjc, get/class/name)
+    Darwin/UI/Objc/state\selRegister = Darwin/UI/Objc/Dl/Symbol(libobjc, sel/name)
+    Darwin/UI/Objc/state\poolPush = Darwin/UI/Objc/Dl/Symbol(libobjc, push/name)
+    Darwin/UI/Objc/state\poolPop = Darwin/UI/Objc/Dl/Symbol(libobjc, pop/name)
+    Darwin/UI/Objc/state\object/Retain = Darwin/UI/Objc/Dl/Symbol(libobjc, retain/name)
+    Darwin/UI/Objc/state\object/Release = Darwin/UI/Objc/Dl/Symbol(libobjc, release/name)
+    if Darwin/UI/Objc/state\msgSend == nil {
+        return false
+    }
+    if Darwin/UI/Objc/state\getClass == nil {
+        return false
+    }
+    if Darwin/UI/Objc/state\selRegister == nil {
+        return false
+    }
+    Darwin/UI/Objc/state\started = true
+    return true
+}
+
+func Darwin/UI/Objc/Class(name: ptr<UInt8>) : ptr<UInt8> {
+    if Darwin/UI/Objc/state\getClass == nil || name == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\getClass
+    return cast<ptr<UInt8>>(darwin/call(target, name))
+}
+
+func Darwin/UI/Objc/Sel(name: ptr<UInt8>) : ptr<UInt8> {
+    if Darwin/UI/Objc/state\selRegister == nil || name == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\selRegister
+    return cast<ptr<UInt8>>(darwin/call(target, name))
+}
+
+// ---------------------------------------------------------------------------
+// Message sends with integer/pointer arguments
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Objc/Send0(object: ptr<UInt8>, selector: ptr<UInt8>) : ptr<UInt8> {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return cast<ptr<UInt8>>(darwin/call(target, object, selector))
+}
+
+func Darwin/UI/Objc/Send1(object: ptr<UInt8>, selector: ptr<UInt8>, a: UInt64) : ptr<UInt8> {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return cast<ptr<UInt8>>(darwin/call(target, object, selector, a))
+}
+
+func Darwin/UI/Objc/Send2(object: ptr<UInt8>, selector: ptr<UInt8>,
+                          a: UInt64, b: UInt64) : ptr<UInt8> {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return cast<ptr<UInt8>>(darwin/call(target, object, selector, a, b))
+}
+
+func Darwin/UI/Objc/Send3(object: ptr<UInt8>, selector: ptr<UInt8>,
+                          a: UInt64, b: UInt64, c: UInt64) : ptr<UInt8> {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return cast<ptr<UInt8>>(darwin/call(target, object, selector, a, b, c))
+}
+
+func Darwin/UI/Objc/Send4(object: ptr<UInt8>, selector: ptr<UInt8>,
+                          a: UInt64, b: UInt64, c: UInt64, d: UInt64) : ptr<UInt8> {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return cast<ptr<UInt8>>(darwin/call(target, object, selector, a, b, c, d))
+}
+
+// Pointer-typed convenience forms (they exist so call sites read naturally; the
+// ABI sees the same integer registers).
+func Darwin/UI/Objc/Send/Ptr(object: ptr<UInt8>, selector: ptr<UInt8>,
+                             a: ptr<UInt8>) : ptr<UInt8> {
+    return Darwin/UI/Objc/Send1(object, selector, cast<UInt64>(a))
+}
+
+// Signed integer result (`count`, `length`, `selectedRange` component, ...).
+func Darwin/UI/Objc/Send/Int(object: ptr<UInt8>, selector: ptr<UInt8>) : Int64 {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return 0
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return cast<Int64>(darwin/call(target, object, selector))
+}
+
+// CGFloat result (`backingScaleFactor`, `scrollingDeltaY`, ...): the value comes
+// back in d0, so the typed builtin brings its bits into the integer result.
+func Darwin/UI/Objc/Send/D0(object: ptr<UInt8>, selector: ptr<UInt8>) : Double {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return 0.0
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return darwin/call<Double>(target, object, selector)
+}
+
+// ---------------------------------------------------------------------------
+// Message sends whose arguments include CGFloat/NSRect values
+//
+// AAPCS64 assigns a homogeneous float aggregate to consecutive d registers and
+// scalars to the next free one, independently of the integer registers.  The
+// wrappers below therefore pass the geometry as individual doubles: d0.. come
+// out exactly where the callee expects an NSRect/NSPoint/CGFloat.
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Objc/Send/D1(object: ptr<UInt8>, selector: ptr<UInt8>,
+                            a: Double) : ptr<UInt8> {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return cast<ptr<UInt8>>(darwin/call(target, object, selector, a))
+}
+
+func Darwin/UI/Objc/Send/D2(object: ptr<UInt8>, selector: ptr<UInt8>,
+                            a: Double, b: Double) : ptr<UInt8> {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return cast<ptr<UInt8>>(darwin/call(target, object, selector, a, b))
+}
+
+func Darwin/UI/Objc/Send/D4(object: ptr<UInt8>, selector: ptr<UInt8>,
+                            a: Double, b: Double, c: Double, d: Double) : ptr<UInt8> {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return cast<ptr<UInt8>>(darwin/call(target, object, selector, a, b, c, d))
+}
+
+// NSRect + 0..3 trailing integer arguments.
+func Darwin/UI/Objc/Send/Rect(object: ptr<UInt8>, selector: ptr<UInt8>,
+                              x: Double, y: Double, w: Double, h: Double) : ptr<UInt8> {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return cast<ptr<UInt8>>(darwin/call(target, object, selector, x, y, w, h))
+}
+
+func Darwin/UI/Objc/Send/Rect1(object: ptr<UInt8>, selector: ptr<UInt8>,
+                               x: Double, y: Double, w: Double, h: Double,
+                               a: UInt64) : ptr<UInt8> {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return cast<ptr<UInt8>>(darwin/call(target, object, selector, x, y, w, h, a))
+}
+
+func Darwin/UI/Objc/Send/Rect3(object: ptr<UInt8>, selector: ptr<UInt8>,
+                               x: Double, y: Double, w: Double, h: Double,
+                               a: UInt64, b: UInt64, c: UInt64) : ptr<UInt8> {
+    if object == nil || selector == nil || Darwin/UI/Objc/state\msgSend == nil {
+        return nil
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return cast<ptr<UInt8>>(darwin/call(target, object, selector, x, y, w, h, a, b, c))
+}
+
+// ---------------------------------------------------------------------------
+// Object lifetime, strings, autorelease pools
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Objc/Alloc(className: ptr<UInt8>) : ptr<UInt8> {
+    let cls: ptr<UInt8> = Darwin/UI/Objc/Class(className)
+    if cls == nil {
+        return nil
+    }
+    let alloc: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("alloc"))
+    return Darwin/UI/Objc/Send0(cls, alloc)
+}
+
+func Darwin/UI/Objc/Pool/Push() : UInt64 {
+    if Darwin/UI/Objc/state\poolPush == nil {
+        return 0
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\poolPush
+    return cast<UInt64>(darwin/call(target))
+}
+
+func Darwin/UI/Objc/Pool/Pop(token: UInt64) : Void {
+    if Darwin/UI/Objc/state\poolPop == nil {
+        return
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\poolPop
+    darwin/call(target, token)
+    return
+}
+
+func Darwin/UI/Objc/Retain(object: ptr<UInt8>) : ptr<UInt8> {
+    if object == nil || Darwin/UI/Objc/state\object/Retain == nil {
+        return object
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\object/Retain
+    return cast<ptr<UInt8>>(darwin/call(target, object))
+}
+
+func Darwin/UI/Objc/Release(object: ptr<UInt8>) : Void {
+    if object == nil || Darwin/UI/Objc/state\object/Release == nil {
+        return
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\object/Release
+    darwin/call(target, object)
+    return
+}
+
+// `[NSString stringWithUTF8String: text]`
+func Darwin/UI/Objc/String(text: ptr<UInt8>) : ptr<UInt8> {
+    if text == nil {
+        text = cast<ptr<UInt8>>("")
+    }
+    let cls: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSString"))
+    if cls == nil {
+        return nil
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("stringWithUTF8String:"))
+    return Darwin/UI/Objc/Send1(cls, factory, cast<UInt64>(text))
+}
+
+// Bare UTF-8 data of an NSString (valid until the autorelease pool drains).
+func Darwin/UI/Objc/String/Bytes(object: ptr<UInt8>) : ptr<UInt8> {
+    if object == nil {
+        return nil
+    }
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("UTF8String"))
+    return Darwin/UI/Objc/Send0(object, selector)
+}
+
+func Darwin/UI/Objc/String/Equals(object: ptr<UInt8>, text: ptr<UInt8>) : Bool {
+    let data: ptr<UInt8> = Darwin/UI/Objc/String/Bytes(object)
+    if data == nil || text == nil {
+        return false
+    }
+    return Darwin/UI/Objc/Text/Compare(data, text) == 0
+}
+
+func Darwin/UI/Objc/String/Length(object: ptr<UInt8>) : UInt64 {
+    let data: ptr<UInt8> = Darwin/UI/Objc/String/Bytes(object)
+    if data == nil {
+        return 0
+    }
+    return Darwin/UI/Objc/Text/Length(data)
+}
+
+// ---------------------------------------------------------------------------
+// Struct-returning messages
+//
+// arm64 has no `objc_msgSend_stret`: an NSRect comes back in d0..d3 and an
+// NSPoint in d0/d1, which `darwin/call` cannot read.  NSInvocation performs the
+// send through the runtime and copies the result into our buffer, so the
+// backend never needs a vector-register result.
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Objc/Invoke/Return(target: ptr<UInt8>, selector: ptr<UInt8>,
+                                  out: ptr<UInt8>, capacity: UInt64) : Bool {
+    if target == nil || selector == nil || out == nil {
+        return false
+    }
+    if capacity < 32 {
+        return false
+    }
+    let pool: UInt64 = Darwin/UI/Objc/Pool/Push()
+    var result: Bool = false
+    let signature/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("methodSignatureForSelector:"))
+    let signature: ptr<UInt8> = Darwin/UI/Objc/Send1(target, signature/selector, cast<UInt64>(selector))
+    if signature != nil {
+        let invocation/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSInvocation"))
+        if invocation/class != nil {
+            let factory: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("invocationWithMethodSignature:"))
+            let invocation: ptr<UInt8> = Darwin/UI/Objc/Send1(invocation/class, factory,
+                                                              cast<UInt64>(signature))
+            if invocation != nil {
+                let set/target: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setTarget:"))
+                Darwin/UI/Objc/Send1(invocation, set/target, cast<UInt64>(target))
+                let set/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setSelector:"))
+                Darwin/UI/Objc/Send1(invocation, set/selector, cast<UInt64>(selector))
+                let invoke: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("invoke"))
+                Darwin/UI/Objc/Send0(invocation, invoke)
+                let get/return: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("getReturnValue:"))
+                Darwin/UI/Objc/Send1(invocation, get/return, cast<UInt64>(out))
+                result = true
+            }
+        }
+    }
+    Darwin/UI/Objc/Pool/Pop(pool)
+    return result
+}
+
+// An NSRect/NSPoint return; `capacity` is always sizeof(Darwin/UI/Objc/Geom).
+func Darwin/UI/Objc/Invoke/Geom(target: ptr<UInt8>, selector: ptr<UInt8>,
+                                out: ptr<Darwin/UI/Objc/Geom>) : Bool {
+    let raw: ptr<UInt8> = cast<ptr<UInt8>>(out)
+    return Darwin/UI/Objc/Invoke/Return(target, selector, raw, 32)
+}
+
+func Darwin/UI/Objc/Invoke/Rect(target: ptr<UInt8>, selector: ptr<UInt8>,
+                                out: ptr<Darwin/UI/Objc/Geom>) : Bool {
+    return Darwin/UI/Objc/Invoke/Geom(target, selector, out)
+}
+
+func Darwin/UI/Objc/Invoke/Point(target: ptr<UInt8>, selector: ptr<UInt8>,
+                                 out: ptr<Darwin/UI/Objc/Geom>) : Bool {
+    return Darwin/UI/Objc/Invoke/Geom(target, selector, out)
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Objc/Sleep/Millis(millis: UInt32) : Void {
+    var micros: UInt32 = millis * 1000
+    if micros == 0 {
+        micros = 1000
+    }
+    Darwin/UI/Objc/Sleep(micros)
+}
+
+func Darwin/UI/Objc/Bool(value: Bool) : UInt64 {
+    if value {
+        return 1
+    }
+    return 0
+}
+
+// Seconds since the reference date; monotonic enough for click timing.
+func Darwin/UI/Objc/Time/Now() : Double {
+    if Darwin/UI/Objc/state\msgSend == nil {
+        return 0.0
+    }
+    let cls: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSDate"))
+    if cls == nil {
+        return 0.0
+    }
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("timeIntervalSinceReferenceDate"))
+    if selector == nil {
+        return 0.0
+    }
+    let target: ptr<UInt8> = Darwin/UI/Objc/state\msgSend
+    return darwin/call<Double>(target, cls, selector)
+}
+
+// Pixel snapping: Double -> UInt64 (truncating; negatives clamp to zero).
+// `as` is the numeric conversion; `cast<UInt64>` would reinterpret the IEEE
+// bits instead.
+func Darwin/UI/Objc/UInt/of(value: Double) : UInt64 {
+    if value <= 0.0 {
+        return 0
+    }
+    return value as UInt64
+}
+
+// Return the first index of `needle` inside `haystack`, or -1.
+func Darwin/UI/Objc/Text/Find(haystack: ptr<UInt8>, needle: ptr<UInt8>) : Int32 {
+    if haystack == nil || needle == nil {
+        return -1
+    }
+    let needle/length: UInt64 = Darwin/UI/Objc/Text/Length(needle)
+    if needle/length == 0 {
+        return 0
+    }
+    let haystack/length: UInt64 = Darwin/UI/Objc/Text/Length(haystack)
+    if haystack/length < needle/length {
+        return -1
+    }
+    var index: UInt64 = 0
+    let limit: UInt64 = haystack/length - needle/length
+    while index <= limit {
+        let candidate: ptr<UInt8> = &haystack[index]
+        if Darwin/UI/Objc/Text/Compare/N(candidate, needle, needle/length) == 0 {
+            return cast<Int32>(index)
+        }
+        index = index + 1
+    }
+    return -1
+}

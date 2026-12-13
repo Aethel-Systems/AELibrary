@@ -1,0 +1,336 @@
+// ---------------------------------------------------------------------------
+// DarwinCoreFileTest - exercises the Darwin/Core IO/File facade.
+//
+// Build/run on the Mac:
+//   aethelc Darwin/tests/DarwinCoreFileTest.ae --format macos -o /tmp/DarwinCoreFileTest
+//   /tmp/DarwinCoreFileTest
+//
+// Every assertion calls the public facade (CORE\IO\File); the process exits
+// non-zero on the first failure and prints the failing step code.
+// ---------------------------------------------------------------------------
+
+import CORE\IO\File
+import CORE\Darwin\System
+import CORE\Darwin\File
+import CORE\Darwin\Process
+
+var g/base: [256]UInt8
+var g/buffer: [1024]UInt8
+var g/original: [1024]UInt8
+
+func Test/Append(buffer: ptr<UInt8>, position: Int32,
+                 text: ptr<UInt8>) : Int32 {
+    var index: Int32 = 0
+    loop {
+        let byte: UInt8 = text[index]
+        if byte == 0 {
+            break
+        }
+        buffer[position] = byte
+        position = position + 1
+        index = index + 1
+    }
+    return position
+}
+
+func Test/Append/Unsigned(buffer: ptr<UInt8>, position: Int32,
+                          value: UInt64) : Int32 {
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = value
+    if current == 0 {
+        buffer[position] = 48
+        return position + 1
+    }
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    while count > 0 {
+        count = count - 1
+        buffer[position] = digits[count]
+        position = position + 1
+    }
+    return position
+}
+
+func Test/Equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var index: Int32 = 0
+    loop {
+        let left: UInt8 = a[index]
+        let right: UInt8 = b[index]
+        if left != right {
+            return false
+        }
+        if left == 0 {
+            return true
+        }
+        index = index + 1
+    }
+    return false
+}
+
+// Compose "<base><suffix>" into a caller-owned buffer.
+func Test/Build(buffer: ptr<UInt8>, suffix: ptr<UInt8>) : ptr<UInt8> {
+    var position: Int32 = Test/Append(buffer, 0, &g/base[0])
+    position = Test/Append(buffer, position, suffix)
+    buffer[position] = 0
+    return buffer
+}
+
+func Test/Make/Base() : Void {
+    var position: Int32 = Test/Append(&g/base[0], 0,
+                                      cast<ptr<UInt8>>("/tmp/ael-darwin-core-file-"))
+    position = Test/Append/Unsigned(&g/base[0], position,
+                                    cast<UInt64>(Darwin/Process/Id()))
+    g/base[position] = 0
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var text: [24]UInt8
+    let count: Int32 = Test/Append/Unsigned(&text[0], 0, cast<UInt64>(code))
+    text[count] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(count + 1))
+    return code
+}
+
+@entry
+func app/start() : Int32 {
+    Test/Make/Base()
+    let base: ptr<UInt8> = &g/base[0]
+
+    var payload/path: [512]UInt8
+    var renamed/path: [512]UInt8
+    var entries/path: [512]UInt8
+    var trunc/path: [512]UInt8
+    var first/path: [512]UInt8
+    var second/path: [512]UInt8
+    var third/path: [512]UInt8
+
+    let payload: ptr<UInt8> = Test/Build(&payload/path[0],
+                                        cast<ptr<UInt8>>("/payload.txt"))
+    let renamed: ptr<UInt8> = Test/Build(&renamed/path[0],
+                                        cast<ptr<UInt8>>("/renamed.txt"))
+    let entries: ptr<UInt8> = Test/Build(&entries/path[0],
+                                        cast<ptr<UInt8>>("/entries"))
+    let trunc: ptr<UInt8> = Test/Build(&trunc/path[0],
+                                      cast<ptr<UInt8>>("/trunc.txt"))
+    let first: ptr<UInt8> = Test/Build(&first/path[0],
+                                      cast<ptr<UInt8>>("/entries/first"))
+    let second: ptr<UInt8> = Test/Build(&second/path[0],
+                                       cast<ptr<UInt8>>("/entries/second"))
+    let third: ptr<UInt8> = Test/Build(&third/path[0],
+                                      cast<ptr<UInt8>>("/entries/third"))
+
+    // Start from a clean slate for this pid.
+    File/Delete(first)
+    File/Delete(second)
+    File/Delete(third)
+    File/Delete(payload)
+    File/Delete(renamed)
+    File/Delete(trunc)
+    File/Remove/Dir(entries)
+    File/Remove/Dir(base)
+
+    // Directory creation and predicates.
+    if File/Make/Dir(base, 0x1C0) != 0 {
+        return Test/Fail(1)
+    }
+    if !File/Exists(base) || !File/Is/Dir(base) || File/Is/File(base) {
+        return Test/Fail(2)
+    }
+
+    // Failure path: errno is reported both as a negative return and positively.
+    if File/Open(cast<ptr<UInt8>>("/tmp/ael-darwin-core-file-missing"), File/Read/Only, 0) != -2 {
+        return Test/Fail(3)
+    }
+    if File/Error() != 2 {
+        return Test/Fail(4)
+    }
+
+    // Create + mode honouring (the creat-mode path the old Runtime/Open broke).
+    let descriptor: Int32 = File/Open(payload,
+                                      File/Read/Write | File/Create | File/Truncate,
+                                      0x1A4)
+    if descriptor < 0 {
+        return Test/Fail(5)
+    }
+    if File/Write(descriptor, cast<ptr<UInt8>>("hello core"), 10) != 10 {
+        return Test/Fail(6)
+    }
+    if File/Sync(descriptor) != 0 {
+        return Test/Fail(7)
+    }
+    if File/Descriptor/Size(descriptor) != 10 {
+        return Test/Fail(8)
+    }
+    var info: Darwin/Stat
+    if File/Stat(payload, &info) != 0 {
+        return Test/Fail(9)
+    }
+    if info\size != 10 || (info\mode & 0x1FF) != 0x1A4 {
+        return Test/Fail(10)
+    }
+
+    // Read back, positional write/read, seek origins.
+    if File/Seek(descriptor, 0, File/Seek/Start) != 0 {
+        return Test/Fail(11)
+    }
+    if File/Read(descriptor, &g/buffer[0], 10) != 10 {
+        return Test/Fail(12)
+    }
+    if !Test/Equal(&g/buffer[0], cast<ptr<UInt8>>("hello core")) {
+        return Test/Fail(13)
+    }
+    if File/Pre/Write(descriptor, cast<ptr<UInt8>>("AEL"), 3, 0) != 3 {
+        return Test/Fail(14)
+    }
+    if File/Pre/Read(descriptor, &g/buffer[0], 3, 0) != 3 {
+        return Test/Fail(15)
+    }
+    g/buffer[3] = 0
+    if !Test/Equal(&g/buffer[0], cast<ptr<UInt8>>("AEL")) {
+        return Test/Fail(16)
+    }
+    if File/Seek(descriptor, 0, File/Seek/End) != 10 {
+        return Test/Fail(17)
+    }
+    if File/Seek(descriptor, -4, File/Seek/Current) != 6 {
+        return Test/Fail(18)
+    }
+    if File/Seek(descriptor, 2, File/Seek/Start) != 2 {
+        return Test/Fail(19)
+    }
+    if File/Close(descriptor) != 0 {
+        return Test/Fail(20)
+    }
+
+    // Path-level status helpers.
+    if File/Size(payload) != 10 || !File/Is/File(payload) {
+        return Test/Fail(21)
+    }
+    if File/Size(cast<ptr<UInt8>>("/tmp/ael-darwin-core-file-missing")) != -2 {
+        return Test/Fail(22)
+    }
+
+    // Append flag.
+    let appender: Int32 = File/Open(payload, File/Write/Only | File/Append, 0)
+    if appender < 0 {
+        return Test/Fail(23)
+    }
+    if File/Write(appender, cast<ptr<UInt8>>("!"), 1) != 1 {
+        return Test/Fail(24)
+    }
+    if File/Close(appender) != 0 {
+        return Test/Fail(25)
+    }
+    if File/Size(payload) != 11 {
+        return Test/Fail(26)
+    }
+
+    // Rename/move.
+    if File/Move(payload, renamed) != 0 {
+        return Test/Fail(27)
+    }
+    if File/Exists(payload) || !File/Exists(renamed) {
+        return Test/Fail(28)
+    }
+
+    // creat(2) + truncate(2) by path.
+    let created: Int32 = File/Create/New(trunc, 0x1A4)
+    if created < 0 {
+        return Test/Fail(29)
+    }
+    if File/Write(created, cast<ptr<UInt8>>("01234567890123456789"), 20) != 20 {
+        return Test/Fail(30)
+    }
+    if File/Close(created) != 0 {
+        return Test/Fail(31)
+    }
+    if File/Size(trunc) != 20 {
+        return Test/Fail(32)
+    }
+    if File/Truncate(trunc, 5) != 0 {
+        return Test/Fail(33)
+    }
+    if File/Size(trunc) != 5 {
+        return Test/Fail(34)
+    }
+
+    // Directory iterator and count.
+    if File/Make/Dir(entries, 0x1C0) != 0 {
+        return Test/Fail(35)
+    }
+    let one: Int32 = File/Create/New(first, 0x1A4)
+    let two: Int32 = File/Create/New(second, 0x1A4)
+    let three: Int32 = File/Create/New(third, 0x1A4)
+    if one < 0 || two < 0 || three < 0 {
+        return Test/Fail(36)
+    }
+    File/Close(one)
+    File/Close(two)
+    File/Close(three)
+    var handle: ptr<UInt8> = nil
+    if File/Dir/Open(entries, &handle) != 0 {
+        return Test/Fail(37)
+    }
+    var seen: Int32 = 0
+    loop {
+        let entry: ptr<Darwin/Dirent> = File/Dir/Next(handle)
+        if entry == nil {
+            break
+        }
+        if entry\name[0] == 46 {
+            continue
+        }
+        seen = seen + 1
+    }
+    if File/Dir/Close(handle) != 0 {
+        return Test/Fail(38)
+    }
+    if seen != 3 {
+        return Test/Fail(39)
+    }
+    if File/Count(entries) != 3 {
+        return Test/Fail(40)
+    }
+
+    // Working directory save/restore.
+    if File/Current/Dir(&g/original[0], 1024) == nil {
+        return Test/Fail(41)
+    }
+    if File/Change/Dir(base) != 0 {
+        return Test/Fail(42)
+    }
+    if !File/Exists(cast<ptr<UInt8>>("renamed.txt")) {
+        return Test/Fail(43)
+    }
+    if File/Change/Dir(&g/original[0]) != 0 {
+        return Test/Fail(44)
+    }
+
+    // Cleanup.
+    if File/Delete(first) != 0 {
+        return Test/Fail(45)
+    }
+    File/Delete(second)
+    File/Delete(third)
+    if File/Remove/Dir(entries) != 0 {
+        return Test/Fail(46)
+    }
+    if File/Delete(renamed) != 0 {
+        return Test/Fail(47)
+    }
+    File/Delete(trunc)
+    if File/Remove/Dir(base) != 0 {
+        return Test/Fail(48)
+    }
+    if File/Exists(base) {
+        return Test/Fail(49)
+    }
+
+    print("DarwinCoreFileTest: ok")
+    return 0
+}

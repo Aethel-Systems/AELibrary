@@ -1,0 +1,88 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/tests/AbiSpAlignTest - AArch64 SP-alignment gate.
+//
+// AAPCS64 requires SP to stay 16-byte aligned at every instruction; a load or
+// store whose base register is SP then raises EXC_ARM_SP_ALIGN (SIGBUS) when
+// SP is 8 (mod 16).  The external-call lowering used to push 8-byte argument
+// slots one at a time, so any `extern func` call with a pointer argument
+// faulted at the `str x0, [sp]` of the first push -- including a plain
+// statement call inside an imported module (seen first as
+// Darwin/Time/Clock/Get(Clock/Real, &value) in DarwinCoreTimeTest).
+//
+// This test deliberately mixes the call shapes that reached that path:
+//   * a helper that makes the extern call as a bare statement,
+//   * the extern call itself as a bare statement in the main unit,
+//   * the same call as a `let`/assignment expression,
+//   * a three-argument extern with a pointer argument,
+//   * an imported-module facade function that calls the extern internally.
+//
+// Expected output: "AbiSpAlignTest: ok".
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\File
+import CORE\Time\Time
+
+var Probe/stamp: Darwin/Timespec
+
+// Bare statement external call with a pointer argument.
+func Probe/Mark(slot: ptr<Darwin/Timespec>) : Int32 {
+    Darwin/Time/Clock/Get(Darwin/Time/Clock/Real, slot)
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    var one: Darwin/Timespec
+    var other: Darwin/Timespec
+
+    // 1. helper call with a pointer argument, as a bare statement.
+    one\seconds = 0
+    one\nanos = 0
+    Probe/Mark(&one)
+    if one\seconds == 0 {
+        print("AbiSpAlignTest: FAIL helper bare statement")
+        return 1
+    }
+    print("ok sp-align helper with pointer argument")
+
+    // 2. the external call itself as a bare statement.
+    other\seconds = 0
+    other\nanos = 0
+    Darwin/Time/Clock/Get(Darwin/Time/Clock/Real, &other)
+    if other\seconds == 0 {
+        print("AbiSpAlignTest: FAIL extern bare statement")
+        return 2
+    }
+    print("ok sp-align extern call bare statement")
+
+    // 3. same call as a var initialiser (the shape that was "safe").
+    var rc: Int32 = Probe/Mark(&one)
+    if rc != 0 || one\seconds == 0 {
+        print("AbiSpAlignTest: FAIL var init shape")
+        return 3
+    }
+    print("ok sp-align var initialiser shape")
+
+    // 4. a three-argument extern: one Int32 + one pointer + one UInt64.  The
+    // byte count is zero, so nothing is written.
+    var byte: [1]UInt8
+    byte[0] = 0
+    let wrote: Int64 = Darwin/File/Write(1, &byte[0], 0)
+    if wrote < 0 {
+        print("AbiSpAlignTest: FAIL three-argument extern")
+        return 4
+    }
+    print("ok sp-align three-argument extern")
+
+    // 5. an imported module facade whose internals call the extern.
+    let now: Int64 = Time/Unix/Seconds()
+    if now <= 0 {
+        print("AbiSpAlignTest: FAIL imported module facade")
+        return 5
+    }
+    print("ok sp-align imported module facade")
+
+    print("AbiSpAlignTest: ok")
+    return 0
+}

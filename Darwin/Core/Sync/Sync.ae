@@ -1,0 +1,346 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/Core/Sync
+//
+// The Darwin compatibility facade over Darwin/System/sync.ae.  The opaque
+// pthread objects keep their exact Darwin arm64 sizes, so a caller may either
+// declare `Sync/Mutex` (this module) or the lower-level `Darwin/Mutex` type.
+//
+//     var mutex: Sync/Mutex
+//     Sync/Mutex/Init(&mutex)
+//     Sync/Mutex/Lock(&mutex)
+//     ...
+//     Sync/Mutex/Destroy(&mutex)
+//
+// Error convention (uniform across Darwin/Core): 0 on success, a negative
+// pthread error code on failure; `Sync/Error()` reports the positive code.
+//
+// Darwin note: POSIX unnamed semaphores are not implemented on macOS -- sem_init
+// returns ENOSYS (78).  The semaphore surface is bound and tested for that
+// behaviour; use a mutex + condition variable for real work.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\Sync
+import CORE\Darwin\Time
+
+// pthread_mutex_t 64 bytes, pthread_cond_t 48, pthread_rwlock_t 200,
+// pthread_once_t 16, sem_t 4 (Darwin arm64).
+struct Sync/Mutex {
+    words: [8]UInt64
+}
+
+struct Sync/Cond {
+    words: [6]UInt64
+}
+
+struct Sync/RwLock {
+    words: [25]UInt64
+}
+
+struct Sync/Once {
+    words: [2]UInt64
+}
+
+@packed
+struct Sync/Semaphore {
+    value: Int32
+}
+
+var g/sync/error: Int32 = 0
+
+func Sync/Error() : Int32 {
+    return g/sync/error
+}
+
+func Sync/Succeed() : Void {
+    g/sync/error = 0
+}
+
+func Sync/Fail(code: Int32) : Int32 {
+    if code <= 0 {
+        code = 1
+    }
+    g/sync/error = code
+    return -code
+}
+
+// ---------------------------------------------------------------------------
+// Mutex
+// ---------------------------------------------------------------------------
+
+func Sync/Mutex/Init(mutex: ptr<Sync/Mutex>) : Int32 {
+    let target: ptr<Darwin/Mutex> = cast<ptr<Darwin/Mutex>>(mutex)
+    let result: Int32 = Darwin/Mutex/init(target, Darwin/Mutex/Kind/Normal)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/Mutex/Init/Recursive(mutex: ptr<Sync/Mutex>) : Int32 {
+    let target: ptr<Darwin/Mutex> = cast<ptr<Darwin/Mutex>>(mutex)
+    let result: Int32 = Darwin/Mutex/init(target, Darwin/Mutex/Kind/Recursive)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/Mutex/Lock(mutex: ptr<Sync/Mutex>) : Int32 {
+    let target: ptr<Darwin/Mutex> = cast<ptr<Darwin/Mutex>>(mutex)
+    let result: Int32 = Darwin/Mutex/lock(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+// 0 when the lock was taken, -EBUSY (16) when another thread holds it.
+func Sync/Mutex/Try/Lock(mutex: ptr<Sync/Mutex>) : Int32 {
+    let target: ptr<Darwin/Mutex> = cast<ptr<Darwin/Mutex>>(mutex)
+    let result: Int32 = Darwin/Mutex/try/lock(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/Mutex/Unlock(mutex: ptr<Sync/Mutex>) : Int32 {
+    let target: ptr<Darwin/Mutex> = cast<ptr<Darwin/Mutex>>(mutex)
+    let result: Int32 = Darwin/Mutex/unlock(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/Mutex/Destroy(mutex: ptr<Sync/Mutex>) : Int32 {
+    let target: ptr<Darwin/Mutex> = cast<ptr<Darwin/Mutex>>(mutex)
+    let result: Int32 = Darwin/Mutex/destroy(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Condition variable
+// ---------------------------------------------------------------------------
+
+func Sync/Cond/Init(condition: ptr<Sync/Cond>) : Int32 {
+    let target: ptr<Darwin/Cond> = cast<ptr<Darwin/Cond>>(condition)
+    let result: Int32 = Darwin/Cond/init(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/Cond/Wait(condition: ptr<Sync/Cond>,
+                    mutex: ptr<Sync/Mutex>) : Int32 {
+    let cond/target: ptr<Darwin/Cond> = cast<ptr<Darwin/Cond>>(condition)
+    let mutex/target: ptr<Darwin/Mutex> = cast<ptr<Darwin/Mutex>>(mutex)
+    let result: Int32 = Darwin/Cond/wait(cond/target, mutex/target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+// Wait at most `millis` milliseconds of real time; -ETIMEDOUT (60) on expiry.
+func Sync/Cond/Timed/Wait(condition: ptr<Sync/Cond>,
+                          mutex: ptr<Sync/Mutex>,
+                          millis: UInt64) : Int32 {
+    var deadline: Darwin/Timespec
+    if Darwin/Time/Clock/Get(Darwin/Time/Clock/Real, &deadline) != 0 {
+        return Sync/Fail(Darwin/Errno/value())
+    }
+    let whole: UInt64 = millis ÷ 1000
+    let rest: UInt64 = millis - whole * 1000
+    deadline\seconds = deadline\seconds + cast<Int64>(whole)
+    deadline\nanos = deadline\nanos + cast<Int64>(rest) * 1000000
+    if deadline\nanos >= 1000000000 {
+        deadline\seconds = deadline\seconds + 1
+        deadline\nanos = deadline\nanos - 1000000000
+    }
+    let cond/target: ptr<Darwin/Cond> = cast<ptr<Darwin/Cond>>(condition)
+    let mutex/target: ptr<Darwin/Mutex> = cast<ptr<Darwin/Mutex>>(mutex)
+    let result: Int32 = Darwin/Cond/timed/wait(cond/target, mutex/target,
+                                               &deadline)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/Cond/Signal(condition: ptr<Sync/Cond>) : Int32 {
+    let target: ptr<Darwin/Cond> = cast<ptr<Darwin/Cond>>(condition)
+    let result: Int32 = Darwin/Cond/signal(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/Cond/Broadcast(condition: ptr<Sync/Cond>) : Int32 {
+    let target: ptr<Darwin/Cond> = cast<ptr<Darwin/Cond>>(condition)
+    let result: Int32 = Darwin/Cond/broadcast(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/Cond/Destroy(condition: ptr<Sync/Cond>) : Int32 {
+    let target: ptr<Darwin/Cond> = cast<ptr<Darwin/Cond>>(condition)
+    let result: Int32 = Darwin/Cond/destroy(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Reader/writer lock
+// ---------------------------------------------------------------------------
+
+func Sync/RwLock/Init(lock: ptr<Sync/RwLock>) : Int32 {
+    let target: ptr<Darwin/RwLock> = cast<ptr<Darwin/RwLock>>(lock)
+    let result: Int32 = Darwin/RwLock/init(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/RwLock/Read/Lock(lock: ptr<Sync/RwLock>) : Int32 {
+    let target: ptr<Darwin/RwLock> = cast<ptr<Darwin/RwLock>>(lock)
+    let result: Int32 = Darwin/RwLock/read/lock(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/RwLock/Write/Lock(lock: ptr<Sync/RwLock>) : Int32 {
+    let target: ptr<Darwin/RwLock> = cast<ptr<Darwin/RwLock>>(lock)
+    let result: Int32 = Darwin/RwLock/write/lock(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/RwLock/Unlock(lock: ptr<Sync/RwLock>) : Int32 {
+    let target: ptr<Darwin/RwLock> = cast<ptr<Darwin/RwLock>>(lock)
+    let result: Int32 = Darwin/RwLock/unlock(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/RwLock/Destroy(lock: ptr<Sync/RwLock>) : Int32 {
+    let target: ptr<Darwin/RwLock> = cast<ptr<Darwin/RwLock>>(lock)
+    let result: Int32 = Darwin/RwLock/destroy(target)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// One-time initialisation
+//
+// `routine` is a machine address: cast<UInt64>(Module/Function).
+// ---------------------------------------------------------------------------
+
+func Sync/Once/Init(once: ptr<Sync/Once>) : Void {
+    once\words[0] = 0
+    once\words[1] = 0
+}
+
+func Sync/Once/Perform(once: ptr<Sync/Once>, routine: UInt64) : Int32 {
+    if routine == 0 {
+        return Sync/Fail(Darwin/Status/Invalid/Argument)
+    }
+    let target: ptr<Darwin/Once> = cast<ptr<Darwin/Once>>(once)
+    let result: Int32 = Darwin/Once/perform(target, routine)
+    if result != 0 {
+        return Sync/Fail(result)
+    }
+    Sync/Succeed()
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Semaphore (ENOSYS on macOS; bound for ABI completeness)
+// ---------------------------------------------------------------------------
+
+func Sync/Semaphore/Init(semaphore: ptr<Sync/Semaphore>,
+                         value: UInt32) : Int32 {
+    let target: ptr<Darwin/Semaphore> = cast<ptr<Darwin/Semaphore>>(semaphore)
+    let result: Int32 = Darwin/Semaphore/init(target, value)
+    if result != 0 {
+        return Sync/Fail(Darwin/Errno/value())
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/Semaphore/Wait(semaphore: ptr<Sync/Semaphore>) : Int32 {
+    let target: ptr<Darwin/Semaphore> = cast<ptr<Darwin/Semaphore>>(semaphore)
+    let result: Int32 = Darwin/Semaphore/wait(target)
+    if result != 0 {
+        return Sync/Fail(Darwin/Errno/value())
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/Semaphore/Try/Wait(semaphore: ptr<Sync/Semaphore>) : Int32 {
+    let target: ptr<Darwin/Semaphore> = cast<ptr<Darwin/Semaphore>>(semaphore)
+    let result: Int32 = Darwin/Semaphore/try/wait(target)
+    if result != 0 {
+        return Sync/Fail(Darwin/Errno/value())
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/Semaphore/Post(semaphore: ptr<Sync/Semaphore>) : Int32 {
+    let target: ptr<Darwin/Semaphore> = cast<ptr<Darwin/Semaphore>>(semaphore)
+    let result: Int32 = Darwin/Semaphore/post(target)
+    if result != 0 {
+        return Sync/Fail(Darwin/Errno/value())
+    }
+    Sync/Succeed()
+    return 0
+}
+
+func Sync/Semaphore/Destroy(semaphore: ptr<Sync/Semaphore>) : Int32 {
+    let target: ptr<Darwin/Semaphore> = cast<ptr<Darwin/Semaphore>>(semaphore)
+    let result: Int32 = Darwin/Semaphore/destroy(target)
+    if result != 0 {
+        return Sync/Fail(Darwin/Errno/value())
+    }
+    Sync/Succeed()
+    return 0
+}

@@ -1,0 +1,662 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Darwin/UI/Window - the native macOS window shell and its chrome.
+//
+// A full-size-content titled NSWindow (transparent, hidden title bar) so the
+// backend owns the whole surface while the window can still become key:
+//
+//   contentView  NSView (container, layer backed)
+//     |- effect  NSVisualEffectView  underWindowBackground / behindWindow / active
+//     |- surface NSView (wantsLayer) - the backend bitmap lives in its layer
+//
+// The window is non-opaque with a clear background, so the visual effect view
+// blurs the desktop behind it (the macOS counterpart of Windows Mica) while the
+// bitmap stays transparent wherever the UI does not paint.  Chrome (title bar,
+// traffic lights, drag, double-click zoom) is drawn into the same bitmap and
+// hit-tested here; this file owns it because the Darwin module table has no
+// separate UI/Chrome entry.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend\Objc
+import CORE\UI\Backend\Cg
+import CORE\UI\Backend\Ct
+import CORE\UI\Backend\Theme
+
+let Darwin/UI/Chrome/Height: Float32 = 40.0
+let Darwin/UI/Chrome/None: UInt32 = 0
+let Darwin/UI/Chrome/Close: UInt32 = 1
+let Darwin/UI/Chrome/Miniaturize: UInt32 = 2
+let Darwin/UI/Chrome/Zoom: UInt32 = 3
+let Darwin/UI/Chrome/Caption: UInt32 = 4
+
+// NSVisualEffectMaterial / BlendingMode / State
+let Darwin/UI/Window/Material/Under/Window: UInt32 = 21
+let Darwin/UI/Window/Material/Hud: UInt32 = 13
+let Darwin/UI/Window/Blending/Behind: UInt32 = 0
+let Darwin/UI/Window/State/Active: UInt32 = 1
+
+// NSWindowStyleMask / NSBackingStoreType
+//
+// A *titled* window with NSWindowStyleMaskFullSizeContentView: the content view
+// covers the whole window (so our bitmap owns every pixel) while the window
+// keeps a title bar, which is what makes it eligible to become the key window.
+// A pure borderless (styleMask 0) NSWindow answers NO to canBecomeKeyWindow and
+// therefore never receives keyboard events; the transparent/hidden title bar
+// gives the same look without that limitation.
+let Darwin/UI/Window/Style/Full/Size: UInt32 = 32768
+let Darwin/UI/Window/Style/Borderless: UInt32 = 0
+let Darwin/UI/Window/Style/Chrome: UInt32 = 1
+let Darwin/UI/Window/Backing/Buffered: UInt32 = 2
+
+@packed
+struct Darwin/UI/Window/State {
+    created: Bool
+    visible: Bool
+    dark: Bool
+    window: ptr<UInt8>
+    container: ptr<UInt8>
+    effect: ptr<UInt8>
+    surface: ptr<UInt8>
+    width: Float32
+    height: Float32
+    origin/x: Double
+    origin/y: Double
+    frame/w: Double
+    frame/h: Double
+    dragging: Bool
+    drag/origin/x: Double
+    drag/origin/y: Double
+    drag/mouse/x: Double
+    drag/mouse/y: Double
+    click/time: Double
+    click/x: Double
+    click/y: Double
+    close/pending: Bool
+    title: [256]UInt8
+    title/length: UInt32
+}
+
+var Darwin/UI/Window/state: Darwin/UI/Window/State
+
+// ---------------------------------------------------------------------------
+// Geometry helpers (NSRect/NSPoint returns through NSInvocation)
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Window/Frame/Read() : Bool {
+    let window: ptr<UInt8> = Darwin/UI/Window/state\window
+    if window == nil {
+        return false
+    }
+    var geometry: Darwin/UI/Objc/Geom
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("frame"))
+    let ok: Bool = Darwin/UI/Objc/Invoke/Geom(window, selector, &geometry)
+    if !ok {
+        return false
+    }
+    Darwin/UI/Window/state\origin/x = geometry\a
+    Darwin/UI/Window/state\origin/y = geometry\b
+    Darwin/UI/Window/state\frame/w = geometry\c
+    Darwin/UI/Window/state\frame/h = geometry\d
+    return true
+}
+
+func Darwin/UI/Window/Mouse/Location(out: ptr<Darwin/UI/Objc/Geom>) : Bool {
+    let event/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSEvent"))
+    if event/class == nil {
+        return false
+    }
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("mouseLocation"))
+    return Darwin/UI/Objc/Invoke/Geom(event/class, selector, out)
+}
+
+// Display scale for this window's screen (2.0 on Retina).
+func Darwin/UI/Window/Scale() : Double {
+    let screen/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSScreen"))
+    if screen/class == nil {
+        return 2.0
+    }
+    let main/screen: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("mainScreen"))
+    let screen: ptr<UInt8> = Darwin/UI/Objc/Send0(screen/class, main/screen)
+    if screen == nil {
+        return 2.0
+    }
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("backingScaleFactor"))
+    let scale: Double = Darwin/UI/Objc/Send/D0(screen, selector)
+    if scale <= 0.0 {
+        return 2.0
+    }
+    return scale
+}
+
+func Darwin/UI/Window/Set/Title(title: ptr<UInt8>) : Void {
+    if title == nil {
+        return
+    }
+    var length: UInt64 = Darwin/UI/Objc/Text/Length(title)
+    if length > 255 {
+        length = 255
+    }
+    var index: UInt64 = 0
+    while index < length {
+        Darwin/UI/Window/state\title[index] = title[index]
+        index = index + 1
+    }
+    Darwin/UI/Window/state\title[length] = 0
+    Darwin/UI/Window/state\title/length = cast<UInt32>(length)
+    let window: ptr<UInt8> = Darwin/UI/Window/state\window
+    if window == nil {
+        return
+    }
+    let ns/title: ptr<UInt8> = Darwin/UI/Objc/String(title)
+    if ns/title == nil {
+        return
+    }
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setTitle:"))
+    Darwin/UI/Objc/Send1(window, selector, cast<UInt64>(ns/title))
+}
+
+// ---------------------------------------------------------------------------
+// Creation
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Window/Create(title: ptr<UInt8>, width: Int32, height: Int32,
+                             dark: Bool) : Bool {
+    if Darwin/UI/Window/state\created {
+        return true
+    }
+    if !Darwin/UI/Objc/Start() {
+        return false
+    }
+    if !Darwin/UI/Cg/Start() {
+        return false
+    }
+    if !Darwin/UI/Ct/Start() {
+        return false
+    }
+    Darwin/UI/Theme/Set/Forced(dark)
+
+    let app/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSApplication"))
+    let window/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSWindow"))
+    let view/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSView"))
+    let effect/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSVisualEffectView"))
+    if app/class == nil || window/class == nil || view/class == nil || effect/class == nil {
+        return false
+    }
+
+    let shared: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("sharedApplication"))
+    let app: ptr<UInt8> = Darwin/UI/Objc/Send0(app/class, shared)
+    if app == nil {
+        return false
+    }
+    // NSApplicationActivationPolicyRegular = 0: a normal Dock-visible app.
+    let policy: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setActivationPolicy:"))
+    Darwin/UI/Objc/Send1(app, policy, 0)
+
+    var logical/width: Float32 = width as Float32
+    var logical/height: Float32 = height as Float32
+    if logical/width < 320.0 {
+        logical/width = 320.0
+    }
+    if logical/height < 200.0 {
+        logical/height = 200.0
+    }
+    let w: Double = logical/width as Double
+    let h: Double = logical/height as Double
+
+    let alloc: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("alloc"))
+    let allocated: ptr<UInt8> = Darwin/UI/Objc/Send0(window/class, alloc)
+    if allocated == nil {
+        return false
+    }
+    let init/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("initWithContentRect:styleMask:backing:defer:"))
+    let style: UInt64 = cast<UInt64>(Darwin/UI/Window/Style/Chrome |
+                                     Darwin/UI/Window/Style/Full/Size)
+    let backing: UInt64 = cast<UInt64>(Darwin/UI/Window/Backing/Buffered)
+    let window: ptr<UInt8> = Darwin/UI/Objc/Send/Rect3(allocated, init/selector,
+                                                       100.0, 100.0, w, h,
+                                                       style, backing, 0)
+    if window == nil {
+        return false
+    }
+    Darwin/UI/Window/state\window = window
+    Darwin/UI/Window/state\dark = dark
+
+    // Pin the frame to the requested size (a titled window would otherwise add
+    // the title bar height) and make the title bar invisible: our bitmap draws
+    // the chrome, the window keeps only its key-window eligibility.
+    let frame/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setFrame:display:"))
+    Darwin/UI/Objc/Send/Rect1(window, frame/selector, 100.0, 100.0, w, h, 0)
+    let bar/transparent: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setTitlebarAppearsTransparent:"))
+    Darwin/UI/Objc/Send1(window, bar/transparent, 1)
+    let bar/visibility: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setTitleVisibility:"))
+    Darwin/UI/Objc/Send1(window, bar/visibility, 1)
+    let bar/movable: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setMovableByWindowBackground:"))
+    Darwin/UI/Objc/Send1(window, bar/movable, 0)
+    let standard/button: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("standardWindowButton:"))
+    let hide/button: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setHidden:"))
+    var button/index: UInt64 = 0
+    while button/index < 3 {
+        let button: ptr<UInt8> = Darwin/UI/Objc/Send1(window, standard/button, button/index)
+        if button != nil {
+            Darwin/UI/Objc/Send1(button, hide/button, 1)
+        }
+        button/index = button/index + 1
+    }
+
+    Darwin/UI/Window/Frame/Read()
+    var content/w: Double = w
+    var content/h: Double = h
+    if Darwin/UI/Window/state\frame/w > 1.0 && Darwin/UI/Window/state\frame/h > 1.0 {
+        content/w = Darwin/UI/Window/state\frame/w
+        content/h = Darwin/UI/Window/state\frame/h
+    }
+    Darwin/UI/Window/state\width = content/w as Float32
+    Darwin/UI/Window/state\height = content/h as Float32
+
+    let no/release: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setReleasedWhenClosed:"))
+    Darwin/UI/Objc/Send1(window, no/release, 0)
+    let opaque: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setOpaque:"))
+    Darwin/UI/Objc/Send1(window, opaque, 0)
+    let background: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setBackgroundColor:"))
+    let color/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSColor"))
+    if color/class != nil {
+        let clear/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("clearColor"))
+        let clear/color: ptr<UInt8> = Darwin/UI/Objc/Send0(color/class, clear/selector)
+        Darwin/UI/Objc/Send1(window, background, cast<UInt64>(clear/color))
+    }
+    let shadow: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setHasShadow:"))
+    Darwin/UI/Objc/Send1(window, shadow, 1)
+    let accepts/moves: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setAcceptsMouseMovedEvents:"))
+    Darwin/UI/Objc/Send1(window, accepts/moves, 1)
+
+    // Container view: the contentView that hosts the effect and surface layers.
+    let container/init: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("initWithFrame:"))
+    let container/alloc: ptr<UInt8> = Darwin/UI/Objc/Send0(view/class, alloc)
+    let container: ptr<UInt8> = Darwin/UI/Objc/Send/Rect(container/alloc, container/init,
+                                                         0.0, 0.0, content/w, content/h)
+    if container == nil {
+        return false
+    }
+    let wants/layer: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setWantsLayer:"))
+    Darwin/UI/Objc/Send1(container, wants/layer, 1)
+    let set/content: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setContentView:"))
+    Darwin/UI/Objc/Send1(window, set/content, cast<UInt64>(container))
+    Darwin/UI/Window/state\container = container
+
+    // Vibrancy layer.
+    let effect/alloc: ptr<UInt8> = Darwin/UI/Objc/Send0(effect/class, alloc)
+    let effect: ptr<UInt8> = Darwin/UI/Objc/Send/Rect(effect/alloc, container/init,
+                                                      0.0, 0.0, content/w, content/h)
+    if effect != nil {
+        let material: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setMaterial:"))
+        Darwin/UI/Objc/Send1(effect, material,
+                             cast<UInt64>(Darwin/UI/Window/Material/Under/Window))
+        let blending: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setBlendingMode:"))
+        Darwin/UI/Objc/Send1(effect, blending,
+                             cast<UInt64>(Darwin/UI/Window/Blending/Behind))
+        let state: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setState:"))
+        Darwin/UI/Objc/Send1(effect, state, cast<UInt64>(Darwin/UI/Window/State/Active))
+        let add: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("addSubview:"))
+        Darwin/UI/Objc/Send1(container, add, cast<UInt64>(effect))
+        let resizing: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setAutoresizingMask:"))
+        Darwin/UI/Objc/Send1(effect, resizing, 18)
+        Darwin/UI/Window/state\effect = effect
+    }
+
+    // Drawing surface above the vibrancy layer.
+    let surface/alloc: ptr<UInt8> = Darwin/UI/Objc/Send0(view/class, alloc)
+    let surface: ptr<UInt8> = Darwin/UI/Objc/Send/Rect(surface/alloc, container/init,
+                                                       0.0, 0.0, content/w, content/h)
+    if surface == nil {
+        return false
+    }
+    Darwin/UI/Objc/Send1(surface, wants/layer, 1)
+    let add/surface: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("addSubview:"))
+    Darwin/UI/Objc/Send1(container, add/surface, cast<UInt64>(surface))
+    let resizing: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setAutoresizingMask:"))
+    Darwin/UI/Objc/Send1(surface, resizing, 18)
+    Darwin/UI/Window/state\surface = surface
+
+    Darwin/UI/Theme/Apply(window, dark)
+    Darwin/UI/Window/Set/Title(title)
+
+    let center: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("center"))
+    Darwin/UI/Objc/Send0(window, center)
+    let front: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("makeKeyAndOrderFront:"))
+    Darwin/UI/Objc/Send1(window, front, 0)
+    let activate: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("activateIgnoringOtherApps:"))
+    Darwin/UI/Objc/Send1(app, activate, 1)
+
+    Darwin/UI/Window/Frame/Read()
+    Darwin/UI/Window/state\created = true
+    Darwin/UI/Window/state\visible = true
+    Darwin/UI/Window/state\close/pending = false
+    return true
+}
+
+func Darwin/UI/Window/Destroy() : Void {
+    let window: ptr<UInt8> = Darwin/UI/Window/state\window
+    if window != nil {
+        let shut: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("close"))
+        Darwin/UI/Objc/Send0(window, shut)
+        Darwin/UI/Objc/Release(window)
+    }
+    Darwin/UI/Window/state\window = nil
+    Darwin/UI/Window/state\container = nil
+    Darwin/UI/Window/state\effect = nil
+    Darwin/UI/Window/state\surface = nil
+    Darwin/UI/Window/state\created = false
+    Darwin/UI/Window/state\visible = false
+}
+
+func Darwin/UI/Window/Layer() : ptr<UInt8> {
+    let surface: ptr<UInt8> = Darwin/UI/Window/state\surface
+    if surface == nil {
+        return nil
+    }
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("layer"))
+    return Darwin/UI/Objc/Send0(surface, selector)
+}
+
+func Darwin/UI/Window/Client/Size(w: ptr<Float32>, h: ptr<Float32>) : Void {
+    if w != nil {
+        w[0] = Darwin/UI/Window/state\width
+    }
+    if h != nil {
+        h[0] = Darwin/UI/Window/state\height
+    }
+}
+
+// Re-read the window frame after a zoom/resize so the client size (and the
+// bitmap that follows it) tracks the real surface.
+func Darwin/UI/Window/Sync() : Void {
+    if Darwin/UI/Window/state\window == nil {
+        return
+    }
+    if !Darwin/UI/Window/Frame/Read() {
+        return
+    }
+    let width: Float32 = Darwin/UI/Window/state\frame/w as Float32
+    let height: Float32 = Darwin/UI/Window/state\frame/h as Float32
+    if width > 0.0 && height > 0.0 {
+        Darwin/UI/Window/state\width = width
+        Darwin/UI/Window/state\height = height
+    }
+}
+
+func Darwin/UI/Window/Is/Visible() : Bool {
+    let window: ptr<UInt8> = Darwin/UI/Window/state\window
+    if window == nil {
+        return false
+    }
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("isVisible"))
+    return Darwin/UI/Objc/Send/Int(window, selector) != 0
+}
+
+func Darwin/UI/Window/Is/Key() : Bool {
+    let window: ptr<UInt8> = Darwin/UI/Window/state\window
+    if window == nil {
+        return false
+    }
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("isKeyWindow"))
+    return Darwin/UI/Objc/Send/Int(window, selector) != 0
+}
+
+func Darwin/UI/Window/Close() : Void {
+    let window: ptr<UInt8> = Darwin/UI/Window/state\window
+    if window == nil {
+        return
+    }
+    let shut: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("close"))
+    Darwin/UI/Objc/Send0(window, shut)
+    Darwin/UI/Window/state\visible = false
+    Darwin/UI/Window/state\close/pending = true
+}
+
+// ---------------------------------------------------------------------------
+// Chrome: drawing
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Chrome/Active/Hover(hover: UInt32, button: UInt32) : Bool {
+    return hover == button && button != Darwin/UI/Chrome/None
+}
+
+func Darwin/UI/Chrome/Draw/Glyph(context: ptr<UInt8>, button: UInt32, center/x: Double,
+                                 center/y: Double, radius: Double) : Void {
+    let inset: Double = radius * 0.42
+    Darwin/UI/Cg/Stroke/Color(context, 0.25, 0.13, 0.08, 0.85)
+    Darwin/UI/Cg/Line/Width(context, 1.4)
+    Darwin/UI/Cg/Line/Cap(context, Darwin/UI/Cg/Line/Cap/Round)
+    if button == Darwin/UI/Chrome/Close {
+        Darwin/UI/Cg/Stroke/Line(context, center/x - inset, center/y - inset,
+                                 center/x + inset, center/y + inset)
+        Darwin/UI/Cg/Stroke/Line(context, center/x - inset, center/y + inset,
+                                 center/x + inset, center/y - inset)
+        return
+    }
+    if button == Darwin/UI/Chrome/Miniaturize {
+        Darwin/UI/Cg/Stroke/Line(context, center/x - inset, center/y,
+                                 center/x + inset, center/y)
+        return
+    }
+    if button == Darwin/UI/Chrome/Zoom {
+        Darwin/UI/Cg/Stroke/Line(context, center/x - inset, center/y - inset,
+                                 center/x + inset, center/y - inset)
+        Darwin/UI/Cg/Stroke/Line(context, center/x - inset, center/y + inset,
+                                 center/x + inset, center/y + inset)
+        return
+    }
+}
+
+func Darwin/UI/Chrome/Draw(context: ptr<UInt8>, width: Double, dark: Bool, hover: UInt32,
+                           focused: Bool) : Void {
+    if context == nil {
+        return
+    }
+    let height: Double = Darwin/UI/Chrome/Height as Double
+    // A translucent scrim keeps the title readable over bright or dark desktop
+    // content while still letting the vibrancy show through.
+    if dark {
+        Darwin/UI/Cg/Fill/Color(context, 0.0, 0.0, 0.0, 0.20)
+    } else {
+        Darwin/UI/Cg/Fill/Color(context, 1.0, 1.0, 1.0, 0.28)
+    }
+    Darwin/UI/Cg/Fill/Rect(context, 0.0, 0.0, width, height)
+    // A hairline under the title bar separates chrome from content without
+    // hiding the vibrancy behind it.
+    var line/r: Double = 0.0
+    var line/g: Double = 0.0
+    var line/b: Double = 0.0
+    var line/a: Double = 0.10
+    if dark {
+        line/r = 1.0
+        line/g = 1.0
+        line/b = 1.0
+        line/a = 0.10
+    } else {
+        line/r = 0.0
+        line/g = 0.0
+        line/b = 0.0
+        line/a = 0.10
+    }
+    Darwin/UI/Cg/Stroke/Color(context, line/r, line/g, line/b, line/a)
+    Darwin/UI/Cg/Line/Width(context, 1.0)
+    Darwin/UI/Cg/Stroke/Line(context, 0.0, height - 0.5, width, height - 0.5)
+
+    // Traffic lights: close / minimise / zoom at 20, 40, 60 dip.
+    let radius: Double = 6.0
+    let center/y: Double = height * 0.5
+    var close/r: Double = 1.0
+    var close/g: Double = 0.37
+    var close/b: Double = 0.34
+    var min/r: Double = 0.99
+    var min/g: Double = 0.74
+    var min/b: Double = 0.18
+    var zoom/r: Double = 0.16
+    var zoom/g: Double = 0.78
+    var zoom/b: Double = 0.25
+    if !focused {
+        close/r = 0.62
+        close/g = 0.62
+        close/b = 0.64
+        min/r = 0.62
+        min/g = 0.62
+        min/b = 0.64
+        zoom/r = 0.62
+        zoom/g = 0.62
+        zoom/b = 0.64
+    }
+    Darwin/UI/Cg/Fill/Color(context, close/r, close/g, close/b, 1.0)
+    Darwin/UI/Cg/Fill/Round(context, 20.0 - radius, center/y - radius, radius * 2.0,
+                            radius * 2.0, radius)
+    Darwin/UI/Cg/Fill/Color(context, min/r, min/g, min/b, 1.0)
+    Darwin/UI/Cg/Fill/Round(context, 40.0 - radius, center/y - radius, radius * 2.0,
+                            radius * 2.0, radius)
+    Darwin/UI/Cg/Fill/Color(context, zoom/r, zoom/g, zoom/b, 1.0)
+    Darwin/UI/Cg/Fill/Round(context, 60.0 - radius, center/y - radius, radius * 2.0,
+                            radius * 2.0, radius)
+
+    if hover == Darwin/UI/Chrome/Close {
+        Darwin/UI/Chrome/Draw/Glyph(context, Darwin/UI/Chrome/Close, 20.0, center/y, radius)
+    } else if hover == Darwin/UI/Chrome/Miniaturize {
+        Darwin/UI/Chrome/Draw/Glyph(context, Darwin/UI/Chrome/Miniaturize, 40.0, center/y,
+                                    radius)
+    } else if hover == Darwin/UI/Chrome/Zoom {
+        Darwin/UI/Chrome/Draw/Glyph(context, Darwin/UI/Chrome/Zoom, 60.0, center/y, radius)
+    }
+
+    // Title, centred in the bar.
+    if Darwin/UI/Window/state\title/length > 0 {
+        var style: UI/TextStyle
+        UI/TextStyle/init(&style, nil, 13.0, 600 as UInt16)
+        style\align = UI/Text/Align/Center
+        var ink: UI/Color
+        if dark {
+            UI/Color/init(&ink, 0.94, 0.94, 0.96, 1.0)
+        } else {
+            UI/Color/init(&ink, 0.12, 0.12, 0.14, 1.0)
+        }
+        let title: ptr<UInt8> = &Darwin/UI/Window/state\title[0]
+        let length: UInt64 = cast<UInt64>(Darwin/UI/Window/state\title/length)
+        Darwin/UI/Ct/Draw(context, title, length, &style, &ink, 84.0, 0.0,
+                          width - 168.0, height)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chrome: hit testing and window actions
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Chrome/Hit(x: Double, y: Double) : UInt32 {
+    let height: Double = Darwin/UI/Chrome/Height as Double
+    if y < 0.0 || y >= height {
+        return Darwin/UI/Chrome/None
+    }
+    let radius: Double = 6.0
+    let center/y: Double = height * 0.5
+    // Generous 18-dip targets around the three lights.
+    if x >= 20.0 - radius - 6.0 && x <= 20.0 + radius + 6.0 &&
+       y >= center/y - radius - 6.0 && y <= center/y + radius + 6.0 {
+        return Darwin/UI/Chrome/Close
+    }
+    if x >= 40.0 - radius - 6.0 && x <= 40.0 + radius + 6.0 &&
+       y >= center/y - radius - 6.0 && y <= center/y + radius + 6.0 {
+        return Darwin/UI/Chrome/Miniaturize
+    }
+    if x >= 60.0 - radius - 6.0 && x <= 60.0 + radius + 6.0 &&
+       y >= center/y - radius - 6.0 && y <= center/y + radius + 6.0 {
+        return Darwin/UI/Chrome/Zoom
+    }
+    return Darwin/UI/Chrome/Caption
+}
+
+func Darwin/UI/Chrome/Begin/Drag(screen/x: Double, screen/y: Double) : Void {
+    if !Darwin/UI/Window/Frame/Read() {
+        return
+    }
+    Darwin/UI/Window/state\dragging = true
+    Darwin/UI/Window/state\drag/origin/x = Darwin/UI/Window/state\origin/x
+    Darwin/UI/Window/state\drag/origin/y = Darwin/UI/Window/state\origin/y
+    Darwin/UI/Window/state\drag/mouse/x = screen/x
+    Darwin/UI/Window/state\drag/mouse/y = screen/y
+}
+
+func Darwin/UI/Chrome/Drag/To(screen/x: Double, screen/y: Double) : Void {
+    if !Darwin/UI/Window/state\dragging {
+        return
+    }
+    let window: ptr<UInt8> = Darwin/UI/Window/state\window
+    if window == nil {
+        return
+    }
+    let dx: Double = screen/x - Darwin/UI/Window/state\drag/mouse/x
+    let dy: Double = screen/y - Darwin/UI/Window/state\drag/mouse/y
+    let target/x: Double = Darwin/UI/Window/state\drag/origin/x + dx
+    let target/y: Double = Darwin/UI/Window/state\drag/origin/y + dy
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setFrameOrigin:"))
+    Darwin/UI/Objc/Send/D2(window, selector, target/x, target/y)
+    Darwin/UI/Window/state\origin/x = target/x
+    Darwin/UI/Window/state\origin/y = target/y
+}
+
+func Darwin/UI/Chrome/End/Drag() : Void {
+    Darwin/UI/Window/state\dragging = false
+}
+
+// Double-click on the caption toggles zoom, as the native title bar does.
+func Darwin/UI/Chrome/Click/Title(screen/x: Double, screen/y: Double) : Void {
+    let now: Double = Darwin/UI/Objc/Time/Now()
+    let previous: Double = Darwin/UI/Window/state\click/time
+    let window: ptr<UInt8> = Darwin/UI/Window/state\window
+    if window == nil {
+        return
+    }
+    var zoomed: Bool = false
+    if now - previous < 0.45 {
+        let zoom/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("zoom:"))
+        Darwin/UI/Objc/Send1(window, zoom/selector, 0)
+        zoomed = true
+        Darwin/UI/Window/Frame/Read()
+        Darwin/UI/Window/state\width = Darwin/UI/Window/state\frame/w as Float32
+        Darwin/UI/Window/state\height = Darwin/UI/Window/state\frame/h as Float32
+    }
+    Darwin/UI/Window/state\click/time = now
+    Darwin/UI/Window/state\click/x = screen/x
+    Darwin/UI/Window/state\click/y = screen/y
+    if !zoomed {
+        Darwin/UI/Chrome/Begin/Drag(screen/x, screen/y)
+    }
+}
+
+func Darwin/UI/Chrome/Perform(button: UInt32) : Void {
+    let window: ptr<UInt8> = Darwin/UI/Window/state\window
+    if window == nil {
+        return
+    }
+    if button == Darwin/UI/Chrome/Close {
+        Darwin/UI/Window/Close()
+        return
+    }
+    if button == Darwin/UI/Chrome/Miniaturize {
+        let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("miniaturize:"))
+        Darwin/UI/Objc/Send1(window, selector, 0)
+        return
+    }
+    if button == Darwin/UI/Chrome/Zoom {
+        let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("zoom:"))
+        Darwin/UI/Objc/Send1(window, selector, 0)
+        Darwin/UI/Window/Frame/Read()
+        return
+    }
+}
+
+func Darwin/UI/Chrome/Cursor(x: Double, y: Double) : UInt32 {
+    let hit: UInt32 = Darwin/UI/Chrome/Hit(x, y)
+    if hit == Darwin/UI/Chrome/None {
+        return UI/Cursor/Arrow
+    }
+    if hit == Darwin/UI/Chrome/Caption {
+        return UI/Cursor/Arrow
+    }
+    return UI/Cursor/Hand
+}

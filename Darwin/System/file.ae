@@ -349,7 +349,7 @@ func Darwin/File/Select(width: Int32, read/set: ptr<Darwin/FdSet>,
     var milliseconds: Int32 = -1
     if timeout != nil {
         let seconds: Int64 = timeout\seconds
-        let micros: Int64 = timeout\micros
+        let micros: Int64 = timeout\micros as Int64
         milliseconds = cast<Int32>(seconds * 1000 + micros ÷ 1000)
     }
     let ready: Int32 = Darwin/File/Poll(&entries[0], cast<UInt32>(count),

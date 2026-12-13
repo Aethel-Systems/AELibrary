@@ -1,0 +1,190 @@
+// ---------------------------------------------------------------------------
+// DarwinCoreProcessTest - exercises the Darwin/Core Process facade.
+//
+// Identity, argv, environment mutation and a real spawn+wait round trip:
+// /bin/sh is started with argv ["/bin/sh", "-c", "exit 7"] and the wait status
+// must decode to an exit code of 7.
+//
+// Build/run on the Mac:
+//   aethelc Darwin/tests/DarwinCoreProcessTest.ae --format macos -o /tmp/DarwinCoreProcessTest
+//   /tmp/DarwinCoreProcessTest
+// ---------------------------------------------------------------------------
+
+import CORE\Process\Process
+import CORE\Memory\Allocator
+import CORE\Darwin\System
+import CORE\Darwin\File
+
+func Test/Equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var index: Int32 = 0
+    loop {
+        let left: UInt8 = a[index]
+        let right: UInt8 = b[index]
+        if left != right {
+            return false
+        }
+        if left == 0 {
+            return true
+        }
+        index = index + 1
+    }
+    return false
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = cast<UInt64>(code)
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    var text: [24]UInt8
+    var position: Int32 = 0
+    while count > 0 {
+        count = count - 1
+        text[position] = digits[count]
+        position = position + 1
+    }
+    text[position] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(position + 1))
+    return code
+}
+
+// Spawn "/bin/sh -c <command>", wait for it, and return the exit status code
+// through the pointer (-1 marks a failure to spawn or wait).
+func Test/Shell(command: ptr<UInt8>, out/status: ptr<Int32>) : Int32 {
+    let table: ptr<ptr<UInt8>> = cast<ptr<ptr<UInt8>>>(Mem/Alloc(48))
+    if table == nil {
+        return -1
+    }
+    table[0] = cast<ptr<UInt8>>("/bin/sh")
+    table[1] = cast<ptr<UInt8>>("-c")
+    table[2] = command
+    table[3] = nil
+    var pid: Int32 = 0
+    if Process/Spawn(cast<ptr<UInt8>>("/bin/sh"), table, nil, &pid) != 0 {
+        Mem/Free(cast<ptr<UInt8>>(table))
+        return -1
+    }
+    Mem/Free(cast<ptr<UInt8>>(table))
+    var status: Int32 = 0
+    if Process/Wait(pid, &status) != pid {
+        return -1
+    }
+    out/status[0] = status
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    // --- Identity ---------------------------------------------------------
+    let pid: Int32 = Process/Id()
+    if pid <= 0 {
+        return Test/Fail(1)
+    }
+    if Process/Parent/Id() <= 0 {
+        return Test/Fail(2)
+    }
+    if Process/User/Id() < 0 || Process/Group/Id() < 0 {
+        return Test/Fail(3)
+    }
+    if Process/Effective/User/Id() != Process/User/Id() {
+        return Test/Fail(4)
+    }
+    if Process/Effective/Group/Id() != Process/Group/Id() {
+        return Test/Fail(5)
+    }
+
+    // --- argv -------------------------------------------------------------
+    if Args/Count() < 1 {
+        return Test/Fail(6)
+    }
+    if Args/Vector() == nil {
+        return Test/Fail(7)
+    }
+    let program: ptr<UInt8> = Args/Get(0)
+    if program == nil || program[0] == 0 {
+        return Test/Fail(8)
+    }
+
+    // --- Environment ------------------------------------------------------
+    if Env/Get(cast<ptr<UInt8>>("PATH")) == nil {
+        return Test/Fail(9)
+    }
+    if Env/Count() < 1 {
+        return Test/Fail(10)
+    }
+    if Env/Vector() == nil {
+        return Test/Fail(11)
+    }
+    let name: ptr<UInt8> = cast<ptr<UInt8>>("AEL_DARWIN_CORE_PROCESS")
+    let value: ptr<UInt8> = cast<ptr<UInt8>>("core")
+    if Env/Set(name, value) != 0 {
+        return Test/Fail(12)
+    }
+    let read/back: ptr<UInt8> = Env/Get(name)
+    if read/back == nil {
+        return Test/Fail(13)
+    }
+    if !Test/Equal(read/back, value) {
+        return Test/Fail(14)
+    }
+    if Env/Unset(name) != 0 {
+        return Test/Fail(15)
+    }
+    if Env/Get(name) != nil {
+        return Test/Fail(16)
+    }
+
+    // --- Spawn + wait: exit code 7 ---------------------------------------
+    var status: Int32 = 0
+    if Test/Shell(cast<ptr<UInt8>>("exit 7"), &status) != 0 {
+        return Test/Fail(17)
+    }
+    if !Process/Status/Exited(status) {
+        return Test/Fail(18)
+    }
+    if Process/Status/Code(status) != 7 {
+        return Test/Fail(19)
+    }
+    if Process/Status/Signalled(status) {
+        return Test/Fail(20)
+    }
+
+    // --- Spawn + wait: exit code 0 ---------------------------------------
+    if Test/Shell(cast<ptr<UInt8>>("exit 0"), &status) != 0 {
+        return Test/Fail(21)
+    }
+    if !Process/Status/Exited(status) || Process/Status/Code(status) != 0 {
+        return Test/Fail(22)
+    }
+
+    // --- Spawning a missing program reports ENOENT as a negative code ----
+    let missing/path: ptr<UInt8> = cast<ptr<UInt8>>("/tmp/ael-darwin-core-process-missing")
+    let missing/table: ptr<ptr<UInt8>> = cast<ptr<ptr<UInt8>>>(Mem/Alloc(24))
+    if missing/table == nil {
+        return Test/Fail(26)
+    }
+    missing/table[0] = missing/path
+    missing/table[1] = nil
+    var missing/pid: Int32 = 0
+    if Process/Spawn(missing/path, missing/table, nil, &missing/pid) != -2 {
+        Mem/Free(cast<ptr<UInt8>>(missing/table))
+        return Test/Fail(23)
+    }
+    Mem/Free(cast<ptr<UInt8>>(missing/table))
+    if Process/Error() != 2 {
+        return Test/Fail(24)
+    }
+
+    // --- Signal 0 probes for existence without delivering a signal -------
+    if Process/Signal/Send(pid, 0) != 0 {
+        return Test/Fail(25)
+    }
+
+    print("DarwinCoreProcessTest: ok")
+    return 0
+}

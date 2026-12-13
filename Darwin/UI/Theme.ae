@@ -1,0 +1,165 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Darwin/UI/Theme - macOS appearance and accent colour for AethUI.
+//
+// Dark mode comes from the application's effective NSAppearance (the window is
+// pinned to DarkAqua/Aqua so the visual effect view and the Core palette agree).
+// The accent is the system control accent, converted from its CGColor; when the
+// colour is not a plain component colour the backend falls back to system blue.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend\Objc
+import CORE\UI\Backend\Cg
+
+@packed
+struct Darwin/UI/Theme/State {
+    started: Bool
+    dark: Bool
+    forced: Bool
+    has/accent: Bool
+}
+
+var Darwin/UI/Theme/state: Darwin/UI/Theme/State
+var Darwin/UI/Theme/accent: UI/Color
+
+func Darwin/UI/Theme/App() : ptr<UInt8> {
+    let app/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSApplication"))
+    if app/class == nil {
+        return nil
+    }
+    let shared: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("sharedApplication"))
+    return Darwin/UI/Objc/Send0(app/class, shared)
+}
+
+// True when the appearance name contains "Dark" (DarkAqua and the high-contrast
+// variants all share that word).
+func Darwin/UI/Theme/Appearance/Dark() : Bool {
+    let app: ptr<UInt8> = Darwin/UI/Theme/App()
+    if app == nil {
+        return false
+    }
+    let effective: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("effectiveAppearance"))
+    let appearance/object: ptr<UInt8> = Darwin/UI/Objc/Send0(app, effective)
+    if appearance/object == nil {
+        return false
+    }
+    let name/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("name"))
+    let name: ptr<UInt8> = Darwin/UI/Objc/Send0(appearance/object, name/selector)
+    if name == nil {
+        return false
+    }
+    let data: ptr<UInt8> = Darwin/UI/Objc/String/Bytes(name)
+    if data == nil {
+        return false
+    }
+    let needle: ptr<UInt8> = cast<ptr<UInt8>>("Dark")
+    return Darwin/UI/Objc/Text/Find(data, needle) >= 0
+}
+
+func Darwin/UI/Theme/Refresh() : Bool {
+    if !Darwin/UI/Objc/Start() {
+        return false
+    }
+    if !Darwin/UI/Cg/Start() {
+        return false
+    }
+    Darwin/UI/Theme/state\dark = Darwin/UI/Theme/Appearance/Dark()
+    Darwin/UI/Theme/state\has/accent = Darwin/UI/Theme/Read/Accent()
+    Darwin/UI/Theme/state\started = true
+    return true
+}
+
+func Darwin/UI/Theme/Read/Accent() : Bool {
+    let color/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSColor"))
+    if color/class == nil {
+        return false
+    }
+    let accent/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("controlAccentColor"))
+    let color: ptr<UInt8> = Darwin/UI/Objc/Send0(color/class, accent/selector)
+    if color == nil {
+        return false
+    }
+    let cg/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("CGColor"))
+    let cg/color: ptr<UInt8> = Darwin/UI/Objc/Send0(color, cg/selector)
+    if cg/color == nil {
+        return false
+    }
+    var components: [4]Double
+    let count: UInt32 = Darwin/UI/Cg/Color/Components(cg/color, &components[0])
+    if count < 3 {
+        return false
+    }
+    Darwin/UI/Theme/accent\r = components[0] as Float32
+    Darwin/UI/Theme/accent\g = components[1] as Float32
+    Darwin/UI/Theme/accent\b = components[2] as Float32
+    Darwin/UI/Theme/accent\a = 1.0
+    return true
+}
+
+func Darwin/UI/Theme/Is/Dark() : Bool {
+    if !Darwin/UI/Theme/state\started {
+        Darwin/UI/Theme/Refresh()
+    }
+    return Darwin/UI/Theme/state\dark
+}
+
+func Darwin/UI/Theme/Set/Forced(dark: Bool) : Void {
+    Darwin/UI/Theme/state\forced = true
+    Darwin/UI/Theme/state\dark = dark
+}
+
+// The Core palette's background, mirrored so `begin()` can paint an opaque
+// window without reaching through the shadowed UI/Theme module.  The values are
+// UI/Theme/light and UI/Theme/dark from Core/UI/Theme.ae.
+func Darwin/UI/Theme/Background(out: ptr<UI/Color>) : Void {
+    if out == nil {
+        return
+    }
+    if Darwin/UI/Theme/state\dark {
+        UI/Color/init(out, 0.118, 0.122, 0.133, 1.0)
+        return
+    }
+    UI/Color/init(out, 0.960, 0.965, 0.972, 1.0)
+}
+
+func Darwin/UI/Theme/Accent(out: ptr<UI/Color>) : Bool {
+    if out == nil {
+        return false
+    }
+    if !Darwin/UI/Theme/state\started {
+        Darwin/UI/Theme/Refresh()
+    }
+    if Darwin/UI/Theme/state\has/accent {
+        UI/Color/copy(out, &Darwin/UI/Theme/accent)
+        return true
+    }
+    // System blue as the documented fallback.
+    UI/Color/init(out, 0.0, 0.478, 1.0, 1.0)
+    return false
+}
+
+// Pin the window to the requested appearance so NSVisualEffectView renders the
+// matching material.
+func Darwin/UI/Theme/Apply(window: ptr<UInt8>, dark: Bool) : Bool {
+    if window == nil {
+        return false
+    }
+    let appearance/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSAppearance"))
+    if appearance/class == nil {
+        return false
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("appearanceNamed:"))
+    var name: ptr<UInt8> = cast<ptr<UInt8>>("NSAppearanceNameAqua")
+    if dark {
+        name = cast<ptr<UInt8>>("NSAppearanceNameDarkAqua")
+    }
+    let title: ptr<UInt8> = Darwin/UI/Objc/String(name)
+    let appearance: ptr<UInt8> = Darwin/UI/Objc/Send1(appearance/class, factory,
+                                                      cast<UInt64>(title))
+    if appearance == nil {
+        return false
+    }
+    let set/appearance: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setAppearance:"))
+    Darwin/UI/Objc/Send1(window, set/appearance, cast<UInt64>(appearance))
+    return true
+}

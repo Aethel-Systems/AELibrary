@@ -1,0 +1,178 @@
+// ---------------------------------------------------------------------------
+// DarwinCoreTimeTest - exercises the Darwin/Core Time facade.
+//
+// The ISO-8601 assertions use two fixed Unix instants so the expected text is
+// a fact, not a re-computation: 0 -> "1970-01-01T00:00:00Z" and
+// 1000000000 -> "2001-09-09T01:46:40Z".
+//
+// Build/run on the Mac:
+//   aethelc Darwin/tests/DarwinCoreTimeTest.ae --format macos -o /tmp/DarwinCoreTimeTest
+//   /tmp/DarwinCoreTimeTest
+// ---------------------------------------------------------------------------
+
+import CORE\Time\Time
+import CORE\Darwin\System
+import CORE\Darwin\File
+
+var g/buffer: [256]UInt8
+
+func Test/Equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var index: Int32 = 0
+    loop {
+        let left: UInt8 = a[index]
+        let right: UInt8 = b[index]
+        if left != right {
+            return false
+        }
+        if left == 0 {
+            return true
+        }
+        index = index + 1
+    }
+    return false
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = cast<UInt64>(code)
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    var text: [24]UInt8
+    var position: Int32 = 0
+    while count > 0 {
+        count = count - 1
+        text[position] = digits[count]
+        position = position + 1
+    }
+    text[position] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(position + 1))
+    return code
+}
+
+@entry
+func app/start() : Int32 {
+    // --- Wall clock -------------------------------------------------------
+    let seconds: Int64 = Time/Unix/Seconds()
+    if seconds < 1700000000 {
+        return Test/Fail(1)
+    }
+    if seconds > 4102444800 {
+        return Test/Fail(2)
+    }
+    let millis: Int64 = Time/Unix/Millis()
+    if millis ÷ 1000 < seconds - 5 || millis ÷ 1000 > seconds + 5 {
+        return Test/Fail(3)
+    }
+    let micros: Int64 = Time/Unix/Micros()
+    if micros ÷ 1000000 < seconds - 5 || micros ÷ 1000000 > seconds + 5 {
+        return Test/Fail(4)
+    }
+
+    // --- Monotonic clock --------------------------------------------------
+    let first: UInt64 = Time/Monotonic/Nanos()
+    if first == 0 {
+        return Test/Fail(5)
+    }
+    let first/millis: UInt64 = Time/Monotonic/Millis()
+    let consistent: UInt64 = Time/Monotonic/Nanos() ÷ 1000000
+    if consistent < first/millis || consistent > first/millis + 2 {
+        return Test/Fail(6)
+    }
+    if Time/Sleep/Millis(10) != 0 {
+        return Test/Fail(7)
+    }
+    let second: UInt64 = Time/Monotonic/Nanos()
+    if second <= first {
+        return Test/Fail(8)
+    }
+    if second - first < 5000000 {
+        return Test/Fail(9)
+    }
+    if second - first > 2000000000 {
+        return Test/Fail(10)
+    }
+    if Time/Sleep/Micros(1000) != 0 {
+        return Test/Fail(11)
+    }
+    if Time/Sleep/Nanos(1000000) != 0 {
+        return Test/Fail(12)
+    }
+
+    // --- ISO 8601 for the current instant --------------------------------
+    let stamp/length: UInt64 = Time/Iso8601(&g/buffer[0], 256)
+    if stamp/length != 20 {
+        return Test/Fail(13)
+    }
+    if g/buffer[4] != 45 || g/buffer[7] != 45 {
+        return Test/Fail(14)
+    }
+    if g/buffer[10] != 84 || g/buffer[19] != 90 {
+        return Test/Fail(15)
+    }
+    if g/buffer[13] != 58 || g/buffer[16] != 58 {
+        return Test/Fail(16)
+    }
+    if g/buffer[0] != 50 {
+        return Test/Fail(17)
+    }
+
+    // --- ISO 8601 at fixed instants --------------------------------------
+    if Time/Iso8601/At(&g/buffer[0], 256, 0) != 20 {
+        return Test/Fail(18)
+    }
+    if !Test/Equal(&g/buffer[0], cast<ptr<UInt8>>("1970-01-01T00:00:00Z")) {
+        return Test/Fail(19)
+    }
+    if Time/Iso8601/At(&g/buffer[0], 256, 1000000000) != 20 {
+        return Test/Fail(20)
+    }
+    if !Test/Equal(&g/buffer[0], cast<ptr<UInt8>>("2001-09-09T01:46:40Z")) {
+        return Test/Fail(21)
+    }
+    // A buffer that cannot hold the stamp reports 0 rather than truncating.
+    if Time/Iso8601/At(&g/buffer[0], 5, 0) != 0 {
+        return Test/Fail(22)
+    }
+
+    // --- strftime patterns ------------------------------------------------
+    if Time/Format/Utc(&g/buffer[0], 256, cast<ptr<UInt8>>("%Y"), 0) != 4 {
+        return Test/Fail(23)
+    }
+    if !Test/Equal(&g/buffer[0], cast<ptr<UInt8>>("1970")) {
+        return Test/Fail(24)
+    }
+
+    // --- Calendar breakdown ----------------------------------------------
+    var tm: Darwin/Tm
+    if !Time/Utc/Breakdown(&tm, 1000000000) {
+        return Test/Fail(25)
+    }
+    // struct tm stores tm_year as years since 1900 and tm_mon from 0; the
+    // facade helpers return the calendar values.
+    if Time/Year/Of(&tm) != 2001 || Time/Month/Of(&tm) != 9 || tm\day != 9 {
+        return Test/Fail(26)
+    }
+    if tm\hours != 1 || tm\minutes != 46 || tm\seconds != 40 {
+        return Test/Fail(27)
+    }
+    if tm\weekday != 0 {
+        return Test/Fail(28)
+    }
+    if !Time/Utc/Breakdown(&tm, 0) {
+        return Test/Fail(29)
+    }
+    if Time/Year/Of(&tm) != 1970 || Time/Month/Of(&tm) != 1 || tm\day != 1 {
+        return Test/Fail(30)
+    }
+    if tm\hours != 0 || tm\minutes != 0 || tm\seconds != 0 {
+        return Test/Fail(31)
+    }
+
+    print("DarwinCoreTimeTest: ok")
+    return 0
+}

@@ -1,0 +1,282 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Darwin/UI/Ime - Chinese (and any input-method) composition for
+// AethUI, delegated to an AppKit field editor.
+//
+// The backend does not implement NSTextInputClient.  Instead it keeps a
+// transparent, borderless NSTextField positioned at the caret.  While a
+// composition is live the field is the window's first responder, so AppKit runs
+// the real input method (candidate window included) and the backend only mirrors
+// the field's string back into UI/Event/Ime/Start|Update|End.  Key events are
+// handed to `[NSApp sendEvent:]` while the field is active (see UI/Event), and
+// the field is hidden again when the UI stops editing.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend\Objc
+import CORE\UI\Backend\Window
+
+let Darwin/UI/Ime/Text/Capacity: UInt32 = 160
+
+@packed
+struct Darwin/UI/Ime/State {
+    created: Bool
+    active: Bool
+    editing: Bool
+    field: ptr<UInt8>
+    window: ptr<UInt8>
+    text: [160]UInt8
+    text/length: UInt32
+    last: [160]UInt8
+    last/length: UInt32
+    change: UInt32
+    caret/x: Float32
+    caret/y: Float32
+    caret/w: Float32
+    caret/h: Float32
+    selection/start: Int32
+    selection/end: Int32
+}
+
+var Darwin/UI/Ime/state: Darwin/UI/Ime/State
+
+func Darwin/UI/Ime/Create() : Bool {
+    if Darwin/UI/Ime/state\created {
+        return true
+    }
+    if !Darwin/UI/Objc/Start() {
+        return false
+    }
+    let field/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSTextField"))
+    if field/class == nil {
+        return false
+    }
+    let alloc: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("alloc"))
+    let init/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("initWithFrame:"))
+    let allocated: ptr<UInt8> = Darwin/UI/Objc/Send0(field/class, alloc)
+    let field: ptr<UInt8> = Darwin/UI/Objc/Send/Rect(allocated, init/selector,
+                                                     0.0, 0.0, 2.0, 20.0)
+    if field == nil {
+        return false
+    }
+    let editable: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setEditable:"))
+    Darwin/UI/Objc/Send1(field, editable, 1)
+    let selectable: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setSelectable:"))
+    Darwin/UI/Objc/Send1(field, selectable, 1)
+    let bezeled: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setBezeled:"))
+    Darwin/UI/Objc/Send1(field, bezeled, 0)
+    let bordered: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setBordered:"))
+    Darwin/UI/Objc/Send1(field, bordered, 0)
+    let background: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setDrawsBackground:"))
+    Darwin/UI/Objc/Send1(field, background, 0)
+    let focus/ring: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setFocusRingType:"))
+    Darwin/UI/Objc/Send1(field, focus/ring, 1)
+    let hidden: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setHidden:"))
+    Darwin/UI/Objc/Send1(field, hidden, 1)
+    let alpha: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setAlphaValue:"))
+    Darwin/UI/Objc/Send/D1(field, alpha, 0.02)
+    let empty: ptr<UInt8> = Darwin/UI/Objc/String(cast<ptr<UInt8>>(""))
+    let string/value: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setStringValue:"))
+    Darwin/UI/Objc/Send1(field, string/value, cast<UInt64>(empty))
+
+    let surface: ptr<UInt8> = Darwin/UI/Window/state\surface
+    if surface != nil {
+        let add: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("addSubview:"))
+        Darwin/UI/Objc/Send1(surface, add, cast<UInt64>(field))
+    }
+    Darwin/UI/Ime/state\field = field
+    Darwin/UI/Ime/state\window = Darwin/UI/Window/state\window
+    Darwin/UI/Ime/state\created = true
+    return true
+}
+
+func Darwin/UI/Ime/Active() : Bool {
+    return Darwin/UI/Ime/state\active
+}
+
+// Seed the field editor with committed text (used when editing resumes with an
+// existing value, and by the backend coverage test to drive a composition
+// without a physical input method).
+func Darwin/UI/Ime/Set/Text(text: ptr<UInt8>) : Void {
+    if text == nil || Darwin/UI/Ime/state\field == nil {
+        return
+    }
+    let string: ptr<UInt8> = Darwin/UI/Objc/String(text)
+    if string == nil {
+        return
+    }
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setStringValue:"))
+    Darwin/UI/Objc/Send1(Darwin/UI/Ime/state\field, selector, cast<UInt64>(string))
+}
+
+func Darwin/UI/Ime/Text() : ptr<UInt8> {
+    return &Darwin/UI/Ime/state\text[0]
+}
+
+func Darwin/UI/Ime/Text/Length() : UInt64 {
+    return cast<UInt64>(Darwin/UI/Ime/state\text/length)
+}
+
+func Darwin/UI/Ime/Selection/Start() : Int32 {
+    return Darwin/UI/Ime/state\selection/start
+}
+
+func Darwin/UI/Ime/Selection/End() : Int32 {
+    return Darwin/UI/Ime/state\selection/end
+}
+
+// 0 none, UI/Event/Ime/Start, /Update or /End for the change observed since the
+// previous call.  Event/Poll consumes it once.
+func Darwin/UI/Ime/Take/Change() : UInt32 {
+    let change: UInt32 = Darwin/UI/Ime/state\change
+    Darwin/UI/Ime/state\change = 0
+    return change
+}
+
+func Darwin/UI/Ime/Copy(dst: ptr<UInt8>, src: ptr<UInt8>, length: UInt64) : Void {
+    var index: UInt64 = 0
+    while index < length {
+        dst[index] = src[index]
+        index = index + 1
+    }
+}
+
+// Re-read the field editor's string and remember its selection.  Called once per
+// poll; a change becomes an Ime/Start|Update|End event.
+func Darwin/UI/Ime/Refresh() : Void {
+    if !Darwin/UI/Ime/state\active || Darwin/UI/Ime/state\field == nil {
+        return
+    }
+    let string/value: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("stringValue"))
+    let value: ptr<UInt8> = Darwin/UI/Objc/Send0(Darwin/UI/Ime/state\field, string/value)
+    if value == nil {
+        return
+    }
+    let data: ptr<UInt8> = Darwin/UI/Objc/String/Bytes(value)
+    if data == nil {
+        return
+    }
+    var length: UInt64 = Darwin/UI/Objc/Text/Length(data)
+    if length >= cast<UInt64>(Darwin/UI/Ime/Text/Capacity) {
+        length = cast<UInt64>(Darwin/UI/Ime/Text/Capacity) - 1
+    }
+    let was/empty: Bool = Darwin/UI/Ime/state\last/length == 0
+    var changed: Bool = length != cast<UInt64>(Darwin/UI/Ime/state\last/length)
+    if !changed {
+        var index: UInt64 = 0
+        while index < length {
+            if data[index] != Darwin/UI/Ime/state\last[index] {
+                changed = true
+                break
+            }
+            index = index + 1
+        }
+    }
+    if !changed {
+        return
+    }
+    Darwin/UI/Ime/Copy(&Darwin/UI/Ime/state\text[0], data, length)
+    Darwin/UI/Ime/state\text[length] = 0
+    Darwin/UI/Ime/state\text/length = cast<UInt32>(length)
+    Darwin/UI/Ime/Copy(&Darwin/UI/Ime/state\last[0], data, length)
+    Darwin/UI/Ime/state\last[length] = 0
+    Darwin/UI/Ime/state\last/length = cast<UInt32>(length)
+    if length == 0 {
+        Darwin/UI/Ime/state\change = UI/Event/Ime/End
+    } else if was/empty {
+        Darwin/UI/Ime/state\change = UI/Event/Ime/Start
+    } else {
+        Darwin/UI/Ime/state\change = UI/Event/Ime/Update
+    }
+    Darwin/UI/Ime/state\selection/start = 0
+    Darwin/UI/Ime/state\selection/end = cast<Int32>(length)
+}
+
+func Darwin/UI/Ime/Position(caret: ptr<UI/Rect>) : Void {
+    if caret == nil {
+        return
+    }
+    let field: ptr<UInt8> = Darwin/UI/Ime/state\field
+    if field == nil {
+        return
+    }
+    if caret\x == Darwin/UI/Ime/state\caret/x && caret\y == Darwin/UI/Ime/state\caret/y &&
+       caret\w == Darwin/UI/Ime/state\caret/w && caret\h == Darwin/UI/Ime/state\caret/h {
+        return
+    }
+    Darwin/UI/Ime/state\caret/x = caret\x
+    Darwin/UI/Ime/state\caret/y = caret\y
+    Darwin/UI/Ime/state\caret/w = caret\w
+    Darwin/UI/Ime/state\caret/h = caret\h
+    var client/width: Float32 = 0.0
+    var client/height: Float32 = 0.0
+    Darwin/UI/Window/Client/Size(&client/width, &client/height)
+    var width: Double = caret\w as Double
+    if width < 2.0 {
+        width = 2.0
+    }
+    var height: Double = caret\h as Double
+    if height < 18.0 {
+        height = 18.0
+    }
+    let x: Double = caret\x as Double
+    let y: Double = (client/height as Double) - (caret\y as Double) - height
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setFrame:"))
+    Darwin/UI/Objc/Send/Rect(field, selector, x, y, width, height)
+}
+
+func Darwin/UI/Ime/Set/Active(active: Bool, caret: ptr<UI/Rect>) : Void {
+    if active {
+        if !Darwin/UI/Ime/Create() {
+            return
+        }
+    }
+    let field: ptr<UInt8> = Darwin/UI/Ime/state\field
+    if field == nil {
+        return
+    }
+    let window: ptr<UInt8> = Darwin/UI/Window/state\window
+    let hidden: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setHidden:"))
+    if active {
+        Darwin/UI/Ime/Position(caret)
+        Darwin/UI/Objc/Send1(field, hidden, 0)
+        if window != nil {
+            let responder: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("makeFirstResponder:"))
+            Darwin/UI/Objc/Send1(window, responder, cast<UInt64>(field))
+        }
+        Darwin/UI/Ime/state\active = true
+        Darwin/UI/Ime/state\editing = true
+        // A fresh session starts with an empty field: the UI owns the committed
+        // text and publishes the composition through the Ime events.
+        let empty: ptr<UInt8> = Darwin/UI/Objc/String(cast<ptr<UInt8>>(""))
+        let string/value: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setStringValue:"))
+        Darwin/UI/Objc/Send1(field, string/value, cast<UInt64>(empty))
+        Darwin/UI/Ime/state\last/length = 0
+        Darwin/UI/Ime/state\last[0] = 0
+        Darwin/UI/Ime/state\text/length = 0
+        Darwin/UI/Ime/state\text[0] = 0
+        return
+    }
+    if Darwin/UI/Ime/state\active {
+        let string/value: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("stringValue"))
+        let value: ptr<UInt8> = Darwin/UI/Objc/Send0(field, string/value)
+        if value != nil {
+            let data: ptr<UInt8> = Darwin/UI/Objc/String/Bytes(value)
+            if data != nil {
+                let length: UInt64 = Darwin/UI/Objc/Text/Length(data)
+                if length > 0 {
+                    Darwin/UI/Ime/Copy(&Darwin/UI/Ime/state\text[0], data, length)
+                    Darwin/UI/Ime/state\text[length] = 0
+                    Darwin/UI/Ime/state\text/length = cast<UInt32>(length)
+                }
+            }
+        }
+        Darwin/UI/Ime/state\change = UI/Event/Ime/End
+    }
+    Darwin/UI/Ime/state\active = false
+    Darwin/UI/Ime/state\editing = false
+    Darwin/UI/Objc/Send1(field, hidden, 1)
+    if window != nil {
+        let responder: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("makeFirstResponder:"))
+        Darwin/UI/Objc/Send1(window, responder, 0)
+    }
+}

@@ -1,0 +1,60 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/tests/AbiFloatTest - external C floating-point ABI (arm64).
+//
+// A direct `extern func` bound to libSystem must use AAPCS64, not the internal
+// soft-float convention: Double arguments go in d0..d7 and Float ones in
+// s0..s7, with independent integer and float register counters, and a
+// floating-point result comes back in d0/s0.
+//
+// pow/sqrt exercise pure-double calls; ldexp(1.5, 3) is the mixed test (the
+// Int32 exponent is w1 while the double is d0); sqrtf exercises Float32 in
+// both directions.
+//
+// Expected output: "AbiFloatTest: ok".
+// ---------------------------------------------------------------------------
+
+@link(dylib: \System, symbol: \pow)
+extern func Abi/Darwin/Pow(base: Double, exponent: Double) : Double
+
+@link(dylib: \System, symbol: \sqrt)
+extern func Abi/Darwin/Sqrt(value: Double) : Double
+
+@link(dylib: \System, symbol: \ldexp)
+extern func Abi/Darwin/Scale(value: Double, exponent: Int32) : Double
+
+@link(dylib: \System, symbol: \sqrtf)
+extern func Abi/Darwin/SqrtF(value: Float) : Float
+
+@entry
+func app/start() : Int32 {
+    let p: Double = Abi/Darwin/Pow(2.0, 3.0)
+    if p != 8.0 {
+        print("AbiFloatTest: FAIL pow", p)
+        return 1
+    }
+    print("ok darwin extern double args/result 8")
+
+    let s: Double = Abi/Darwin/Sqrt(9.0)
+    if s != 3.0 {
+        print("AbiFloatTest: FAIL sqrt", s)
+        return 2
+    }
+    print("ok darwin extern double result 3")
+
+    let scaled: Double = Abi/Darwin/Scale(1.5, 3)
+    if scaled != 12.0 {
+        print("AbiFloatTest: FAIL ldexp", scaled)
+        return 3
+    }
+    print("ok darwin extern mixed float/int 12")
+
+    let f: Float = Abi/Darwin/SqrtF(2.25)
+    if f != 1.5 {
+        print("AbiFloatTest: FAIL sqrtf", f)
+        return 4
+    }
+    print("ok darwin extern float32 args/result 1.5")
+
+    print("AbiFloatTest: ok")
+    return 0
+}

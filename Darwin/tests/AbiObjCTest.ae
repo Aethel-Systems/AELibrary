@@ -1,0 +1,94 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/tests/AbiObjCTest - `darwin/call` AAPCS64 indirect-call gate.
+//
+// Objective-C's objc_msgSend is the cleanest real-world probe of the Darwin C
+// ABI: integer arguments go in x0..x7 and floating-point arguments in
+// d0..d7 *independently*.
+//
+//   [NSNumber numberWithDouble:3.5]   cls -> x0, _cmd -> x1, 3.5 -> d0
+//   [number doubleValue]              number -> x0, _cmd -> x1, result in d0
+//
+// The plain `darwin/call` form returns the integer result register, while
+// `darwin/call<Double>` moves d0's raw IEEE-754 bits into x0 (the internal
+// soft-float representation).  A wrong floating-point argument convention
+// returns a wrong number or crashes inside NSNumber; a wrong result move
+// compares unequal to 3.5.
+//
+// Foundation is loaded at run time, so the test does not link a framework.
+// Expected output: "AbiObjCTest: ok".
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\Dyld
+
+@entry
+func app/start() : Int32 {
+    var foundation: UInt64 = 0
+    if Darwin/Module/load(cast<ptr<UInt8>>("/System/Library/Frameworks/Foundation.framework/Foundation"),
+                          &foundation) != 0 {
+        print("AbiObjCTest: FAIL Foundation load")
+        return 1
+    }
+
+    // libobjc owns objc_getClass / sel_registerName / objc_msgSend.  Load it
+    // explicitly; it is in the dyld shared cache, so the path is virtual.
+    var objc: UInt64 = 0
+    if Darwin/Module/load(cast<ptr<UInt8>>("/usr/lib/libobjc.A.dylib"), &objc) != 0 {
+        print("AbiObjCTest: FAIL libobjc load")
+        return 2
+    }
+
+    var get/class: UInt64 = 0
+    var sel/register: UInt64 = 0
+    var msg/send: UInt64 = 0
+    if Darwin/Module/symbol(objc, cast<ptr<UInt8>>("objc_getClass"), &get/class) != 0 ||
+       get/class == 0 {
+        print("AbiObjCTest: FAIL objc_getClass")
+        return 3
+    }
+    if Darwin/Module/symbol(objc, cast<ptr<UInt8>>("sel_registerName"), &sel/register) != 0 ||
+       sel/register == 0 {
+        print("AbiObjCTest: FAIL sel_registerName")
+        return 4
+    }
+    if Darwin/Module/symbol(objc, cast<ptr<UInt8>>("objc_msgSend"), &msg/send) != 0 ||
+       msg/send == 0 {
+        print("AbiObjCTest: FAIL objc_msgSend")
+        return 5
+    }
+
+    let cls: UInt64 = darwin/call<UInt64>(get/class, "NSNumber")
+    if cls == 0 {
+        print("AbiObjCTest: FAIL NSNumber class")
+        return 6
+    }
+    print("ok darwin/call objc_getClass NSNumber")
+
+    let selector/number: UInt64 = darwin/call<UInt64>(sel/register, "numberWithDouble:")
+    if selector/number == 0 {
+        print("AbiObjCTest: FAIL numberWithDouble: selector")
+        return 7
+    }
+    // Class method: self in x0, _cmd in x1, the double in d0.
+    let number: UInt64 = darwin/call<UInt64>(msg/send, cls, selector/number, 3.5)
+    if number == 0 {
+        print("AbiObjCTest: FAIL numberWithDouble: call")
+        return 8
+    }
+    print("ok darwin/call objc_msgSend numberWithDouble:3.5")
+
+    let selector/value: UInt64 = darwin/call<UInt64>(sel/register, "doubleValue")
+    if selector/value == 0 {
+        print("AbiObjCTest: FAIL doubleValue selector")
+        return 9
+    }
+    let value: Double = darwin/call<Double>(msg/send, number, selector/value)
+    if value == 3.5 {
+        print("ok darwin/call<double> doubleValue 3.5")
+    } else {
+        print("AbiObjCTest: FAIL doubleValue", value)
+        return 10
+    }
+
+    print("AbiObjCTest: ok")
+    return 0
+}

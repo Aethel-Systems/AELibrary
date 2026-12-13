@@ -1,19 +1,220 @@
+// ---------------------------------------------------------------------------
 // AELibrary/Darwin/Core/Memory/Allocator
-// Darwin allocation facade; the weaver resolves libSystem malloc/free.
+//
+// The Darwin compatibility facade over Darwin/System/memory.ae.  Two views of
+// the same address space are exposed: the process heap (malloc family) and the
+// virtual-memory map (mmap/mprotect/munmap).
+//
+// Error convention (uniform across Darwin/Core): pointer-returning calls yield
+// nil on failure, mapping-failure sentinels are translated to nil, and the
+// Int32 calls return a negative errno.  `Mem/Error()` reports the positive
+// errno of the last failed call.
+// ---------------------------------------------------------------------------
 
+import CORE\Darwin\System
+import CORE\Darwin\Memory
+
+// The values mirror Darwin/Mem/* in Darwin/System/memory.ae.  A constant may not
+// be initialised from another module's constant (the SD-2 fold gate rejects it),
+// so the numbers are spelled out here and the low-level name is named alongside.
+const Mem/Protect/None:    Int32 = 0x0        // Darwin/Mem/Protect/None
+const Mem/Protect/Read:    Int32 = 0x1        // Darwin/Mem/Protect/Read
+const Mem/Protect/Write:   Int32 = 0x2        // Darwin/Mem/Protect/Write
+const Mem/Protect/Execute: Int32 = 0x4        // Darwin/Mem/Protect/Execute
+
+const Mem/Map/Shared:      Int32 = 0x0001     // Darwin/Mem/Map/Shared
+const Mem/Map/Private:     Int32 = 0x0002     // Darwin/Mem/Map/Private
+const Mem/Map/Anonymous:   Int32 = 0x1000     // Darwin/Mem/Map/Anonymous
+
+// MAP_FAILED, the value mmap(2) returns through a pointer result.
+const Mem/Map/Failed:      UInt64 = 0xFFFFFFFFFFFFFFFF
+
+var g/mem/error: Int32 = 0
+
+func Mem/Error() : Int32 {
+    return g/mem/error
+}
+
+func Mem/Succeed() : Void {
+    g/mem/error = 0
+}
+
+func Mem/Fail() : Int32 {
+    var code: Int32 = Darwin/Errno/value()
+    if code <= 0 {
+        code = 1
+    }
+    g/mem/error = code
+    return -code
+}
+
+// ---------------------------------------------------------------------------
+// Process heap
+// ---------------------------------------------------------------------------
+
+// malloc(3).  Returns nil when the request cannot be satisfied.
 func Mem/Alloc(size: UInt64) : ptr<UInt8> {
-    return Runtime/Alloc(size)
+    let block: ptr<UInt8> = Darwin/Mem/alloc(size)
+    if block == nil {
+        Mem/Fail()
+        return nil
+    }
+    Mem/Succeed()
+    return block
 }
 
 func Mem/Free(pointer: ptr<UInt8>) : Void {
-    Runtime/Free(pointer)
+    Darwin/Mem/free(pointer)
 }
 
+// realloc(3): grows/shrinks in place when possible and preserves the bytes that
+// fit.  Returns nil on failure *without* releasing the original block, exactly
+// like the C call.
+func Mem/Realloc(pointer: ptr<UInt8>, size: UInt64) : ptr<UInt8> {
+    let block: ptr<UInt8> = Darwin/Mem/realloc(pointer, size)
+    if block == nil {
+        Mem/Fail()
+        return nil
+    }
+    Mem/Succeed()
+    return block
+}
+
+// calloc(3): `count` objects of `width` bytes, all zero.
+func Mem/Alloc/Zeroed(count: UInt64, width: UInt64) : ptr<UInt8> {
+    let block: ptr<UInt8> = Darwin/Mem/zeroed(count, width)
+    if block == nil {
+        Mem/Fail()
+        return nil
+    }
+    Mem/Succeed()
+    return block
+}
+
+// posix_memalign(3): 0 on success, negative errno otherwise.
+func Mem/Align(size: UInt64, alignment: UInt64, out/pointer: ptr<ptr<UInt8>>) : Int32 {
+    let result: Int32 = Darwin/Mem/Heap/Aligned(out/pointer, alignment, size)
+    if result != 0 {
+        g/mem/error = result
+        return -result
+    }
+    Mem/Succeed()
+    return 0
+}
+
+// Same call spelled with a child name, kept as a stable alias.
+func Mem/Allocate/Aligned(size: UInt64, alignment: UInt64, out/pointer: ptr<ptr<UInt8>>) : Int32 {
+    return Mem/Align(size, alignment, out/pointer)
+}
+
+// Usable byte count behind a heap pointer (malloc_size).
+func Mem/Usable/Size(pointer: ptr<UInt8>) : UInt64 {
+    return Darwin/Mem/usable/size(pointer)
+}
+
+// Byte-wise zero fill (memset); named Clear to stay clear of Core/Memory's
+// portable Mem/Zero helper.
+func Mem/Clear(pointer: ptr<UInt8>, count: UInt64) : Void {
+    Darwin/Mem/zero(pointer, count)
+}
+
+// ---------------------------------------------------------------------------
+// Virtual memory
+// ---------------------------------------------------------------------------
+
+// Anonymous private mapping of `length` bytes; nil on failure.
 func Mem/Map(length: UInt64, protection: Int32) : ptr<UInt8> {
-    return Runtime/Map(nil, length, protection,
-                       Runtime/Map/Private | Runtime/Map/Anonymous, -1, 0)
+    let block: ptr<UInt8> = Darwin/Mem/map(length, protection)
+    if block == nil || cast<UInt64>(block) == Mem/Map/Failed {
+        Mem/Fail()
+        return nil
+    }
+    Mem/Succeed()
+    return block
+}
+
+// File-backed private mapping; nil on failure.
+func Mem/Map/File(length: UInt64, protection: Int32, descriptor: Int32,
+                  offset: Int64) : ptr<UInt8> {
+    let block: ptr<UInt8> = Darwin/Mem/map/file(length, protection, descriptor,
+                                               offset)
+    if block == nil || cast<UInt64>(block) == Mem/Map/Failed {
+        Mem/Fail()
+        return nil
+    }
+    Mem/Succeed()
+    return block
 }
 
 func Mem/Unmap(address: ptr<UInt8>, length: UInt64) : Int32 {
-    return Runtime/Unmap(address, length)
+    let result: Int32 = Darwin/Mem/unmap(address, length)
+    if result != 0 {
+        return Mem/Fail()
+    }
+    Mem/Succeed()
+    return 0
+}
+
+func Mem/Protect(address: ptr<UInt8>, length: UInt64,
+                 protection: Int32) : Int32 {
+    let result: Int32 = Darwin/Mem/protect(address, length, protection)
+    if result != 0 {
+        return Mem/Fail()
+    }
+    Mem/Succeed()
+    return 0
+}
+
+func Mem/Advise(address: ptr<UInt8>, length: UInt64, advice: Int32) : Int32 {
+    let result: Int32 = Darwin/Mem/advise(address, length, advice)
+    if result != 0 {
+        return Mem/Fail()
+    }
+    Mem/Succeed()
+    return 0
+}
+
+// Hardware page size in bytes (16384 on Apple Silicon, 4096 on Intel).
+func Mem/Page/Size() : UInt64 {
+    return Darwin/Mem/page/size()
+}
+
+// Round a byte count up to the next page boundary.
+func Mem/Page/Rounded(size: UInt64) : UInt64 {
+    return Darwin/Mem/page/rounded(size)
+}
+
+// ---------------------------------------------------------------------------
+// Mach virtual memory (page-rounded allocation with a UInt64 address)
+// ---------------------------------------------------------------------------
+
+func Mem/Vm/Alloc(size: UInt64, out/address: ptr<UInt64>) : Int32 {
+    let result: Int32 = Darwin/Mem/vm/allocate(size, out/address)
+    if result != Darwin/Mem/Vm/Success {
+        g/mem/error = result
+        return -result
+    }
+    Mem/Succeed()
+    return 0
+}
+
+func Mem/Vm/Free(address: UInt64, size: UInt64) : Int32 {
+    let result: Int32 = Darwin/Mem/vm/deallocate(address, size)
+    if result != Darwin/Mem/Vm/Success {
+        g/mem/error = result
+        return -result
+    }
+    Mem/Succeed()
+    return 0
+}
+
+func Mem/Vm/Protect(address: UInt64, size: UInt64,
+                    protection: Int32) : Int32 {
+    let result: Int32 = Darwin/Mem/vm/protect(address, size, protection)
+    if result != Darwin/Mem/Vm/Success {
+        g/mem/error = result
+        return -result
+    }
+    Mem/Succeed()
+    return 0
 }

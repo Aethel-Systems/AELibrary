@@ -1,0 +1,620 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Darwin/UI/Ct - Core Text shaping for AethUI.
+//
+// Text is drawn directly into the backend's flipped bitmap context: every line
+// becomes a CFAttributedString (font + foreground colour + optional underline),
+// a CTLine shapes it, CTLineGetTypographicBounds measures it, and CTLineDraw
+// paints it.  Family names are mapped onto the system UI stack (SF Pro, with a
+// Helvetica Neue fallback) because the Core theme carries the Windows family
+// names.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend\Objc
+import CORE\UI\Backend\Cg
+
+let Darwin/UI/Ct/Encoding/Utf8: UInt64 = 0x08000100
+
+// kCFNumberIntType
+let Darwin/UI/Ct/Number/Int: UInt64 = 9
+
+// kCTFontTraitItalic / kCTFontTraitBold
+let Darwin/UI/Ct/Trait/Italic: UInt64 = 1
+let Darwin/UI/Ct/Trait/Bold: UInt64 = 2
+
+let Darwin/UI/Ct/Underline/Single: UInt64 = 1
+
+@packed
+struct Darwin/UI/Ct/State {
+    started: Bool
+    create/string: ptr<UInt8>
+    dict/create: ptr<UInt8>
+    dict/set: ptr<UInt8>
+    number/create: ptr<UInt8>
+    attributed/create: ptr<UInt8>
+    font/create: ptr<UInt8>
+    font/copy/traits: ptr<UInt8>
+    font/release: ptr<UInt8>
+    line/create: ptr<UInt8>
+    line/draw: ptr<UInt8>
+    line/bounds: ptr<UInt8>
+    release: ptr<UInt8>
+    attr/font: ptr<UInt8>
+    attr/foreground: ptr<UInt8>
+    attr/underline: ptr<UInt8>
+    callbacks/key: ptr<UInt8>
+    callbacks/value: ptr<UInt8>
+}
+
+var Darwin/UI/Ct/state: Darwin/UI/Ct/State
+
+// A line's measured shape, enough to place a baseline and align the run.
+@packed
+struct Darwin/UI/Ct/Line {
+    width: Double
+    ascent: Double
+    descent: Double
+    leading: Double
+}
+
+// ---------------------------------------------------------------------------
+// Resolution
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Ct/Resolve(name: ptr<UInt8>, out: ptr<ptr<UInt8>>) : Bool {
+    let address: ptr<UInt8> = Darwin/UI/Objc/Find(name)
+    out[0] = address
+    return address != nil
+}
+
+func Darwin/UI/Ct/Start() : Bool {
+    if Darwin/UI/Ct/state\started {
+        return true
+    }
+    if !Darwin/UI/Objc/Start() {
+        return false
+    }
+    var missing: Bool = false
+    if !Darwin/UI/Ct/Resolve(cast<ptr<UInt8>>("CFStringCreateWithBytes"),
+                             &Darwin/UI/Ct/state\create/string) { missing = true }
+    if !Darwin/UI/Ct/Resolve(cast<ptr<UInt8>>("CFDictionaryCreateMutable"),
+                             &Darwin/UI/Ct/state\dict/create) { missing = true }
+    if !Darwin/UI/Ct/Resolve(cast<ptr<UInt8>>("CFDictionarySetValue"),
+                             &Darwin/UI/Ct/state\dict/set) { missing = true }
+    if !Darwin/UI/Ct/Resolve(cast<ptr<UInt8>>("CFNumberCreate"),
+                             &Darwin/UI/Ct/state\number/create) { missing = true }
+    if !Darwin/UI/Ct/Resolve(cast<ptr<UInt8>>("CFAttributedStringCreate"),
+                             &Darwin/UI/Ct/state\attributed/create) { missing = true }
+    if !Darwin/UI/Ct/Resolve(cast<ptr<UInt8>>("CTFontCreateWithName"),
+                             &Darwin/UI/Ct/state\font/create) { missing = true }
+    if !Darwin/UI/Ct/Resolve(cast<ptr<UInt8>>("CTFontCreateCopyWithSymbolicTraits"),
+                             &Darwin/UI/Ct/state\font/copy/traits) { missing = true }
+    if !Darwin/UI/Ct/Resolve(cast<ptr<UInt8>>("CTLineCreateWithAttributedString"),
+                             &Darwin/UI/Ct/state\line/create) { missing = true }
+    if !Darwin/UI/Ct/Resolve(cast<ptr<UInt8>>("CTLineDraw"),
+                             &Darwin/UI/Ct/state\line/draw) { missing = true }
+    if !Darwin/UI/Ct/Resolve(cast<ptr<UInt8>>("CTLineGetTypographicBounds"),
+                             &Darwin/UI/Ct/state\line/bounds) { missing = true }
+    if !Darwin/UI/Ct/Resolve(cast<ptr<UInt8>>("CFRelease"),
+                             &Darwin/UI/Ct/state\release) { missing = true }
+    Darwin/UI/Ct/state\attr/font = Darwin/UI/Objc/Constant(cast<ptr<UInt8>>("kCTFontAttributeName"))
+    Darwin/UI/Ct/state\attr/foreground = Darwin/UI/Objc/Constant(cast<ptr<UInt8>>("kCTForegroundColorAttributeName"))
+    Darwin/UI/Ct/state\attr/underline = Darwin/UI/Objc/Constant(cast<ptr<UInt8>>("kCTUnderlineStyleAttributeName"))
+    Darwin/UI/Ct/state\callbacks/key = Darwin/UI/Objc/Find(cast<ptr<UInt8>>("kCFTypeDictionaryKeyCallBacks"))
+    Darwin/UI/Ct/state\callbacks/value = Darwin/UI/Objc/Find(cast<ptr<UInt8>>("kCFTypeDictionaryValueCallBacks"))
+    if Darwin/UI/Ct/state\attr/font == nil {
+        missing = true
+    }
+    if missing {
+        return false
+    }
+    Darwin/UI/Ct/state\started = true
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Wrappers over the resolved C entry points
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Ct/String/From/Bytes(data: ptr<UInt8>, length: UInt64) : ptr<UInt8> {
+    if data == nil {
+        return nil
+    }
+    if !Darwin/UI/Ct/Start() {
+        return nil
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Ct/state\create/string
+    return cast<ptr<UInt8>>(darwin/call(factory, 0, data, length,
+                                        Darwin/UI/Ct/Encoding/Utf8, 0))
+}
+
+// CFString from a NUL-terminated UTF-8 C string.
+func Darwin/UI/Ct/Text/String(text: ptr<UInt8>) : ptr<UInt8> {
+    if text == nil {
+        return nil
+    }
+    let length: UInt64 = Darwin/UI/Objc/Text/Length(text)
+    return Darwin/UI/Ct/String/From/Bytes(text, length)
+}
+
+func Darwin/UI/Ct/Dictionary() : ptr<UInt8> {
+    if Darwin/UI/Ct/state\dict/create == nil {
+        return nil
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Ct/state\dict/create
+    return cast<ptr<UInt8>>(darwin/call(factory, 0, 8,
+                                        Darwin/UI/Ct/state\callbacks/key,
+                                        Darwin/UI/Ct/state\callbacks/value))
+}
+
+func Darwin/UI/Ct/Dictionary/Set(dict: ptr<UInt8>, key: ptr<UInt8>,
+                                 value: ptr<UInt8>) : Void {
+    if dict == nil || key == nil || value == nil || Darwin/UI/Ct/state\dict/set == nil {
+        return
+    }
+    let set: ptr<UInt8> = Darwin/UI/Ct/state\dict/set
+    darwin/call(set, dict, key, value)
+}
+
+func Darwin/UI/Ct/Number/Int32(value: ptr<Int32>) : ptr<UInt8> {
+    if value == nil || Darwin/UI/Ct/state\number/create == nil {
+        return nil
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Ct/state\number/create
+    return cast<ptr<UInt8>>(darwin/call(factory, 0, Darwin/UI/Ct/Number/Int, value))
+}
+
+// `size` is the CGFloat for the font point size (d0).
+func Darwin/UI/Ct/Font/Create(name: ptr<UInt8>, size: Double) : ptr<UInt8> {
+    if name == nil || Darwin/UI/Ct/state\font/create == nil {
+        return nil
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Ct/state\font/create
+    return cast<ptr<UInt8>>(darwin/call(factory, name, size, nil))
+}
+
+func Darwin/UI/Ct/Font/With/Traits(font: ptr<UInt8>, size: Double,
+                                   traits: UInt64) : ptr<UInt8> {
+    if font == nil || traits == 0 || Darwin/UI/Ct/state\font/copy/traits == nil {
+        return font
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Ct/state\font/copy/traits
+    let copy: ptr<UInt8> = cast<ptr<UInt8>>(darwin/call(factory, font, size, nil,
+                                                        traits, traits))
+    if copy == nil {
+        return font
+    }
+    Darwin/UI/Ct/Release(font)
+    return copy
+}
+
+func Darwin/UI/Ct/Attributed(string: ptr<UInt8>, attributes: ptr<UInt8>) : ptr<UInt8> {
+    if string == nil || Darwin/UI/Ct/state\attributed/create == nil {
+        return nil
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Ct/state\attributed/create
+    return cast<ptr<UInt8>>(darwin/call(factory, 0, string, attributes))
+}
+
+func Darwin/UI/Ct/Line/Create(attributed: ptr<UInt8>) : ptr<UInt8> {
+    if attributed == nil || Darwin/UI/Ct/state\line/create == nil {
+        return nil
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Ct/state\line/create
+    return cast<ptr<UInt8>>(darwin/call(factory, attributed))
+}
+
+func Darwin/UI/Ct/Line/Measure(line: ptr<UInt8>, out: ptr<Darwin/UI/Ct/Line>) : Bool {
+    if line == nil || out == nil || Darwin/UI/Ct/state\line/bounds == nil {
+        return false
+    }
+    var ascent: Double = 0.0
+    var descent: Double = 0.0
+    var leading: Double = 0.0
+    let bounds: ptr<UInt8> = Darwin/UI/Ct/state\line/bounds
+    let width: Double = darwin/call<Double>(bounds, line, &ascent, &descent, &leading)
+    out\width = width
+    out\ascent = ascent
+    out\descent = descent
+    out\leading = leading
+    return true
+}
+
+func Darwin/UI/Ct/Line/Draw(line: ptr<UInt8>, context: ptr<UInt8>) : Void {
+    if line == nil || context == nil || Darwin/UI/Ct/state\line/draw == nil {
+        return
+    }
+    let draw: ptr<UInt8> = Darwin/UI/Ct/state\line/draw
+    darwin/call(draw, line, context)
+}
+
+func Darwin/UI/Ct/Release(object: ptr<UInt8>) : Void {
+    if object == nil || Darwin/UI/Ct/state\release == nil {
+        return
+    }
+    let release: ptr<UInt8> = Darwin/UI/Ct/state\release
+    darwin/call(release, object)
+}
+
+// ---------------------------------------------------------------------------
+// Font policy: the Core theme names Windows families; map those onto the macOS
+// UI stack and pick a weight by name so no symbolic-trait round trip is needed
+// for the common cases.
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Ct/Font/Name(style: ptr<UI/TextStyle>) : ptr<UInt8> {
+    if style == nil {
+        return nil
+    }
+    if style\family != nil {
+        if Darwin/UI/Objc/Text/Compare(style\family, cast<ptr<UInt8>>("Consolas")) == 0 {
+            return cast<ptr<UInt8>>("Menlo")
+        }
+        if Darwin/UI/Objc/Text/Compare(style\family, cast<ptr<UInt8>>("Courier New")) == 0 {
+            return cast<ptr<UInt8>>("Menlo")
+        }
+        if Darwin/UI/Objc/Text/Compare(style\family, cast<ptr<UInt8>>("Segoe UI")) == 0 {
+            return nil
+        }
+        if Darwin/UI/Objc/Text/Compare(style\family, cast<ptr<UInt8>>("")) == 0 {
+            return nil
+        }
+        return style\family
+    }
+    // nil selects the system UI font (NSFont), which is what a macOS app should
+    // use by default.
+    return nil
+}
+
+// The system font at an NSFontWeight derived from the Core theme's 100..900
+// scale: 400 regular, 500 medium, 600 semibold, 700+ bold.
+func Darwin/UI/Ct/Font/System(size: Double, weight: UInt16) : ptr<UInt8> {
+    let font/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSFont"))
+    if font/class == nil {
+        return nil
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("systemFontOfSize:weight:"))
+    var value: Double = 0.0
+    if weight >= 700 {
+        value = 0.4
+    } else if weight >= 600 {
+        value = 0.3
+    } else if weight >= 500 {
+        value = 0.23
+    }
+    return Darwin/UI/Objc/Send/D2(font/class, factory, size, value)
+}
+
+// Build the attribute dictionary for one style.  Returns false when CoreText is
+// not available so callers can fail closed instead of drawing garbage.
+func Darwin/UI/Ct/Attributes(style: ptr<UI/TextStyle>, color: ptr<UI/Color>,
+                             dict: ptr<ptr<UInt8>>) : Bool {
+    if style == nil || dict == nil {
+        return false
+    }
+    if Darwin/UI/Ct/state\attr/font == nil {
+        return false
+    }
+    let family: ptr<UInt8> = Darwin/UI/Ct/Font/Name(style)
+    let size: Double = style\size as Double
+    var face: ptr<UInt8> = nil
+    if family == nil {
+        face = Darwin/UI/Ct/Font/System(size, style\weight)
+    } else {
+        // CTFontCreateWithName takes a CFStringRef, not a C string.
+        let family/length: UInt64 = Darwin/UI/Objc/Text/Length(family)
+        let family/string: ptr<UInt8> = Darwin/UI/Ct/String/From/Bytes(family, family/length)
+        if family/string == nil {
+            return false
+        }
+        face = Darwin/UI/Ct/Font/Create(family/string, size)
+        Darwin/UI/Ct/Release(family/string)
+    }
+    if face == nil {
+        return false
+    }
+    var traits: UInt64 = 0
+    if style\italic {
+        traits = traits | Darwin/UI/Ct/Trait/Italic
+    }
+    if style\weight >= 700 {
+        traits = traits | Darwin/UI/Ct/Trait/Bold
+    }
+    face = Darwin/UI/Ct/Font/With/Traits(face, size, traits)
+
+    let attributes: ptr<UInt8> = Darwin/UI/Ct/Dictionary()
+    if attributes == nil {
+        Darwin/UI/Ct/Release(face)
+        return false
+    }
+    Darwin/UI/Ct/Dictionary/Set(attributes, Darwin/UI/Ct/state\attr/font, face)
+    Darwin/UI/Ct/Release(face)
+
+    if color != nil {
+        let ns/color: ptr<UInt8> = Darwin/UI/Ct/NS/Color(color)
+        if ns/color != nil {
+            let cg/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("CGColor"))
+            let cg/color: ptr<UInt8> = Darwin/UI/Objc/Send0(ns/color, cg/selector)
+            if cg/color != nil {
+                Darwin/UI/Ct/Dictionary/Set(attributes, Darwin/UI/Ct/state\attr/foreground,
+                                            cg/color)
+            }
+        }
+    }
+
+    if style\underline {
+        var underline: Int32 = cast<Int32>(Darwin/UI/Ct/Underline/Single)
+        let number: ptr<UInt8> = Darwin/UI/Ct/Number/Int32(&underline)
+        if number != nil {
+            Darwin/UI/Ct/Dictionary/Set(attributes, Darwin/UI/Ct/state\attr/underline, number)
+            Darwin/UI/Ct/Release(number)
+        }
+    }
+    dict[0] = attributes
+    return true
+}
+
+// NSColor for a theme colour.  The object is autoreleased; the frame's pool
+// drains it (the CGColor it hands out is retained by the attribute dictionary).
+func Darwin/UI/Ct/NS/Color(color: ptr<UI/Color>) : ptr<UInt8> {
+    if color == nil {
+        return nil
+    }
+    let color/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSColor"))
+    if color/class == nil {
+        return nil
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("colorWithSRGBRed:green:blue:alpha:"))
+    let r: Double = color\r as Double
+    let g: Double = color\g as Double
+    let b: Double = color\b as Double
+    let a: Double = color\a as Double
+    return Darwin/UI/Objc/Send/D4(color/class, factory, r, g, b, a)
+}
+
+// ---------------------------------------------------------------------------
+// Measuring
+// ---------------------------------------------------------------------------
+
+// One line of `text` (no newline handling): fills width/ascent/descent.
+func Darwin/UI/Ct/Measure/Run(text: ptr<UInt8>, length: UInt64,
+                              style: ptr<UI/TextStyle>, color: ptr<UI/Color>,
+                              out: ptr<Darwin/UI/Ct/Line>) : Bool {
+    if text == nil || length == 0 || style == nil || out == nil {
+        return false
+    }
+    var attributes: ptr<UInt8> = nil
+    if !Darwin/UI/Ct/Attributes(style, color, &attributes) {
+        return false
+    }
+    let string: ptr<UInt8> = Darwin/UI/Ct/String/From/Bytes(text, length)
+    if string == nil {
+        Darwin/UI/Ct/Release(attributes)
+        return false
+    }
+    let attributed: ptr<UInt8> = Darwin/UI/Ct/Attributed(string, attributes)
+    Darwin/UI/Ct/Release(string)
+    Darwin/UI/Ct/Release(attributes)
+    if attributed == nil {
+        return false
+    }
+    let line: ptr<UInt8> = Darwin/UI/Ct/Line/Create(attributed)
+    Darwin/UI/Ct/Release(attributed)
+    if line == nil {
+        return false
+    }
+    let ok: Bool = Darwin/UI/Ct/Line/Measure(line, out)
+    Darwin/UI/Ct/Release(line)
+    return ok
+}
+
+// Multi-line measure: width of the widest line, summed line height.  A single
+// sample line supplies the font metrics for the empty-line case.
+func Darwin/UI/Ct/Measure(text: ptr<UInt8>, length: UInt64, style: ptr<UI/TextStyle>,
+                          color: ptr<UI/Color>, out/width: ptr<Float32>,
+                          out/height: ptr<Float32>, out/lines: ptr<UInt32>) : Bool {
+    if out/width == nil || out/height == nil {
+        return false
+    }
+    out/width[0] = 0.0
+    out/height[0] = 0.0
+    if out/lines != nil {
+        out/lines[0] = 0
+    }
+    if text == nil || length == 0 || style == nil {
+        return false
+    }
+    var sample: Darwin/UI/Ct/Line
+    let sample/ok: Bool = Darwin/UI/Ct/Measure/Run(text, length, style, color, &sample)
+    if !sample/ok {
+        return false
+    }
+    var line/height: Double = sample\ascent + sample\descent
+    if line/height <= 0.0 {
+        line/height = (style\size as Double) * 1.25
+    }
+    var widest: Double = 0.0
+    var count: UInt32 = 0
+    var start: UInt64 = 0
+    var index: UInt64 = 0
+    var measured: Darwin/UI/Ct/Line
+    measured\width = 0.0
+    measured\ascent = 0.0
+    measured\descent = 0.0
+    measured\leading = 0.0
+    while index <= length {
+        var boundary: Bool = false
+        if index == length {
+            boundary = true
+        } else {
+            let byte: UInt8 = text[index]
+            if byte == 10 {
+                boundary = true
+            }
+        }
+        if boundary {
+            let run/length: UInt64 = index - start
+            var run/width: Double = 0.0
+            if run/length > 0 {
+                let segment: ptr<UInt8> = &text[start]
+                let ok: Bool = Darwin/UI/Ct/Measure/Run(segment, run/length, style,
+                                                        color, &measured)
+                if ok {
+                    run/width = measured\width
+                    line/height = measured\ascent + measured\descent
+                    if line/height <= 0.0 {
+                        line/height = (style\size as Double) * 1.25
+                    }
+                }
+            }
+            if run/width > widest {
+                widest = run/width
+            }
+            count = count + 1
+            start = index + 1
+        }
+        index = index + 1
+    }
+    if count == 0 {
+        count = 1
+    }
+    out/width[0] = widest as Float32
+    let total/height: Double = line/height * (count as Double)
+    out/height[0] = total/height as Float32
+    if out/lines != nil {
+        out/lines[0] = count
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+// Draw one line at a top-left baseline (`baseline` is the y of the baseline in
+// top-left logical coordinates).
+func Darwin/UI/Ct/Draw/Run(context: ptr<UInt8>, text: ptr<UInt8>, length: UInt64,
+                           style: ptr<UI/TextStyle>, color: ptr<UI/Color>,
+                           x: Double, baseline: Double, matrix: ptr<Double>) : Bool {
+    if context == nil || text == nil || length == 0 || style == nil {
+        return false
+    }
+    var attributes: ptr<UInt8> = nil
+    if !Darwin/UI/Ct/Attributes(style, color, &attributes) {
+        return false
+    }
+    let string: ptr<UInt8> = Darwin/UI/Ct/String/From/Bytes(text, length)
+    if string == nil {
+        Darwin/UI/Ct/Release(attributes)
+        return false
+    }
+    let attributed: ptr<UInt8> = Darwin/UI/Ct/Attributed(string, attributes)
+    Darwin/UI/Ct/Release(string)
+    Darwin/UI/Ct/Release(attributes)
+    if attributed == nil {
+        return false
+    }
+    let line: ptr<UInt8> = Darwin/UI/Ct/Line/Create(attributed)
+    Darwin/UI/Ct/Release(attributed)
+    if line == nil {
+        return false
+    }
+    // Text is drawn in its own flipped frame: translate to the baseline, flip
+    // y, reset the text matrix to identity and draw at the local origin.  A
+    // sheared text matrix is the usual cause of "everything looks italic".
+    Darwin/UI/Cg/Save(context)
+    Darwin/UI/Cg/Translate(context, x, baseline)
+    Darwin/UI/Cg/Scale(context, 1.0, -1.0)
+    Darwin/UI/Cg/Text/Matrix/Identity(context, matrix)
+    Darwin/UI/Cg/Text/Position(context, 0.0, 0.0)
+    Darwin/UI/Ct/Line/Draw(line, context)
+    Darwin/UI/Cg/Restore(context)
+    Darwin/UI/Ct/Release(line)
+    return true
+}
+
+// Draw a (possibly multi-line) run clipped to `rect`.  Alignment follows
+// UI/TextStyle/align; vertical placement starts at rect.y + ascent.
+func Darwin/UI/Ct/Draw(context: ptr<UInt8>, text: ptr<UInt8>, length: UInt64,
+                       style: ptr<UI/TextStyle>, color: ptr<UI/Color>,
+                       x: Double, y: Double, w: Double, h: Double) : Bool {
+    if context == nil || text == nil || length == 0 || style == nil {
+        return false
+    }
+    var matrix: [6]Double
+    var sample: Darwin/UI/Ct/Line
+    let sample/ok: Bool = Darwin/UI/Ct/Measure/Run(text, length, style, color, &sample)
+    if !sample/ok {
+        return false
+    }
+    var line/height: Double = sample\ascent + sample\descent
+    if line/height <= 0.0 {
+        line/height = (style\size as Double) * 1.25
+    }
+    var top: Double = y
+    if h > 0.0 {
+        var line/count: Double = 1.0
+        var scan: UInt64 = 0
+        while scan < length {
+            if text[scan] == 10 {
+                line/count = line/count + 1.0
+            }
+            scan = scan + 1
+        }
+        let block/height: Double = line/height * line/count
+        // Centred and right-aligned runs centre their text block vertically
+        // (buttons, pills, title bars); left-aligned prose stays top-aligned.
+        if style\align != UI/Text/Align/Left {
+            if h > block/height {
+                top = y + (h - block/height) * 0.5
+            }
+        }
+    }
+    Darwin/UI/Cg/Save(context)
+    if w > 0.0 && h > 0.0 {
+        Darwin/UI/Cg/Clip/Rect(context, x, y, w, h)
+    }
+    var start: UInt64 = 0
+    var index: UInt64 = 0
+    var baseline: Double = top + sample\ascent
+    var drawn: Bool = false
+    while index <= length {
+        var boundary: Bool = false
+        if index == length {
+            boundary = true
+        } else {
+            let byte: UInt8 = text[index]
+            if byte == 10 {
+                boundary = true
+            }
+        }
+        if boundary {
+            let run/length: UInt64 = index - start
+            if run/length > 0 {
+                let segment: ptr<UInt8> = &text[start]
+                var measured: Darwin/UI/Ct/Line
+                let ok: Bool = Darwin/UI/Ct/Measure/Run(segment, run/length, style,
+                                                        color, &measured)
+                var pen: Double = x
+                if ok {
+                    if style\align == UI/Text/Align/Center {
+                        pen = x + (w - measured\width) * 0.5
+                    } else if style\align == UI/Text/Align/Right {
+                        pen = x + w - measured\width
+                    }
+                    let draw/ok: Bool = Darwin/UI/Ct/Draw/Run(context, segment,
+                                                              run/length, style, color,
+                                                              pen, baseline, &matrix[0])
+                    if draw/ok {
+                        drawn = true
+                    }
+                }
+            }
+            baseline = baseline + line/height
+            start = index + 1
+        }
+        index = index + 1
+    }
+    Darwin/UI/Cg/Restore(context)
+    return drawn
+}

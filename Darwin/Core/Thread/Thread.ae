@@ -1,0 +1,153 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/Core/Thread
+//
+// The Darwin compatibility facade over Darwin/System/thread.ae.  Aethelium has
+// no closures, so a thread entry point is a machine address:
+//
+//     func Worker/run(context: UInt64) : UInt64 { ... }
+//     let entry: UInt64 = cast<UInt64>(Worker/run)   // &Worker/run lowers to 0
+//     Thread/Create(entry, context, &thread)
+//
+// The callback has the C signature `void *entry(void *context)`; a
+// `func ...(context: UInt64) : UInt64` definition is ABI-compatible and the
+// context word is passed through verbatim.
+//
+// Error convention (uniform across Darwin/Core): 0 on success, a negative
+// pthread error code on failure; `Thread/Error()` reports the positive code.
+// ---------------------------------------------------------------------------
+
+import CORE\Darwin\System
+import CORE\Darwin\Thread
+
+var g/thread/error: Int32 = 0
+
+func Thread/Error() : Int32 {
+    return g/thread/error
+}
+
+func Thread/Succeed() : Void {
+    g/thread/error = 0
+}
+
+// pthread calls return the error number directly; the facade reports it as a
+// negative value so every Darwin/Core call reads the same way.
+func Thread/Fail(code: Int32) : Int32 {
+    if code <= 0 {
+        code = 1
+    }
+    g/thread/error = code
+    return -code
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+func Thread/Create(entry: UInt64, context: UInt64,
+                   out/thread: ptr<UInt64>) : Int32 {
+    var thread: UInt64 = 0
+    let created: Int32 = Darwin/Thread/spawn(entry, context, &thread)
+    if created != 0 {
+        return Thread/Fail(created)
+    }
+    out/thread[0] = thread
+    Thread/Succeed()
+    return 0
+}
+
+func Thread/Join(thread: UInt64) : Int32 {
+    let joined: Int32 = Darwin/Thread/join(thread)
+    if joined != 0 {
+        return Thread/Fail(joined)
+    }
+    Thread/Succeed()
+    return 0
+}
+
+// Join and keep the entry point's return word.
+func Thread/Join/Value(thread: UInt64, out/result: ptr<UInt64>) : Int32 {
+    var value: UInt64 = 0
+    let joined: Int32 = Darwin/Thread/Join(thread, &value)
+    if joined != 0 {
+        return Thread/Fail(joined)
+    }
+    out/result[0] = value
+    Thread/Succeed()
+    return 0
+}
+
+func Thread/Detach(thread: UInt64) : Int32 {
+    let detached: Int32 = Darwin/Thread/detach(thread)
+    if detached != 0 {
+        return Thread/Fail(detached)
+    }
+    Thread/Succeed()
+    return 0
+}
+
+// Handle of the calling thread.
+func Thread/Self() : UInt64 {
+    return Darwin/Thread/current()
+}
+
+// ---------------------------------------------------------------------------
+// Scheduling
+// ---------------------------------------------------------------------------
+
+func Thread/Sleep/Nanos(nanos: UInt64) : Int32 {
+    let slept: Int32 = Darwin/Thread/sleep/nanoseconds(nanos)
+    if slept != 0 {
+        return Thread/Fail(slept)
+    }
+    Thread/Succeed()
+    return 0
+}
+
+func Thread/Sleep/Micros(micros: UInt64) : Int32 {
+    let slept: Int32 = Darwin/Thread/sleep/microseconds(
+        cast<UInt32>(micros))
+    if slept != 0 {
+        return Thread/Fail(slept)
+    }
+    Thread/Succeed()
+    return 0
+}
+
+func Thread/Sleep/Millis(millis: UInt64) : Int32 {
+    let slept: Int32 = Darwin/Thread/sleep/milliseconds(millis)
+    if slept != 0 {
+        return Thread/Fail(slept)
+    }
+    Thread/Succeed()
+    return 0
+}
+
+func Thread/Yield() : Int32 {
+    let yielded: Int32 = Darwin/Thread/yield()
+    if yielded != 0 {
+        return Thread/Fail(yielded)
+    }
+    Thread/Succeed()
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Introspection
+// ---------------------------------------------------------------------------
+
+func Thread/Set/Name(name: ptr<UInt8>) : Int32 {
+    let named: Int32 = Darwin/Thread/name(name)
+    if named != 0 {
+        return Thread/Fail(named)
+    }
+    Thread/Succeed()
+    return 0
+}
+
+func Thread/Stack/Size(thread: UInt64) : UInt64 {
+    return Darwin/Thread/stack/size(thread)
+}
+
+func Thread/Mach/Self() : UInt32 {
+    return Darwin/Thread/Mach/Self()
+}

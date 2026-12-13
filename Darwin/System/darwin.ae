@@ -95,7 +95,8 @@ struct Darwin/Timespec {
 @packed
 struct Darwin/Timeval {
     seconds: Int64
-    micros: Int64
+    micros: Int32
+    pad: Int32
 }
 
 // struct tm: 9 x int32, then 4 bytes of padding, then long gmtoff and char*.

@@ -1,0 +1,666 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Darwin/UI/Event - the AppKit event pump for AethUI.
+//
+// The backend is poll-driven: `UI/Backend/poll` asks for one UI/Event and this
+// module fills a small queue from the application's event queue.  Nothing
+// blocks: `nextEventMatchingMask:untilDate:distantPast:inMode:dequeue:` returns
+// immediately when no event is pending.
+//
+// The queue is stored as parallel scalar arrays rather than an array of
+// UI/Event: the AArch64 backend resolves an element address for scalar arrays
+// but not for arrays of structs, and every field access below stays inside that
+// supported shape.
+//
+// Mouse positions are converted from AppKit's bottom-left window coordinates to
+// the backend's top-left logical coordinates, and title-bar drags are routed
+// into the chrome hit test so the window moves exactly like a native one.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend\Objc
+import CORE\UI\Backend\Window
+import CORE\UI\Backend\Ime
+
+// NSEventType values (AppKit).
+let Darwin/UI/Event/Type/Left/Down: Int64 = 1
+let Darwin/UI/Event/Type/Left/Up: Int64 = 2
+let Darwin/UI/Event/Type/Right/Down: Int64 = 3
+let Darwin/UI/Event/Type/Right/Up: Int64 = 4
+let Darwin/UI/Event/Type/Mouse/Moved: Int64 = 5
+let Darwin/UI/Event/Type/Left/Dragged: Int64 = 6
+let Darwin/UI/Event/Type/Right/Dragged: Int64 = 7
+let Darwin/UI/Event/Type/Mouse/Entered: Int64 = 8
+let Darwin/UI/Event/Type/Mouse/Exited: Int64 = 9
+let Darwin/UI/Event/Type/Key/Down: Int64 = 10
+let Darwin/UI/Event/Type/Key/Up: Int64 = 11
+let Darwin/UI/Event/Type/Flags/Changed: Int64 = 12
+let Darwin/UI/Event/Type/Scroll/Wheel: Int64 = 22
+let Darwin/UI/Event/Type/Other/Down: Int64 = 25
+let Darwin/UI/Event/Type/Other/Up: Int64 = 26
+let Darwin/UI/Event/Type/Other/Dragged: Int64 = 27
+
+let Darwin/UI/Event/Queue/Capacity: UInt32 = 16
+let Darwin/UI/Event/Text/Capacity: UInt32 = 160
+
+@packed
+struct Darwin/UI/Event/State {
+    started: Bool
+    head: UInt32
+    tail: UInt32
+    count: UInt32
+    next: UInt32
+    hover: UInt32
+    cursor: UInt32
+    mouse/x: Float32
+    mouse/y: Float32
+    mods: UInt32
+    button/down: Bool
+    dragging: Bool
+    close/sent: Bool
+}
+
+var Darwin/UI/Event/state: Darwin/UI/Event/State
+
+var Darwin/UI/Event/kinds: [16]UInt32
+var Darwin/UI/Event/flags: [16]UInt32
+var Darwin/UI/Event/xs: [16]Float32
+var Darwin/UI/Event/ys: [16]Float32
+var Darwin/UI/Event/dxs: [16]Float32
+var Darwin/UI/Event/dys: [16]Float32
+var Darwin/UI/Event/buttons: [16]Int32
+var Darwin/UI/Event/keys: [16]UInt32
+var Darwin/UI/Event/mods: [16]UInt32
+var Darwin/UI/Event/codepoints: [16]UInt32
+var Darwin/UI/Event/texts: [2560]UInt8
+var Darwin/UI/Event/text/lengths: [16]UInt32
+var Darwin/UI/Event/starts: [16]Int32
+var Darwin/UI/Event/ends: [16]Int32
+
+// ---------------------------------------------------------------------------
+// Queue
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Event/Clear() : Void {
+    Darwin/UI/Event/state\head = 0
+    Darwin/UI/Event/state\tail = 0
+    Darwin/UI/Event/state\count = 0
+    Darwin/UI/Event/state\next = 0
+}
+
+func Darwin/UI/Event/Reserve() : Bool {
+    if Darwin/UI/Event/state\count >= Darwin/UI/Event/Queue/Capacity {
+        return false
+    }
+    Darwin/UI/Event/state\next = Darwin/UI/Event/state\tail
+    return true
+}
+
+// Prepare the reserved slot and return its index.
+func Darwin/UI/Event/Begin(kind: UInt32) : UInt32 {
+    let index: UInt32 = Darwin/UI/Event/state\next
+    Darwin/UI/Event/kinds[index] = kind
+    Darwin/UI/Event/flags[index] = 0
+    Darwin/UI/Event/xs[index] = 0.0
+    Darwin/UI/Event/ys[index] = 0.0
+    Darwin/UI/Event/dxs[index] = 0.0
+    Darwin/UI/Event/dys[index] = 0.0
+    Darwin/UI/Event/buttons[index] = 0
+    Darwin/UI/Event/keys[index] = 0
+    Darwin/UI/Event/mods[index] = Darwin/UI/Event/state\mods
+    Darwin/UI/Event/codepoints[index] = 0
+    Darwin/UI/Event/text/lengths[index] = 0
+    Darwin/UI/Event/texts[index * cast<UInt32>(Darwin/UI/Event/Text/Capacity)] = 0
+    Darwin/UI/Event/starts[index] = 0
+    Darwin/UI/Event/ends[index] = 0
+    return index
+}
+
+func Darwin/UI/Event/Commit() : Void {
+    Darwin/UI/Event/state\tail = Darwin/UI/Event/state\tail + 1
+    if Darwin/UI/Event/state\tail >= Darwin/UI/Event/Queue/Capacity {
+        Darwin/UI/Event/state\tail = 0
+    }
+    Darwin/UI/Event/state\count = Darwin/UI/Event/state\count + 1
+}
+
+func Darwin/UI/Event/Text/Set(index: UInt32, text: ptr<UInt8>, length: UInt64) : Void {
+    if text == nil || length == 0 {
+        return
+    }
+    var count: UInt64 = length
+    if count >= cast<UInt64>(Darwin/UI/Event/Text/Capacity) {
+        count = cast<UInt64>(Darwin/UI/Event/Text/Capacity) - 1
+    }
+    let base: UInt64 = cast<UInt64>(index) * cast<UInt64>(Darwin/UI/Event/Text/Capacity)
+    var position: UInt64 = 0
+    while position < count {
+        Darwin/UI/Event/texts[base + position] = text[position]
+        position = position + 1
+    }
+    Darwin/UI/Event/texts[base + count] = 0
+    Darwin/UI/Event/text/lengths[index] = cast<UInt32>(count)
+}
+
+func Darwin/UI/Event/Pop(out: ptr<UI/Event>) : Bool {
+    if out == nil || Darwin/UI/Event/state\count == 0 {
+        return false
+    }
+    let index: UInt32 = Darwin/UI/Event/state\head
+    out\kind = Darwin/UI/Event/kinds[index]
+    out\flags = Darwin/UI/Event/flags[index]
+    out\x = Darwin/UI/Event/xs[index]
+    out\y = Darwin/UI/Event/ys[index]
+    out\dx = Darwin/UI/Event/dxs[index]
+    out\dy = Darwin/UI/Event/dys[index]
+    out\button = Darwin/UI/Event/buttons[index]
+    out\key = Darwin/UI/Event/keys[index]
+    out\mods = Darwin/UI/Event/mods[index]
+    out\codepoint = Darwin/UI/Event/codepoints[index]
+    out\text/length = Darwin/UI/Event/text/lengths[index]
+    if out\text/length > 0 {
+        let base: UInt64 = cast<UInt64>(index) * cast<UInt64>(Darwin/UI/Event/Text/Capacity)
+        out\text = &Darwin/UI/Event/texts[base]
+    } else {
+        out\text = nil
+    }
+    out\selection/start = Darwin/UI/Event/starts[index]
+    out\selection/end = Darwin/UI/Event/ends[index]
+    Darwin/UI/Event/state\head = Darwin/UI/Event/state\head + 1
+    if Darwin/UI/Event/state\head >= Darwin/UI/Event/Queue/Capacity {
+        Darwin/UI/Event/state\head = 0
+    }
+    Darwin/UI/Event/state\count = Darwin/UI/Event/state\count - 1
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Modifiers and keys
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Event/Modifiers(flags: UInt64) : UInt32 {
+    var mods: UInt32 = 0
+    if (flags & 0x00020000) != 0 {
+        mods = mods | UI/Mod/Shift
+    }
+    if (flags & 0x00040000) != 0 {
+        mods = mods | UI/Mod/Control
+    }
+    if (flags & 0x00080000) != 0 {
+        mods = mods | UI/Mod/Alt
+    }
+    if (flags & 0x00100000) != 0 {
+        mods = mods | UI/Mod/Meta
+    }
+    return mods
+}
+
+func Darwin/UI/Event/Key/Map(code: UInt32) : UInt32 {
+    if code == 53 {
+        return UI/Key/Escape
+    }
+    if code == 36 || code == 76 {
+        return UI/Key/Enter
+    }
+    if code == 48 {
+        return UI/Key/Tab
+    }
+    if code == 49 {
+        return UI/Key/Space
+    }
+    if code == 51 {
+        return UI/Key/Backspace
+    }
+    if code == 117 {
+        return UI/Key/Delete
+    }
+    if code == 123 {
+        return UI/Key/Left
+    }
+    if code == 124 {
+        return UI/Key/Right
+    }
+    if code == 125 {
+        return UI/Key/Down
+    }
+    if code == 126 {
+        return UI/Key/Up
+    }
+    if code == 115 {
+        return UI/Key/Home
+    }
+    if code == 119 {
+        return UI/Key/End
+    }
+    if code == 116 {
+        return UI/Key/Page/Up
+    }
+    if code == 121 {
+        return UI/Key/Page/Down
+    }
+    if code == 122 {
+        return UI/Key/F1
+    }
+    if code == 120 {
+        return UI/Key/F1 + 1
+    }
+    if code == 99 {
+        return UI/Key/F1 + 2
+    }
+    if code == 118 {
+        return UI/Key/F1 + 3
+    }
+    if code == 96 {
+        return UI/Key/F1 + 4
+    }
+    if code == 97 {
+        return UI/Key/F1 + 5
+    }
+    if code == 98 {
+        return UI/Key/F1 + 6
+    }
+    if code == 100 {
+        return UI/Key/F1 + 7
+    }
+    if code == 101 {
+        return UI/Key/F1 + 8
+    }
+    if code == 109 {
+        return UI/Key/F1 + 9
+    }
+    if code == 103 {
+        return UI/Key/F1 + 10
+    }
+    if code == 111 {
+        return UI/Key/F1 + 11
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// AppKit plumbing
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Event/App() : ptr<UInt8> {
+    let app/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSApplication"))
+    if app/class == nil {
+        return nil
+    }
+    let shared: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("sharedApplication"))
+    return Darwin/UI/Objc/Send0(app/class, shared)
+}
+
+func Darwin/UI/Event/Start() : Bool {
+    if Darwin/UI/Event/state\started {
+        return true
+    }
+    if !Darwin/UI/Objc/Start() {
+        return false
+    }
+    Darwin/UI/Event/Clear()
+    Darwin/UI/Event/state\started = true
+    return true
+}
+
+// Next pending NSEvent, or nil.  Never blocks.
+func Darwin/UI/Event/Next() : ptr<UInt8> {
+    let app: ptr<UInt8> = Darwin/UI/Event/App()
+    if app == nil {
+        return nil
+    }
+    let date/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSDate"))
+    if date/class == nil {
+        return nil
+    }
+    let distant: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("distantPast"))
+    let date: ptr<UInt8> = Darwin/UI/Objc/Send0(date/class, distant)
+    let mode: ptr<UInt8> = Darwin/UI/Objc/String(cast<ptr<UInt8>>("kCFRunLoopDefaultMode"))
+    if date == nil || mode == nil {
+        return nil
+    }
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("nextEventMatchingMask:untilDate:inMode:dequeue:"))
+    let mask: UInt64 = 0xFFFFFFFFFFFFFFFF
+    return Darwin/UI/Objc/Send4(app, selector, mask, cast<UInt64>(date),
+                                 cast<UInt64>(mode), 1)
+}
+
+func Darwin/UI/Event/Type/of(event: ptr<UInt8>) : Int64 {
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("type"))
+    return Darwin/UI/Objc/Send/Int(event, selector)
+}
+
+func Darwin/UI/Event/Flags/of(event: ptr<UInt8>) : UInt64 {
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("modifierFlags"))
+    return cast<UInt64>(Darwin/UI/Objc/Send/Int(event, selector))
+}
+
+// Window-local AppKit point -> top-left logical point.
+func Darwin/UI/Event/Location/of(event: ptr<UInt8>, out: ptr<Darwin/UI/Objc/Geom>) : Bool {
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("locationInWindow"))
+    if !Darwin/UI/Objc/Invoke/Geom(event, selector, out) {
+        return false
+    }
+    var width: Float32 = 0.0
+    var height: Float32 = 0.0
+    Darwin/UI/Window/Client/Size(&width, &height)
+    let top: Double = (height as Double) - out\b
+    out\b = top
+    return true
+}
+
+func Darwin/UI/Event/Characters/of(event: ptr<UInt8>) : ptr<UInt8> {
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("characters"))
+    let text: ptr<UInt8> = Darwin/UI/Objc/Send0(event, selector)
+    if text == nil {
+        return nil
+    }
+    return Darwin/UI/Objc/String/Bytes(text)
+}
+
+// UTF-8 byte length of the first scalar (0 for an empty string).
+func Darwin/UI/Event/Chars/First/Length(text: ptr<UInt8>) : UInt64 {
+    if text == nil {
+        return 0
+    }
+    let byte: UInt8 = text[0]
+    if byte == 0 {
+        return 0
+    }
+    if (byte & 0x80) == 0 {
+        return 1
+    }
+    if (byte & 0xE0) == 0xC0 {
+        return 2
+    }
+    if (byte & 0xF0) == 0xE0 {
+        return 3
+    }
+    if (byte & 0xF8) == 0xF0 {
+        return 4
+    }
+    return 1
+}
+
+func Darwin/UI/Event/Chars/First/Codepoint(text: ptr<UInt8>) : UInt32 {
+    if text == nil {
+        return 0
+    }
+    let byte: UInt8 = text[0]
+    if (byte & 0x80) == 0 {
+        return cast<UInt32>(byte)
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Mouse handling, including chrome drag
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Event/Mouse/Update(point: ptr<Darwin/UI/Objc/Geom>) : Void {
+    if point == nil {
+        return
+    }
+    Darwin/UI/Event/state\mouse/x = point\a as Float32
+    Darwin/UI/Event/state\mouse/y = point\b as Float32
+    Darwin/UI/Event/state\hover = Darwin/UI/Chrome/Hit(point\a, point\b)
+    Darwin/UI/Event/state\cursor = Darwin/UI/Chrome/Cursor(point\a, point\b)
+}
+
+// ---------------------------------------------------------------------------
+// Mapping NSEvent -> UI/Event(s)
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Event/Map/Mouse(event: ptr<UInt8>, kind: UInt32, button: Int32) : Void {
+    var point: Darwin/UI/Objc/Geom
+    let located: Bool = Darwin/UI/Event/Location/of(event, &point)
+    if !located {
+        return
+    }
+    Darwin/UI/Event/Mouse/Update(&point)
+    if !Darwin/UI/Event/Reserve() {
+        return
+    }
+    let index: UInt32 = Darwin/UI/Event/Begin(kind)
+    Darwin/UI/Event/xs[index] = point\a as Float32
+    Darwin/UI/Event/ys[index] = point\b as Float32
+    Darwin/UI/Event/buttons[index] = button
+    Darwin/UI/Event/Commit()
+}
+
+func Darwin/UI/Event/Map/Key(event: ptr<UInt8>, kind: UInt32) : Void {
+    let code/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("keyCode"))
+    let code: Int64 = Darwin/UI/Objc/Send/Int(event, code/selector)
+    let key: UInt32 = Darwin/UI/Event/Key/Map(cast<UInt32>(code))
+    let text: ptr<UInt8> = Darwin/UI/Event/Characters/of(event)
+    let characters/length: UInt64 = Darwin/UI/Event/Chars/First/Length(text)
+    let modifiers: UInt64 = Darwin/UI/Event/Flags/of(event)
+    Darwin/UI/Event/state\mods = Darwin/UI/Event/Modifiers(modifiers)
+
+    // Printable text first, so a TextField sees the character before the key.
+    if kind == UI/Event/Key/Down && characters/length > 0 {
+        if Darwin/UI/Event/Reserve() {
+            let index: UInt32 = Darwin/UI/Event/Begin(UI/Event/Char)
+            let codepoint: UInt32 = Darwin/UI/Event/Chars/First/Codepoint(text)
+            Darwin/UI/Event/keys[index] = key
+            Darwin/UI/Event/codepoints[index] = codepoint
+            Darwin/UI/Event/Text/Set(index, text, characters/length)
+            Darwin/UI/Event/Commit()
+        }
+    }
+    if !Darwin/UI/Event/Reserve() {
+        return
+    }
+    let index: UInt32 = Darwin/UI/Event/Begin(kind)
+    Darwin/UI/Event/keys[index] = key
+    if key == 0 {
+        Darwin/UI/Event/codepoints[index] = Darwin/UI/Event/Chars/First/Codepoint(text)
+    }
+    Darwin/UI/Event/Commit()
+}
+
+func Darwin/UI/Event/Map/Scroll(event: ptr<UInt8>) : Void {
+    var point: Darwin/UI/Objc/Geom
+    let located: Bool = Darwin/UI/Event/Location/of(event, &point)
+    if located {
+        Darwin/UI/Event/Mouse/Update(&point)
+    }
+    let delta/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("scrollingDeltaY"))
+    let dy: Double = Darwin/UI/Objc/Send/D0(event, delta/selector)
+    let x/selector: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("scrollingDeltaX"))
+    let dx: Double = Darwin/UI/Objc/Send/D0(event, x/selector)
+    if !Darwin/UI/Event/Reserve() {
+        return
+    }
+    let index: UInt32 = Darwin/UI/Event/Begin(UI/Event/Mouse/Wheel)
+    Darwin/UI/Event/xs[index] = point\a as Float32
+    Darwin/UI/Event/ys[index] = point\b as Float32
+    Darwin/UI/Event/dxs[index] = dx as Float32
+    Darwin/UI/Event/dys[index] = dy as Float32
+    Darwin/UI/Event/Commit()
+}
+
+// One AppKit event may become several UI/Events; returns true when at least one
+// was queued (or the event was consumed by an input method).
+func Darwin/UI/Event/Drain(event: ptr<UInt8>) : Bool {
+    let kind: Int64 = Darwin/UI/Event/Type/of(event)
+    let app: ptr<UInt8> = Darwin/UI/Event/App()
+    if app == nil {
+        return false
+    }
+
+    // While an IME composition is live the field editor owns the keyboard.
+    if Darwin/UI/Ime/Active() {
+        if kind == Darwin/UI/Event/Type/Key/Down || kind == Darwin/UI/Event/Type/Key/Up ||
+           kind == Darwin/UI/Event/Type/Flags/Changed {
+            let send: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("sendEvent:"))
+            Darwin/UI/Objc/Send1(app, send, cast<UInt64>(event))
+            return true
+        }
+    }
+
+    if kind == Darwin/UI/Event/Type/Left/Down {
+        var point: Darwin/UI/Objc/Geom
+        let located: Bool = Darwin/UI/Event/Location/of(event, &point)
+        if located {
+            Darwin/UI/Event/Mouse/Update(&point)
+            let hit: UInt32 = Darwin/UI/Chrome/Hit(point\a, point\b)
+            Darwin/UI/Event/state\button/down = true
+            if hit == Darwin/UI/Chrome/Caption {
+                var screen/point: Darwin/UI/Objc/Geom
+                let have/screen: Bool = Darwin/UI/Window/Mouse/Location(&screen/point)
+                if have/screen {
+                    Darwin/UI/Chrome/Click/Title(screen/point\a, screen/point\b)
+                    Darwin/UI/Event/state\dragging = Darwin/UI/Window/state\dragging
+                }
+            } else if hit != Darwin/UI/Chrome/None {
+                Darwin/UI/Chrome/Perform(hit)
+            }
+        }
+        Darwin/UI/Event/Map/Mouse(event, UI/Event/Mouse/Down, UI/Button/Left)
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Left/Up {
+        if Darwin/UI/Event/state\dragging {
+            Darwin/UI/Chrome/End/Drag()
+            Darwin/UI/Event/state\dragging = false
+        }
+        Darwin/UI/Event/state\button/down = false
+        Darwin/UI/Event/Map/Mouse(event, UI/Event/Mouse/Up, UI/Button/Left)
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Left/Dragged || kind == Darwin/UI/Event/Type/Mouse/Moved {
+        var point: Darwin/UI/Objc/Geom
+        let located: Bool = Darwin/UI/Event/Location/of(event, &point)
+        if located && Darwin/UI/Window/state\dragging {
+            var screen/point: Darwin/UI/Objc/Geom
+            let have/screen: Bool = Darwin/UI/Window/Mouse/Location(&screen/point)
+            if have/screen {
+                Darwin/UI/Chrome/Drag/To(screen/point\a, screen/point\b)
+            }
+        }
+        Darwin/UI/Event/Map/Mouse(event, UI/Event/Mouse/Move, UI/Button/Left)
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Right/Down {
+        Darwin/UI/Event/Map/Mouse(event, UI/Event/Mouse/Down, UI/Button/Right)
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Right/Up {
+        Darwin/UI/Event/Map/Mouse(event, UI/Event/Mouse/Up, UI/Button/Right)
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Right/Dragged {
+        Darwin/UI/Event/Map/Mouse(event, UI/Event/Mouse/Move, UI/Button/Right)
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Other/Down {
+        Darwin/UI/Event/Map/Mouse(event, UI/Event/Mouse/Down, UI/Button/Middle)
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Other/Up {
+        Darwin/UI/Event/Map/Mouse(event, UI/Event/Mouse/Up, UI/Button/Middle)
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Scroll/Wheel {
+        Darwin/UI/Event/Map/Scroll(event)
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Key/Down {
+        Darwin/UI/Event/Map/Key(event, UI/Event/Key/Down)
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Key/Up {
+        Darwin/UI/Event/Map/Key(event, UI/Event/Key/Up)
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Flags/Changed {
+        let modifiers: UInt64 = Darwin/UI/Event/Flags/of(event)
+        let mods: UInt32 = Darwin/UI/Event/Modifiers(modifiers)
+        if mods != Darwin/UI/Event/state\mods {
+            Darwin/UI/Event/state\mods = mods
+            if Darwin/UI/Event/Reserve() {
+                let index: UInt32 = Darwin/UI/Event/Begin(UI/Event/None)
+                Darwin/UI/Event/mods[index] = mods
+                Darwin/UI/Event/Commit()
+            }
+        }
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Mouse/Exited {
+        if Darwin/UI/Event/Reserve() {
+            let index: UInt32 = Darwin/UI/Event/Begin(UI/Event/Mouse/Leave)
+            Darwin/UI/Event/xs[index] = Darwin/UI/Event/state\mouse/x
+            Darwin/UI/Event/ys[index] = Darwin/UI/Event/state\mouse/y
+            Darwin/UI/Event/Commit()
+        }
+        Darwin/UI/Event/state\hover = Darwin/UI/Chrome/None
+        return true
+    }
+    if kind == Darwin/UI/Event/Type/Mouse/Entered {
+        Darwin/UI/Event/Map/Mouse(event, UI/Event/Mouse/Move, UI/Button/Left)
+        return true
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Public surface
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Event/Poll(out: ptr<UI/Event>) : Bool {
+    if out == nil {
+        return false
+    }
+    if !Darwin/UI/Event/state\started {
+        Darwin/UI/Event/Start()
+    }
+    // A live composition is reflected on every poll: AppKit owns the input
+    // method, we only mirror the field editor's string.
+    Darwin/UI/Ime/Refresh()
+    let change: UInt32 = Darwin/UI/Ime/Take/Change()
+    if change != 0 && Darwin/UI/Event/Reserve() {
+        let index: UInt32 = Darwin/UI/Event/Begin(change)
+        Darwin/UI/Event/starts[index] = Darwin/UI/Ime/Selection/Start()
+        Darwin/UI/Event/ends[index] = Darwin/UI/Ime/Selection/End()
+        Darwin/UI/Event/Text/Set(index, Darwin/UI/Ime/Text(), Darwin/UI/Ime/Text/Length())
+        Darwin/UI/Event/Commit()
+    }
+    var attempts: UInt32 = 0
+    while Darwin/UI/Event/state\count == 0 && attempts < 32 {
+        let event: ptr<UInt8> = Darwin/UI/Event/Next()
+        if event == nil {
+            break
+        }
+        Darwin/UI/Event/Drain(event)
+        attempts = attempts + 1
+    }
+    if Darwin/UI/Event/state\count == 0 {
+        return false
+    }
+    return Darwin/UI/Event/Pop(out)
+}
+
+func Darwin/UI/Event/Hover() : UInt32 {
+    return Darwin/UI/Event/state\hover
+}
+
+func Darwin/UI/Event/Cursor() : UInt32 {
+    return Darwin/UI/Event/state\cursor
+}
+
+func Darwin/UI/Event/Mouse/X() : Float32 {
+    return Darwin/UI/Event/state\mouse/x
+}
+
+func Darwin/UI/Event/Mouse/Y() : Float32 {
+    return Darwin/UI/Event/state\mouse/y
+}
+
+// The chrome close button or Cmd-W sets `close/pending`; the backend reports it
+// once as UI/Event/Close.
+func Darwin/UI/Event/Close/Pending() : Bool {
+    if Darwin/UI/Window/state\close/pending && !Darwin/UI/Event/state\close/sent {
+        Darwin/UI/Event/state\close/sent = true
+        return true
+    }
+    return false
+}

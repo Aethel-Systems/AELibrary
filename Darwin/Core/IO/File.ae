@@ -1,23 +1,356 @@
+// ---------------------------------------------------------------------------
 // AELibrary/Darwin/Core/IO/File
-// Thin, allocation-free wrappers over the Darwin runtime surface.  The
-// runtime module (Darwin/Platform/darwin.ae) owns the libSystem import table.
+//
+// The Darwin compatibility facade over Darwin/System/file.ae.  This module is
+// the file surface a portable program imports as `CORE\IO\File`; it never
+// touches the legacy Darwin/Platform runtime table (whose variadic `open` entry
+// cannot pass the creat mode on Apple arm64).
+//
+// Error convention (uniform across Darwin/Core): a call returns its natural
+// value on success and a *negative errno* on failure.  `File/Error()` reports
+// the positive errno of the last failed call, so both readings are available:
+//
+//     let fd: Int32 = File/Open(path, File/Read/Write | File/Create, 0x1A4)
+//     if fd < 0 {                       // -Darwin/Status/... ; File/Error() is positive
+//         ...
+//     }
+// ---------------------------------------------------------------------------
 
+import CORE\Darwin\System
+import CORE\Darwin\File
+
+// ---------------------------------------------------------------------------
+// open(2) flags, modes and seek origins
+// ---------------------------------------------------------------------------
+
+// The values mirror Darwin/File/* in Darwin/System/file.ae.  A constant may not
+// be initialised from another module's constant (the SD-2 fold gate rejects it),
+// so the numbers are spelled out here and the low-level name is named alongside.
+const File/Read/Only:      Int32 = 0          // Darwin/File/Read/Only
+const File/Write/Only:     Int32 = 1          // Darwin/File/Write/Only
+const File/Read/Write:     Int32 = 2          // Darwin/File/Read/Write
+const File/Create:         Int32 = 0x0200     // Darwin/File/Create/Flag
+const File/Truncate:       Int32 = 0x0400     // Darwin/File/Truncate/Flag
+const File/Append:         Int32 = 0x0008     // Darwin/File/Append/Flag
+const File/Exclusive:      Int32 = 0x0800     // Darwin/File/Exclusive/Flag
+const File/Close/On/Exec:  Int32 = 0x1000000  // Darwin/File/Close/On/Exec
+
+const File/Seek/Start:     Int32 = 0          // Darwin/File/Seek/Start
+const File/Seek/Current:   Int32 = 1          // Darwin/File/Seek/Current
+const File/Seek/End:       Int32 = 2          // Darwin/File/Seek/End
+
+const File/Mode/User/Read:  Int32 = 0x100
+const File/Mode/User/Write: Int32 = 0x80
+const File/Mode/User/Exec:  Int32 = 0x40
+
+// ---------------------------------------------------------------------------
+// Error state
+// ---------------------------------------------------------------------------
+
+var g/file/error: Int32 = 0
+
+// Positive errno of the last failed call (0 after a successful one).
+func File/Error() : Int32 {
+    return g/file/error
+}
+
+// Record the pending errno and translate it to the facade's negative form.
+// errno is never 0 on a failed libSystem call, but the floor keeps a broken
+// errno accessor from producing a "successful" -0.
+func File/Fail(result: Int64) : Int64 {
+    var code: Int32 = Darwin/Errno/value()
+    if code <= 0 {
+        code = 1
+    }
+    g/file/error = code
+    return -cast<Int64>(code)
+}
+
+func File/Succeed() : Void {
+    g/file/error = 0
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor
+// ---------------------------------------------------------------------------
+
+// Open with an explicit creat mode.  `mode` is ignored unless File/Create is
+// in `flags`, exactly like open(2).
 func File/Open(path: ptr<UInt8>, flags: Int32, mode: Int32) : Int32 {
-    return Runtime/Open(path, flags, mode)
+    let descriptor: Int32 = Darwin/File/open(path, flags, mode)
+    if descriptor < 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(descriptor)))
+    }
+    File/Succeed()
+    return descriptor
 }
 
-func File/Read(fd: Int32, buffer: ptr<UInt8>, count: UInt64) : Int64 {
-    return Runtime/Read(fd, buffer, count)
+// Create or truncate a file and open it read/write (creat(2)).
+func File/Create/New(path: ptr<UInt8>, mode: Int32) : Int32 {
+    let descriptor: Int32 = Darwin/File/Create(path, mode)
+    if descriptor < 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(descriptor)))
+    }
+    File/Succeed()
+    return descriptor
 }
 
-func File/Write(fd: Int32, buffer: ptr<UInt8>, count: UInt64) : Int64 {
-    return Runtime/Write(fd, buffer, count)
+func File/Read(descriptor: Int32, buffer: ptr<UInt8>, count: UInt64) : Int64 {
+    let total: Int64 = Darwin/File/Read(descriptor, buffer, count)
+    if total < 0 {
+        return File/Fail(total)
+    }
+    File/Succeed()
+    return total
 }
 
-func File/Close(fd: Int32) : Int32 {
-    return Runtime/Close(fd)
+func File/Write(descriptor: Int32, buffer: ptr<UInt8>, count: UInt64) : Int64 {
+    let total: Int64 = Darwin/File/Write(descriptor, buffer, count)
+    if total < 0 {
+        return File/Fail(total)
+    }
+    File/Succeed()
+    return total
 }
 
-func File/Seek(fd: Int32, offset: Int64, whence: Int32) : Int64 {
-    return Runtime/Seek(fd, offset, whence)
+func File/Pre/Read(descriptor: Int32, buffer: ptr<UInt8>, count: UInt64,
+                    offset: Int64) : Int64 {
+    let total: Int64 = Darwin/File/Pre/Read(descriptor, buffer, count, offset)
+    if total < 0 {
+        return File/Fail(total)
+    }
+    File/Succeed()
+    return total
+}
+
+func File/Pre/Write(descriptor: Int32, buffer: ptr<UInt8>, count: UInt64,
+                     offset: Int64) : Int64 {
+    let total: Int64 = Darwin/File/Pre/Write(descriptor, buffer, count, offset)
+    if total < 0 {
+        return File/Fail(total)
+    }
+    File/Succeed()
+    return total
+}
+
+func File/Seek(descriptor: Int32, offset: Int64, whence: Int32) : Int64 {
+    let position: Int64 = Darwin/File/Seek(descriptor, offset, whence)
+    if position < 0 {
+        return File/Fail(position)
+    }
+    File/Succeed()
+    return position
+}
+
+func File/Close(descriptor: Int32) : Int32 {
+    let result: Int32 = Darwin/File/Close(descriptor)
+    if result != 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(result)))
+    }
+    File/Succeed()
+    return 0
+}
+
+func File/Sync(descriptor: Int32) : Int32 {
+    let result: Int32 = Darwin/File/Sync(descriptor)
+    if result != 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(result)))
+    }
+    File/Succeed()
+    return 0
+}
+
+func File/Set/Length(descriptor: Int32, length: Int64) : Int32 {
+    let result: Int32 = Darwin/File/Set/Length(descriptor, length)
+    if result != 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(result)))
+    }
+    File/Succeed()
+    return 0
+}
+
+func File/Truncate(path: ptr<UInt8>, length: Int64) : Int32 {
+    let result: Int32 = Darwin/File/Truncate(path, length)
+    if result != 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(result)))
+    }
+    File/Succeed()
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+func File/Stat(path: ptr<UInt8>, info: ptr<Darwin/Stat>) : Int32 {
+    let result: Int32 = Darwin/File/Stat(path, info)
+    if result != 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(result)))
+    }
+    File/Succeed()
+    return 0
+}
+
+func File/Descriptor/Stat(descriptor: Int32,
+                          info: ptr<Darwin/Stat>) : Int32 {
+    let result: Int32 = Darwin/File/Descriptor/Stat(descriptor, info)
+    if result != 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(result)))
+    }
+    File/Succeed()
+    return 0
+}
+
+// Byte length of a file, or -errno when it cannot be inspected.
+func File/Size(path: ptr<UInt8>) : Int64 {
+    var info: Darwin/Stat
+    if File/Stat(path, &info) != 0 {
+        return -cast<Int64>(g/file/error)
+    }
+    return info\size
+}
+
+func File/Descriptor/Size(descriptor: Int32) : Int64 {
+    var info: Darwin/Stat
+    if File/Descriptor/Stat(descriptor, &info) != 0 {
+        return -cast<Int64>(g/file/error)
+    }
+    return info\size
+}
+
+func File/Exists(path: ptr<UInt8>) : Bool {
+    if Darwin/File/exists(path) {
+        return true
+    }
+    g/file/error = Darwin/Errno/value()
+    return false
+}
+
+func File/Is/Dir(path: ptr<UInt8>) : Bool {
+    return Darwin/File/is/dir(path)
+}
+
+func File/Is/File(path: ptr<UInt8>) : Bool {
+    return Darwin/File/is/file(path)
+}
+
+func File/Is/Link(path: ptr<UInt8>) : Bool {
+    return Darwin/File/is/link(path)
+}
+
+// ---------------------------------------------------------------------------
+// Namespace
+// ---------------------------------------------------------------------------
+
+func File/Delete(path: ptr<UInt8>) : Int32 {
+    let result: Int32 = Darwin/File/Unlink(path)
+    if result != 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(result)))
+    }
+    File/Succeed()
+    return 0
+}
+
+func File/Move(from: ptr<UInt8>, to: ptr<UInt8>) : Int32 {
+    let result: Int32 = Darwin/File/Rename(from, to)
+    if result != 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(result)))
+    }
+    File/Succeed()
+    return 0
+}
+
+func File/Make/Dir(path: ptr<UInt8>, mode: Int32) : Int32 {
+    let result: Int32 = Darwin/File/Make/Dir(path, mode)
+    if result != 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(result)))
+    }
+    File/Succeed()
+    return 0
+}
+
+// mkdir with the conventional 0755 mode.
+func File/Make/Dir/Default(path: ptr<UInt8>) : Int32 {
+    return File/Make/Dir(path, 0x1ED)
+}
+
+func File/Remove/Dir(path: ptr<UInt8>) : Int32 {
+    let result: Int32 = Darwin/File/Remove/Dir(path)
+    if result != 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(result)))
+    }
+    File/Succeed()
+    return 0
+}
+
+func File/Current/Dir(buffer: ptr<UInt8>, capacity: UInt64) : ptr<UInt8> {
+    return Darwin/File/Current/Dir(buffer, capacity)
+}
+
+func File/Change/Dir(path: ptr<UInt8>) : Int32 {
+    let result: Int32 = Darwin/File/Change/Dir(path)
+    if result != 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(result)))
+    }
+    File/Succeed()
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Directory iterator: File/Dir/Open -> File/Dir/Next -> File/Dir/Close
+//
+//     var handle: ptr<UInt8> = nil
+//     if File/Dir/Open(path, &handle) == 0 {
+//         loop {
+//             let entry: ptr<Darwin/Dirent> = File/Dir/Next(handle)
+//             if entry == nil { break }
+//             ...
+//         }
+//         File/Dir/Close(handle)
+//     }
+// ---------------------------------------------------------------------------
+
+func File/Dir/Open(path: ptr<UInt8>, out/handle: ptr<ptr<UInt8>>) : Int32 {
+    let handle: ptr<UInt8> = Darwin/File/Dir/Open(path)
+    out/handle[0] = handle
+    if handle == nil {
+        g/file/error = Darwin/Errno/value()
+        return -cast<Int32>(g/file/error)
+    }
+    File/Succeed()
+    return 0
+}
+
+func File/Dir/Next(handle: ptr<UInt8>) : ptr<Darwin/Dirent> {
+    return Darwin/File/Dir/Read(handle)
+}
+
+func File/Dir/Close(handle: ptr<UInt8>) : Int32 {
+    let result: Int32 = Darwin/File/Dir/Close(handle)
+    if result != 0 {
+        return cast<Int32>(File/Fail(cast<Int64>(result)))
+    }
+    File/Succeed()
+    return 0
+}
+
+// Entry count of a directory, excluding the dot entries.
+func File/Count(path: ptr<UInt8>) : Int64 {
+    var handle: ptr<UInt8> = nil
+    if File/Dir/Open(path, &handle) != 0 {
+        return -cast<Int64>(g/file/error)
+    }
+    var total: Int64 = 0
+    loop {
+        let entry: ptr<Darwin/Dirent> = File/Dir/Next(handle)
+        if entry == nil {
+            break
+        }
+        let name: ptr<UInt8> = &entry\name[0]
+        if name[0] != 46 {
+            total = total + 1
+        }
+    }
+    File/Dir/Close(handle)
+    return total
 }

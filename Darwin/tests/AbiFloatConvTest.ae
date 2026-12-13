@@ -1,0 +1,110 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Darwin/tests/AbiFloatConvTest - AArch64 float -> integer conversion.
+//
+// `x as T` performs a NUMERIC conversion (truncation toward zero), unlike
+// `cast<T>(x)`, which is the raw-bit reinterpret on both x86-64 and AArch64
+// (`cast<UInt64>(1200.0)` yields 1200.0's IEEE bits).  The AArch64 FCVTZS
+// lowering used to branch on the wrong condition, so every ordinary value took
+// the >= 2^63 offset path: 1200 -> 1024 and 2400 -> 2048 (only the leading
+// power of two survived).  This gate pins the truncating conversions for
+// Double and Float32 into Int32/UInt32/Int64/UInt64, including values at and
+// above 2^63 and negative values converted to UInt64 (two's complement, as
+// x86-64 CVTTSD2SI does).
+//
+// Expected output: "AbiFloatConvTest: ok".
+// ---------------------------------------------------------------------------
+
+@entry
+func app/start() : Int32 {
+    var d1200: Double = 1200.0
+    var d2400: Double = 2400.0
+    var dneg: Double = -3.9
+    var dpos: Double = 3.9
+    var f1200: Float32 = 1200.0
+    var fneg: Float32 = -3.9
+    var fpos: Float32 = 3.9
+
+    if (d1200 as UInt64) != 1200 {
+        print("AbiFloatConvTest: FAIL Double 1200 -> UInt64", d1200 as UInt64)
+        return 1
+    }
+    if (d2400 as UInt64) != 2400 {
+        print("AbiFloatConvTest: FAIL Double 2400 -> UInt64", d2400 as UInt64)
+        return 2
+    }
+    print("ok double 1200/2400 -> UInt64")
+
+    if (dneg as Int64) != -3 {
+        print("AbiFloatConvTest: FAIL Double -3.9 -> Int64", dneg as Int64)
+        return 3
+    }
+    if (dpos as Int64) != 3 {
+        print("AbiFloatConvTest: FAIL Double 3.9 -> Int64", dpos as Int64)
+        return 4
+    }
+    print("ok double truncation toward zero")
+
+    if (d1200 as Int32) != 1200 {
+        print("AbiFloatConvTest: FAIL Double 1200 -> Int32", d1200 as Int32)
+        return 5
+    }
+    if (d2400 as UInt32) != 2400 {
+        print("AbiFloatConvTest: FAIL Double 2400 -> UInt32", d2400 as UInt32)
+        return 6
+    }
+    if (dneg as Int32) != -3 {
+        print("AbiFloatConvTest: FAIL Double -3.9 -> Int32", dneg as Int32)
+        return 7
+    }
+    print("ok double -> Int32/UInt32")
+
+    if (f1200 as UInt64) != 1200 {
+        print("AbiFloatConvTest: FAIL Float32 1200 -> UInt64", f1200 as UInt64)
+        return 8
+    }
+    if (f1200 as Int32) != 1200 {
+        print("AbiFloatConvTest: FAIL Float32 1200 -> Int32", f1200 as Int32)
+        return 9
+    }
+    if (fneg as Int64) != -3 {
+        print("AbiFloatConvTest: FAIL Float32 -3.9 -> Int64", fneg as Int64)
+        return 10
+    }
+    if (fpos as Int32) != 3 {
+        print("AbiFloatConvTest: FAIL Float32 3.9 -> Int32", fpos as Int32)
+        return 11
+    }
+    print("ok float32 conversions")
+
+    // 2^62 and 1e19 (>= 2^63, so the unsigned high-value path).
+    var big: Double = 4611686018427387904.0
+    if (big as UInt64) != 4611686018427387904 {
+        print("AbiFloatConvTest: FAIL 2^62 -> UInt64", big as UInt64)
+        return 12
+    }
+    var high: Double = 10000000000000000000.0
+    if (high as UInt64) != 10000000000000000000 {
+        print("AbiFloatConvTest: FAIL 1e19 -> UInt64", high as UInt64)
+        return 13
+    }
+    print("ok large unsigned conversions")
+
+    // Negative -> UInt64 is two's complement (x86 CVTTSD2SI behaviour).
+    let negative/unsigned: UInt64 = dneg as UInt64
+    if negative/unsigned != 0xFFFFFFFFFFFFFFFD {
+        print("AbiFloatConvTest: FAIL -3.9 -> UInt64", negative/unsigned)
+        return 14
+    }
+    print("ok negative -> UInt64 two's complement")
+
+    // Implicit coercion (declaration) uses the same conversion path.
+    let coerced: UInt64 = d1200
+    if coerced != 1200 {
+        print("AbiFloatConvTest: FAIL implicit Double -> UInt64", coerced)
+        return 15
+    }
+    print("ok implicit coercion")
+
+    print("AbiFloatConvTest: ok")
+    return 0
+}

@@ -1,0 +1,281 @@
+// ---------------------------------------------------------------------------
+// DarwinCoreNetTest - exercises the Darwin/Core Net facade over a real socket.
+//
+// A worker thread accepts one loopback connection and echoes it back, so the
+// TCP path (bind -> listen -> accept -> recv -> send -> close) is exercised
+// end-to-end.  The UDP path sends a datagram to a bound datagram socket and
+// reads the reply, which also checks the peer address returned by recvfrom.
+//
+// Build/run on the Mac:
+//   aethelc Darwin/tests/DarwinCoreNetTest.ae --format macos -o /tmp/DarwinCoreNetTest
+//   /tmp/DarwinCoreNetTest
+// ---------------------------------------------------------------------------
+
+import CORE\Net\Net
+import CORE\Thread\Thread
+import CORE\Darwin\System
+import CORE\Darwin\File
+
+var g/buffer: [256]UInt8
+var g/second: [256]UInt8
+var g/echo/ok: UInt64 = 0
+var g/release: UInt64 = 0
+
+func Test/Equal(a: ptr<UInt8>, b: ptr<UInt8>) : Bool {
+    var index: Int32 = 0
+    loop {
+        let left: UInt8 = a[index]
+        let right: UInt8 = b[index]
+        if left != right {
+            return false
+        }
+        if left == 0 {
+            return true
+        }
+        index = index + 1
+    }
+    return false
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = cast<UInt64>(code)
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    var text: [24]UInt8
+    var position: Int32 = 0
+    while count > 0 {
+        count = count - 1
+        text[position] = digits[count]
+        position = position + 1
+    }
+    text[position] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(position + 1))
+    return code
+}
+
+// Echo one connection: accept, receive, send the same bytes back, then hold the
+// connection open until the client has finished so the client-side shutdown is
+// deterministic (a peer that closed first can make shutdown(2) report ENOTCONN).
+func Worker/Echo(context: UInt64) : UInt64 {
+    let listener: Int32 = cast<Int32>(context)
+    let client: Int32 = Net/Accept(listener)
+    if client < 0 {
+        return 1
+    }
+    var local: [256]UInt8
+    let received: Int64 = Net/Recv(client, &local[0], 256)
+    if received <= 0 {
+        Net/Close(client)
+        return 2
+    }
+    let sent: Int64 = Net/Send(client, &local[0], cast<UInt64>(received))
+    if sent != received {
+        Net/Close(client)
+        return 3
+    }
+    g/echo/ok = 1
+    var spins: UInt64 = 0
+    while g/release == 0 && spins < 2000000 {
+        Thread/Yield()
+        spins = spins + 1
+    }
+    Net/Close(client)
+    return 0
+}
+
+@entry
+func app/start() : Int32 {
+    // --- TCP listener -----------------------------------------------------
+    let listener: Int32 = Net/Tcp()
+    if listener < 0 {
+        return Test/Fail(1)
+    }
+    if Net/Set/Reuse/Address(listener) != 0 {
+        return Test/Fail(2)
+    }
+    if Net/Bind/Any(listener, 0) != 0 {
+        return Test/Fail(3)
+    }
+    let port: UInt16 = Net/Local/Port(listener)
+    if port == 0 {
+        return Test/Fail(4)
+    }
+    if Net/Listen(listener, 8) != 0 {
+        return Test/Fail(5)
+    }
+
+    let echo/entry: UInt64 = cast<UInt64>(Worker/Echo)
+    var thread: UInt64 = 0
+    if Thread/Create(echo/entry, cast<UInt64>(listener), &thread) != 0 {
+        return Test/Fail(6)
+    }
+
+    // --- TCP client -------------------------------------------------------
+    let client: Int32 = Net/Tcp()
+    if client < 0 {
+        Net/Close(listener)
+        Thread/Join(thread)
+        return Test/Fail(7)
+    }
+    if Net/Set/Receive/Timeout(client, 2000) != 0 {
+        return Test/Fail(8)
+    }
+    if Net/Set/Send/Timeout(client, 2000) != 0 {
+        return Test/Fail(9)
+    }
+    if Net/Connect/Inet(client, cast<ptr<UInt8>>("127.0.0.1"), port) != 0 {
+        Net/Close(client)
+        Net/Close(listener)
+        Thread/Join(thread)
+        return Test/Fail(10)
+    }
+    if Net/Send(client, cast<ptr<UInt8>>("core-net"), 8) != 8 {
+        return Test/Fail(11)
+    }
+    let echoed: Int64 = Net/Recv(client, &g/buffer[0], 256)
+    if echoed != 8 {
+        return Test/Fail(12)
+    }
+    g/buffer[8] = 0
+    if !Test/Equal(&g/buffer[0], cast<ptr<UInt8>>("core-net")) {
+        return Test/Fail(13)
+    }
+    if Net/Shutdown(client, Net/Shutdown/Both) != 0 {
+        return Test/Fail(14)
+    }
+    if Net/Close(client) != 0 {
+        return Test/Fail(15)
+    }
+    g/release = 1
+    var echo/result: UInt64 = 1
+    if Thread/Join/Value(thread, &echo/result) != 0 {
+        return Test/Fail(16)
+    }
+    if echo/result != 0 || g/echo/ok != 1 {
+        return Test/Fail(17)
+    }
+    if Net/Close(listener) != 0 {
+        return Test/Fail(18)
+    }
+
+    // --- UDP round trip ---------------------------------------------------
+    let datagram/server: Int32 = Net/Udp()
+    if datagram/server < 0 {
+        return Test/Fail(19)
+    }
+    if Net/Bind/Any(datagram/server, 0) != 0 {
+        return Test/Fail(20)
+    }
+    let datagram/port: UInt16 = Net/Local/Port(datagram/server)
+    if datagram/port == 0 {
+        return Test/Fail(21)
+    }
+    if Net/Set/Receive/Timeout(datagram/server, 2000) != 0 {
+        return Test/Fail(22)
+    }
+    let datagram/client: Int32 = Net/Udp()
+    if datagram/client < 0 {
+        return Test/Fail(23)
+    }
+    if Net/Set/Receive/Timeout(datagram/client, 2000) != 0 {
+        return Test/Fail(24)
+    }
+    var remote: Darwin/SockAddr/In
+    if Net/Address/In(cast<ptr<UInt8>>("127.0.0.1"), datagram/port,
+                      &remote) != 0 {
+        return Test/Fail(25)
+    }
+    if Net/Send/To/In(datagram/client, cast<ptr<UInt8>>("datagram"), 8,
+                      &remote) != 8 {
+        return Test/Fail(26)
+    }
+    var peer: Darwin/SockAddr/In
+    let received: Int64 = Net/Recv/From(datagram/server, &g/buffer[0], 256,
+                                        &peer)
+    if received != 8 {
+        return Test/Fail(27)
+    }
+    g/buffer[8] = 0
+    if !Test/Equal(&g/buffer[0], cast<ptr<UInt8>>("datagram")) {
+        return Test/Fail(28)
+    }
+    // The reply address must be the client's socket (ephemeral port included).
+    let client/port: UInt16 = Net/Local/Port(datagram/client)
+    if client/port == 0 {
+        return Test/Fail(29)
+    }
+    let peer/port: UInt16 = Darwin/Net/In/Port(&peer)
+    if peer/port != client/port {
+        return Test/Fail(30)
+    }
+    if Net/Send/To/In(datagram/server, &g/buffer[0], 8, &peer) != 8 {
+        return Test/Fail(31)
+    }
+    let reply: Int64 = Net/Recv(datagram/client, &g/second[0], 256)
+    if reply != 8 {
+        return Test/Fail(32)
+    }
+    g/second[8] = 0
+    if !Test/Equal(&g/second[0], cast<ptr<UInt8>>("datagram")) {
+        return Test/Fail(33)
+    }
+    if Net/Close(datagram/client) != 0 {
+        return Test/Fail(34)
+    }
+    if Net/Close(datagram/server) != 0 {
+        return Test/Fail(35)
+    }
+
+    // --- Address text and resolution -------------------------------------
+    if Net/Address/Text(&remote, &g/buffer[0], 256) == nil {
+        return Test/Fail(36)
+    }
+    if !Test/Equal(&g/buffer[0], cast<ptr<UInt8>>("127.0.0.1")) {
+        return Test/Fail(37)
+    }
+    var resolved: Darwin/SockAddr/In
+    if Net/Resolve(cast<ptr<UInt8>>("127.0.0.1"), nil, &resolved) != 0 {
+        return Test/Fail(38)
+    }
+    if Net/Address/Text(&resolved, &g/buffer[0], 256) == nil {
+        return Test/Fail(39)
+    }
+    if !Test/Equal(&g/buffer[0], cast<ptr<UInt8>>("127.0.0.1")) {
+        return Test/Fail(40)
+    }
+
+    // --- Refused connection reports a negative errno ---------------------
+    let probe: Int32 = Net/Tcp()
+    if probe < 0 {
+        return Test/Fail(41)
+    }
+    if Net/Bind/Any(probe, 0) != 0 {
+        return Test/Fail(42)
+    }
+    let dead/port: UInt16 = Net/Local/Port(probe)
+    if dead/port == 0 {
+        return Test/Fail(43)
+    }
+    Net/Close(probe)
+    let refused: Int32 = Net/Tcp()
+    if refused < 0 {
+        return Test/Fail(44)
+    }
+    if Net/Connect/Inet(refused, cast<ptr<UInt8>>("127.0.0.1"), dead/port) >= 0 {
+        Net/Close(refused)
+        return Test/Fail(45)
+    }
+    if Net/Error() == 0 {
+        return Test/Fail(46)
+    }
+    Net/Close(refused)
+
+    print("DarwinCoreNetTest: ok")
+    return 0
+}

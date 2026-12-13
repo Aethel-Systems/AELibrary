@@ -1,0 +1,725 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Darwin/UI/Cg - Core Graphics drawing surface for AethUI.
+//
+// The backend owns one CGBitmapContext per window: BGRA8, premultiplied, device
+// RGB, `logical * scale` device pixels.  Flips the context once so every caller
+// works in top-left logical (DIP) coordinates, then draws the frame into the
+// bitmap and hands the CGImage to the view's CALayer.
+//
+// All entry points are resolved at runtime (see UI/Objc) and every call that
+// carries a CGFloat goes through `darwin/call`, which places the value in the
+// next free d register exactly as AAPCS64 requires.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend\Objc
+
+// --- Core Graphics constants -------------------------------------------------
+
+let Darwin/UI/Cg/Line/Cap/Butt: UInt32 = 0
+let Darwin/UI/Cg/Line/Cap/Round: UInt32 = 1
+let Darwin/UI/Cg/Line/Cap/Square: UInt32 = 2
+
+let Darwin/UI/Cg/Line/Join/Miter: UInt32 = 0
+let Darwin/UI/Cg/Line/Join/Round: UInt32 = 1
+let Darwin/UI/Cg/Line/Join/Bevel: UInt32 = 2
+
+let Darwin/UI/Cg/Interpolation/Default: UInt32 = 0
+let Darwin/UI/Cg/Interpolation/None: UInt32 = 1
+let Darwin/UI/Cg/Interpolation/Low: UInt32 = 2
+let Darwin/UI/Cg/Interpolation/Medium: UInt32 = 3
+let Darwin/UI/Cg/Interpolation/High: UInt32 = 4
+
+// kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little
+let Darwin/UI/Cg/Bitmap/Format: UInt32 = 8194
+
+@packed
+struct Darwin/UI/Cg/State {
+    started: Bool
+    space: ptr<UInt8>
+    create/space: ptr<UInt8>
+    space/release: ptr<UInt8>
+    create/context: ptr<UInt8>
+    context/release: ptr<UInt8>
+    create/image: ptr<UInt8>
+    image/release: ptr<UInt8>
+    path/release: ptr<UInt8>
+    gradient/release: ptr<UInt8>
+    save: ptr<UInt8>
+    restore: ptr<UInt8>
+    fill/rgb: ptr<UInt8>
+    stroke/rgb: ptr<UInt8>
+    fill/rect: ptr<UInt8>
+    clear/rect: ptr<UInt8>
+    add/rect: ptr<UInt8>
+    add/path: ptr<UInt8>
+    fill/path: ptr<UInt8>
+    stroke/path: ptr<UInt8>
+    begin/path: ptr<UInt8>
+    close/path: ptr<UInt8>
+    move/to: ptr<UInt8>
+    line/to: ptr<UInt8>
+    clip/rect: ptr<UInt8>
+    clip: ptr<UInt8>
+    translate: ptr<UInt8>
+    scale: ptr<UInt8>
+    rotate: ptr<UInt8>
+    line/width: ptr<UInt8>
+    line/cap: ptr<UInt8>
+    line/join: ptr<UInt8>
+    alpha: ptr<UInt8>
+    antialias: ptr<UInt8>
+    antialias/allowed: ptr<UInt8>
+    interpolation: ptr<UInt8>
+    text/position: ptr<UInt8>
+    text/matrix: ptr<UInt8>
+    draw/image: ptr<UInt8>
+    draw/gradient: ptr<UInt8>
+    gradient/create: ptr<UInt8>
+    path/create/round: ptr<UInt8>
+    path/create/mutable: ptr<UInt8>
+    path/add/round: ptr<UInt8>
+    color/components: ptr<UInt8>
+    color/count: ptr<UInt8>
+    context/data: ptr<UInt8>
+    image/width: ptr<UInt8>
+    image/height: ptr<UInt8>
+}
+
+var Darwin/UI/Cg/state: Darwin/UI/Cg/State
+
+// ---------------------------------------------------------------------------
+// Resolution
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Cg/Resolve(name: ptr<UInt8>, out: ptr<ptr<UInt8>>) : Bool {
+    let address: ptr<UInt8> = Darwin/UI/Objc/Find(name)
+    out[0] = address
+    return address != nil
+}
+
+func Darwin/UI/Cg/Start() : Bool {
+    if Darwin/UI/Cg/state\started {
+        return true
+    }
+    if !Darwin/UI/Objc/Start() {
+        return false
+    }
+    var missing: Bool = false
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGColorSpaceCreateDeviceRGB"),
+                             &Darwin/UI/Cg/state\create/space) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGColorSpaceRelease"),
+                             &Darwin/UI/Cg/state\space/release) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGBitmapContextCreate"),
+                             &Darwin/UI/Cg/state\create/context) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextRelease"),
+                             &Darwin/UI/Cg/state\context/release) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGBitmapContextCreateImage"),
+                             &Darwin/UI/Cg/state\create/image) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGImageRelease"),
+                             &Darwin/UI/Cg/state\image/release) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGPathRelease"),
+                             &Darwin/UI/Cg/state\path/release) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGGradientRelease"),
+                             &Darwin/UI/Cg/state\gradient/release) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextSaveGState"),
+                             &Darwin/UI/Cg/state\save) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextRestoreGState"),
+                             &Darwin/UI/Cg/state\restore) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextSetRGBFillColor"),
+                             &Darwin/UI/Cg/state\fill/rgb) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextSetRGBStrokeColor"),
+                             &Darwin/UI/Cg/state\stroke/rgb) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextFillRect"),
+                             &Darwin/UI/Cg/state\fill/rect) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextClearRect"),
+                             &Darwin/UI/Cg/state\clear/rect) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextAddRect"),
+                             &Darwin/UI/Cg/state\add/rect) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextAddPath"),
+                             &Darwin/UI/Cg/state\add/path) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextFillPath"),
+                             &Darwin/UI/Cg/state\fill/path) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextStrokePath"),
+                             &Darwin/UI/Cg/state\stroke/path) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextBeginPath"),
+                             &Darwin/UI/Cg/state\begin/path) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextClosePath"),
+                             &Darwin/UI/Cg/state\close/path) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextMoveToPoint"),
+                             &Darwin/UI/Cg/state\move/to) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextAddLineToPoint"),
+                             &Darwin/UI/Cg/state\line/to) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextClipToRect"),
+                             &Darwin/UI/Cg/state\clip/rect) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextClip"),
+                             &Darwin/UI/Cg/state\clip) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextTranslateCTM"),
+                             &Darwin/UI/Cg/state\translate) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextScaleCTM"),
+                             &Darwin/UI/Cg/state\scale) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextRotateCTM"),
+                             &Darwin/UI/Cg/state\rotate) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextSetLineWidth"),
+                             &Darwin/UI/Cg/state\line/width) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextSetLineCap"),
+                             &Darwin/UI/Cg/state\line/cap) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextSetLineJoin"),
+                             &Darwin/UI/Cg/state\line/join) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextSetAlpha"),
+                             &Darwin/UI/Cg/state\alpha) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextSetShouldAntialias"),
+                             &Darwin/UI/Cg/state\antialias) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextSetAllowsAntialiasing"),
+                             &Darwin/UI/Cg/state\antialias/allowed) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextSetInterpolationQuality"),
+                             &Darwin/UI/Cg/state\interpolation) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextSetTextPosition"),
+                             &Darwin/UI/Cg/state\text/position) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextSetTextMatrix"),
+                             &Darwin/UI/Cg/state\text/matrix) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextDrawImage"),
+                             &Darwin/UI/Cg/state\draw/image) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGContextDrawLinearGradient"),
+                             &Darwin/UI/Cg/state\draw/gradient) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGGradientCreateWithColorComponents"),
+                             &Darwin/UI/Cg/state\gradient/create) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGPathCreateWithRoundedRect"),
+                             &Darwin/UI/Cg/state\path/create/round) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGPathCreateMutable"),
+                             &Darwin/UI/Cg/state\path/create/mutable) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGPathAddRoundedRect"),
+                             &Darwin/UI/Cg/state\path/add/round) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGColorGetComponents"),
+                             &Darwin/UI/Cg/state\color/components) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGColorGetNumberOfComponents"),
+                             &Darwin/UI/Cg/state\color/count) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGBitmapContextGetData"),
+                             &Darwin/UI/Cg/state\context/data) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGImageGetWidth"),
+                             &Darwin/UI/Cg/state\image/width) { missing = true }
+    if !Darwin/UI/Cg/Resolve(cast<ptr<UInt8>>("CGImageGetHeight"),
+                             &Darwin/UI/Cg/state\image/height) { missing = true }
+    if missing {
+        return false
+    }
+    Darwin/UI/Cg/state\started = true
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Context and image lifetime
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Cg/Color/Space() : ptr<UInt8> {
+    if Darwin/UI/Cg/state\space != nil {
+        return Darwin/UI/Cg/state\space
+    }
+    if Darwin/UI/Cg/state\create/space == nil {
+        return nil
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Cg/state\create/space
+    Darwin/UI/Cg/state\space = cast<ptr<UInt8>>(darwin/call(factory))
+    return Darwin/UI/Cg/state\space
+}
+
+// `width`/`height` are device pixels, `bytesPerRow` is width*4.
+func Darwin/UI/Cg/Create/Context(width: UInt64, height: UInt64) : ptr<UInt8> {
+    return Darwin/UI/Cg/Create/Context/Format(width, height,
+                                               cast<UInt64>(Darwin/UI/Cg/Bitmap/Format))
+}
+
+func Darwin/UI/Cg/Create/Context/Format(width: UInt64, height: UInt64,
+                                        format: UInt64) : ptr<UInt8> {
+    if !Darwin/UI/Cg/Start() {
+        return nil
+    }
+    let space: ptr<UInt8> = Darwin/UI/Cg/Color/Space()
+    if space == nil {
+        return nil
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Cg/state\create/context
+    let stride: UInt64 = width * 4
+    return cast<ptr<UInt8>>(darwin/call(factory, 0, width, height, 8, stride, space,
+                                        format))
+}
+
+func Darwin/UI/Cg/Release/Context(context: ptr<UInt8>) : Void {
+    if context == nil || Darwin/UI/Cg/state\context/release == nil {
+        return
+    }
+    let release: ptr<UInt8> = Darwin/UI/Cg/state\context/release
+    darwin/call(release, context)
+}
+
+func Darwin/UI/Cg/Release/Image(image: ptr<UInt8>) : Void {
+    if image == nil || Darwin/UI/Cg/state\image/release == nil {
+        return
+    }
+    let release: ptr<UInt8> = Darwin/UI/Cg/state\image/release
+    darwin/call(release, image)
+}
+
+func Darwin/UI/Cg/Release/Path(path: ptr<UInt8>) : Void {
+    if path == nil || Darwin/UI/Cg/state\path/release == nil {
+        return
+    }
+    let release: ptr<UInt8> = Darwin/UI/Cg/state\path/release
+    darwin/call(release, path)
+}
+
+func Darwin/UI/Cg/Release/Gradient(gradient: ptr<UInt8>) : Void {
+    if gradient == nil || Darwin/UI/Cg/state\gradient/release == nil {
+        return
+    }
+    let release: ptr<UInt8> = Darwin/UI/Cg/state\gradient/release
+    darwin/call(release, gradient)
+}
+
+func Darwin/UI/Cg/Create/Image(context: ptr<UInt8>) : ptr<UInt8> {
+    if context == nil || Darwin/UI/Cg/state\create/image == nil {
+        return nil
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Cg/state\create/image
+    return cast<ptr<UInt8>>(darwin/call(factory, context))
+}
+
+func Darwin/UI/Cg/Data(context: ptr<UInt8>) : ptr<UInt8> {
+    if context == nil || Darwin/UI/Cg/state\context/data == nil {
+        return nil
+    }
+    let fetch: ptr<UInt8> = Darwin/UI/Cg/state\context/data
+    return cast<ptr<UInt8>>(darwin/call(fetch, context))
+}
+
+func Darwin/UI/Cg/Image/Width(image: ptr<UInt8>) : UInt64 {
+    if image == nil || Darwin/UI/Cg/state\image/width == nil {
+        return 0
+    }
+    let fetch: ptr<UInt8> = Darwin/UI/Cg/state\image/width
+    return cast<UInt64>(darwin/call(fetch, image))
+}
+
+func Darwin/UI/Cg/Image/Height(image: ptr<UInt8>) : UInt64 {
+    if image == nil || Darwin/UI/Cg/state\image/height == nil {
+        return 0
+    }
+    let fetch: ptr<UInt8> = Darwin/UI/Cg/state\image/height
+    return cast<UInt64>(darwin/call(fetch, image))
+}
+
+// Flip the surface into top-left logical coordinates and apply the display
+// scale, so a logical unit is `scale` device pixels.  The translation is the
+// *device* height: the point is scaled before the flip, so the flip needs
+// logical height * scale to place y=0 on the top row.
+func Darwin/UI/Cg/Begin/Frame(context: ptr<UInt8>, width: Float32, height: Float32,
+                              scale: Double) : Void {
+    if context == nil {
+        return
+    }
+    darwin/call(Darwin/UI/Cg/state\save, context)
+    let device/height: Double = (height as Double) * scale
+    darwin/call(Darwin/UI/Cg/state\translate, context, 0.0, device/height)
+    darwin/call(Darwin/UI/Cg/state\scale, context, 1.0, -1.0)
+    darwin/call(Darwin/UI/Cg/state\scale, context, scale, scale)
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Cg/Save(context: ptr<UInt8>) : Void {
+    if context == nil || Darwin/UI/Cg/state\save == nil {
+        return
+    }
+    let save: ptr<UInt8> = Darwin/UI/Cg/state\save
+    darwin/call(save, context)
+}
+
+func Darwin/UI/Cg/Restore(context: ptr<UInt8>) : Void {
+    if context == nil || Darwin/UI/Cg/state\restore == nil {
+        return
+    }
+    let restore: ptr<UInt8> = Darwin/UI/Cg/state\restore
+    darwin/call(restore, context)
+}
+
+func Darwin/UI/Cg/Alpha(context: ptr<UInt8>, value: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\alpha == nil {
+        return
+    }
+    let set: ptr<UInt8> = Darwin/UI/Cg/state\alpha
+    darwin/call(set, context, value)
+}
+
+func Darwin/UI/Cg/Line/Width(context: ptr<UInt8>, width: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\line/width == nil {
+        return
+    }
+    let set: ptr<UInt8> = Darwin/UI/Cg/state\line/width
+    darwin/call(set, context, width)
+}
+
+func Darwin/UI/Cg/Line/Cap(context: ptr<UInt8>, cap: UInt32) : Void {
+    if context == nil || Darwin/UI/Cg/state\line/cap == nil {
+        return
+    }
+    let set: ptr<UInt8> = Darwin/UI/Cg/state\line/cap
+    darwin/call(set, context, cast<UInt64>(cap))
+}
+
+func Darwin/UI/Cg/Line/Join(context: ptr<UInt8>, join: UInt32) : Void {
+    if context == nil || Darwin/UI/Cg/state\line/join == nil {
+        return
+    }
+    let set: ptr<UInt8> = Darwin/UI/Cg/state\line/join
+    darwin/call(set, context, cast<UInt64>(join))
+}
+
+func Darwin/UI/Cg/Antialias(context: ptr<UInt8>, enabled: Bool) : Void {
+    if context == nil {
+        return
+    }
+    var value: UInt64 = 0
+    if enabled {
+        value = 1
+    }
+    if Darwin/UI/Cg/state\antialias != nil {
+        let set: ptr<UInt8> = Darwin/UI/Cg/state\antialias
+        darwin/call(set, context, value)
+    }
+    if Darwin/UI/Cg/state\antialias/allowed != nil {
+        let allow: ptr<UInt8> = Darwin/UI/Cg/state\antialias/allowed
+        darwin/call(allow, context, value)
+    }
+}
+
+func Darwin/UI/Cg/Interpolation(context: ptr<UInt8>, quality: UInt32) : Void {
+    if context == nil || Darwin/UI/Cg/state\interpolation == nil {
+        return
+    }
+    let set: ptr<UInt8> = Darwin/UI/Cg/state\interpolation
+    darwin/call(set, context, cast<UInt64>(quality))
+}
+
+// ---------------------------------------------------------------------------
+// Fills, strokes, paths
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Cg/Fill/Color(context: ptr<UInt8>, r: Double, g: Double, b: Double,
+                             a: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\fill/rgb == nil {
+        return
+    }
+    let set: ptr<UInt8> = Darwin/UI/Cg/state\fill/rgb
+    darwin/call(set, context, r, g, b, a)
+}
+
+func Darwin/UI/Cg/Stroke/Color(context: ptr<UInt8>, r: Double, g: Double, b: Double,
+                               a: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\stroke/rgb == nil {
+        return
+    }
+    let set: ptr<UInt8> = Darwin/UI/Cg/state\stroke/rgb
+    darwin/call(set, context, r, g, b, a)
+}
+
+func Darwin/UI/Cg/Fill/Rect(context: ptr<UInt8>, x: Double, y: Double, w: Double,
+                            h: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\fill/rect == nil {
+        return
+    }
+    let fill: ptr<UInt8> = Darwin/UI/Cg/state\fill/rect
+    darwin/call(fill, context, x, y, w, h)
+}
+
+func Darwin/UI/Cg/Clear/Rect(context: ptr<UInt8>, x: Double, y: Double, w: Double,
+                             h: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\clear/rect == nil {
+        return
+    }
+    let clear: ptr<UInt8> = Darwin/UI/Cg/state\clear/rect
+    darwin/call(clear, context, x, y, w, h)
+}
+
+func Darwin/UI/Cg/Add/Rect(context: ptr<UInt8>, x: Double, y: Double, w: Double,
+                           h: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\add/rect == nil {
+        return
+    }
+    let add: ptr<UInt8> = Darwin/UI/Cg/state\add/rect
+    darwin/call(add, context, x, y, w, h)
+}
+
+func Darwin/UI/Cg/Begin/Path(context: ptr<UInt8>) : Void {
+    if context == nil || Darwin/UI/Cg/state\begin/path == nil {
+        return
+    }
+    let begin: ptr<UInt8> = Darwin/UI/Cg/state\begin/path
+    darwin/call(begin, context)
+}
+
+func Darwin/UI/Cg/Close/Path(context: ptr<UInt8>) : Void {
+    if context == nil || Darwin/UI/Cg/state\close/path == nil {
+        return
+    }
+    let shut: ptr<UInt8> = Darwin/UI/Cg/state\close/path
+    darwin/call(shut, context)
+}
+
+func Darwin/UI/Cg/Move/To(context: ptr<UInt8>, x: Double, y: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\move/to == nil {
+        return
+    }
+    let move: ptr<UInt8> = Darwin/UI/Cg/state\move/to
+    darwin/call(move, context, x, y)
+}
+
+func Darwin/UI/Cg/Line/To(context: ptr<UInt8>, x: Double, y: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\line/to == nil {
+        return
+    }
+    let add: ptr<UInt8> = Darwin/UI/Cg/state\line/to
+    darwin/call(add, context, x, y)
+}
+
+func Darwin/UI/Cg/Add/Path(context: ptr<UInt8>, path: ptr<UInt8>) : Void {
+    if context == nil || path == nil || Darwin/UI/Cg/state\add/path == nil {
+        return
+    }
+    let add: ptr<UInt8> = Darwin/UI/Cg/state\add/path
+    darwin/call(add, context, path)
+}
+
+func Darwin/UI/Cg/Fill/Path(context: ptr<UInt8>) : Void {
+    if context == nil || Darwin/UI/Cg/state\fill/path == nil {
+        return
+    }
+    let fill: ptr<UInt8> = Darwin/UI/Cg/state\fill/path
+    darwin/call(fill, context)
+}
+
+func Darwin/UI/Cg/Stroke/Path(context: ptr<UInt8>) : Void {
+    if context == nil || Darwin/UI/Cg/state\stroke/path == nil {
+        return
+    }
+    let stroke: ptr<UInt8> = Darwin/UI/Cg/state\stroke/path
+    darwin/call(stroke, context)
+}
+
+func Darwin/UI/Cg/Clip/Rect(context: ptr<UInt8>, x: Double, y: Double, w: Double,
+                            h: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\clip/rect == nil {
+        return
+    }
+    let clip: ptr<UInt8> = Darwin/UI/Cg/state\clip/rect
+    darwin/call(clip, context, x, y, w, h)
+}
+
+// Clip to the current path (Add/Path + Clip/Path), used for rounded gradient
+// and image shapes.
+func Darwin/UI/Cg/Clip/Path(context: ptr<UInt8>, path: ptr<UInt8>) : Void {
+    if context == nil || path == nil || Darwin/UI/Cg/state\clip == nil {
+        return
+    }
+    Darwin/UI/Cg/Add/Path(context, path)
+    let clip: ptr<UInt8> = Darwin/UI/Cg/state\clip
+    darwin/call(clip, context)
+}
+
+func Darwin/UI/Cg/Translate(context: ptr<UInt8>, dx: Double, dy: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\translate == nil {
+        return
+    }
+    let translate: ptr<UInt8> = Darwin/UI/Cg/state\translate
+    darwin/call(translate, context, dx, dy)
+}
+
+func Darwin/UI/Cg/Scale(context: ptr<UInt8>, sx: Double, sy: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\scale == nil {
+        return
+    }
+    let scale: ptr<UInt8> = Darwin/UI/Cg/state\scale
+    darwin/call(scale, context, sx, sy)
+}
+
+func Darwin/UI/Cg/Rotate(context: ptr<UInt8>, radians: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\rotate == nil {
+        return
+    }
+    let rotate: ptr<UInt8> = Darwin/UI/Cg/state\rotate
+    darwin/call(rotate, context, radians)
+}
+
+// Rounded rectangle path; `radius` is clamped to half the shorter side so a
+// pill shape is always well defined.
+func Darwin/UI/Cg/Create/Round/Path(x: Double, y: Double, w: Double, h: Double,
+                                    radius: Double) : ptr<UInt8> {
+    if Darwin/UI/Cg/state\path/create/round == nil {
+        return nil
+    }
+    var clamped: Double = radius
+    var limit: Double = w
+    if h < limit {
+        limit = h
+    }
+    if limit < 0.0 {
+        limit = 0.0
+    }
+    let half: Double = limit * 0.5
+    if clamped > half {
+        clamped = half
+    }
+    if clamped < 0.0 {
+        clamped = 0.0
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Cg/state\path/create/round
+    return cast<ptr<UInt8>>(darwin/call(factory, 0, x, y, w, h, clamped, clamped))
+}
+
+// Filled rounded rectangle, the most common AethUI primitive.
+func Darwin/UI/Cg/Fill/Round(context: ptr<UInt8>, x: Double, y: Double, w: Double,
+                             h: Double, radius: Double) : Void {
+    if context == nil || w <= 0.0 || h <= 0.0 {
+        return
+    }
+    let path: ptr<UInt8> = Darwin/UI/Cg/Create/Round/Path(x, y, w, h, radius)
+    if path == nil {
+        return
+    }
+    Darwin/UI/Cg/Add/Path(context, path)
+    Darwin/UI/Cg/Fill/Path(context)
+    Darwin/UI/Cg/Release/Path(path)
+}
+
+func Darwin/UI/Cg/Stroke/Round(context: ptr<UInt8>, x: Double, y: Double, w: Double,
+                               h: Double, radius: Double) : Void {
+    if context == nil || w <= 0.0 || h <= 0.0 {
+        return
+    }
+    let path: ptr<UInt8> = Darwin/UI/Cg/Create/Round/Path(x, y, w, h, radius)
+    if path == nil {
+        return
+    }
+    Darwin/UI/Cg/Add/Path(context, path)
+    Darwin/UI/Cg/Stroke/Path(context)
+    Darwin/UI/Cg/Release/Path(path)
+}
+
+func Darwin/UI/Cg/Stroke/Line(context: ptr<UInt8>, x0: Double, y0: Double, x1: Double,
+                              y1: Double) : Void {
+    if context == nil {
+        return
+    }
+    Darwin/UI/Cg/Begin/Path(context)
+    Darwin/UI/Cg/Move/To(context, x0, y0)
+    Darwin/UI/Cg/Line/To(context, x1, y1)
+    Darwin/UI/Cg/Stroke/Path(context)
+}
+
+// ---------------------------------------------------------------------------
+// Text hooks (the shaping itself lives in UI/Ct)
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Cg/Text/Position(context: ptr<UInt8>, x: Double, y: Double) : Void {
+    if context == nil || Darwin/UI/Cg/state\text/position == nil {
+        return
+    }
+    let set: ptr<UInt8> = Darwin/UI/Cg/state\text/position
+    darwin/call(set, context, x, y)
+}
+
+// Six-double CGAffineTransform by reference (48 bytes never travels in
+// registers under AAPCS64).
+func Darwin/UI/Cg/Text/Matrix/Flip(context: ptr<UInt8>, matrix: ptr<Double>) : Void {
+    if context == nil || Darwin/UI/Cg/state\text/matrix == nil || matrix == nil {
+        return
+    }
+    matrix[0] = 1.0
+    matrix[1] = 0.0
+    matrix[2] = 0.0
+    matrix[3] = -1.0
+    matrix[4] = 0.0
+    matrix[5] = 0.0
+    let set: ptr<UInt8> = Darwin/UI/Cg/state\text/matrix
+    darwin/call(set, context, matrix)
+}
+
+func Darwin/UI/Cg/Text/Matrix/Identity(context: ptr<UInt8>, matrix: ptr<Double>) : Void {
+    if context == nil || Darwin/UI/Cg/state\text/matrix == nil || matrix == nil {
+        return
+    }
+    matrix[0] = 1.0
+    matrix[1] = 0.0
+    matrix[2] = 0.0
+    matrix[3] = 1.0
+    matrix[4] = 0.0
+    matrix[5] = 0.0
+    let set: ptr<UInt8> = Darwin/UI/Cg/state\text/matrix
+    darwin/call(set, context, matrix)
+}
+
+// ---------------------------------------------------------------------------
+// Images and gradients
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Cg/Draw/Image(context: ptr<UInt8>, image: ptr<UInt8>, x: Double,
+                             y: Double, w: Double, h: Double) : Void {
+    if context == nil || image == nil || Darwin/UI/Cg/state\draw/image == nil {
+        return
+    }
+    let draw: ptr<UInt8> = Darwin/UI/Cg/state\draw/image
+    darwin/call(draw, context, image, x, y, w, h)
+}
+
+// `components` holds 4 doubles per stop (RGBA), `locations` one double per stop.
+func Darwin/UI/Cg/Draw/Gradient(context: ptr<UInt8>, components: ptr<Double>,
+                                locations: ptr<Double>, count: UInt32, x0: Double,
+                                y0: Double, x1: Double, y1: Double) : Void {
+    if context == nil || components == nil || locations == nil || count < 2 {
+        return
+    }
+    let space: ptr<UInt8> = Darwin/UI/Cg/Color/Space()
+    if space == nil || Darwin/UI/Cg/state\gradient/create == nil {
+        return
+    }
+    let factory: ptr<UInt8> = Darwin/UI/Cg/state\gradient/create
+    let gradient: ptr<UInt8> = cast<ptr<UInt8>>(darwin/call(factory, space, components,
+                                                            locations, cast<UInt64>(count)))
+    if gradient == nil {
+        return
+    }
+    if Darwin/UI/Cg/state\draw/gradient != nil {
+        let draw: ptr<UInt8> = Darwin/UI/Cg/state\draw/gradient
+        darwin/call(draw, context, gradient, x0, y0, x1, y1, 0)
+    }
+    Darwin/UI/Cg/Release/Gradient(gradient)
+}
+
+// ---------------------------------------------------------------------------
+// Colour helpers
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Cg/Color/Components(color: ptr<UInt8>, out: ptr<Double>) : UInt32 {
+    if color == nil || out == nil || Darwin/UI/Cg/state\color/components == nil ||
+        Darwin/UI/Cg/state\color/count == nil {
+        return 0
+    }
+    let count/target: ptr<UInt8> = Darwin/UI/Cg/state\color/count
+    let total: UInt64 = cast<UInt64>(darwin/call(count/target, color))
+    let components/target: ptr<UInt8> = Darwin/UI/Cg/state\color/components
+    let values: ptr<Double> = cast<ptr<Double>>(darwin/call(components/target, color))
+    if values == nil {
+        return 0
+    }
+    var index: UInt32 = 0
+    while index < 4 {
+        if cast<UInt64>(index) < total {
+            out[index] = values[index]
+        } else {
+            out[index] = 0.0
+        }
+        index = index + 1
+    }
+    return cast<UInt32>(total)
+}

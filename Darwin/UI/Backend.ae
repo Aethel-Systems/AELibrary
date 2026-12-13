@@ -1,0 +1,712 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Darwin/UI/Backend - the AethUI macOS backend.
+//
+// Implements Core/UI/Backend/Interface on top of AppKit, Core Graphics and Core
+// Text: a vibrant borderless-looking NSWindow (a full-size-content titled window
+// with a transparent title bar), one BGRA8 bitmap per frame, and a poll-driven
+// NSEvent pump.
+//
+// Frame flow:
+//   begin(clear, translucent)  flip + scale the bitmap into top-left logical DIP
+//   submit(commands, count)    replay the UI/Command stream in order
+//   end()                      CGImage -> content layer, restore the transform
+//
+// UI/Command is decoded with explicit byte offsets into nested structs.  That is
+// the shape the AArch64 backend has always handled for packed records (arrays of
+// structs are still not indexable), and it keeps the decoder independent of the
+// struct-member code paths: `rect`, `color`, `color2` and `style` are read
+// through a cast slice pointer at their packed offset
+// (see Darwin/UI/Backend/Command/*).
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend\Objc
+import CORE\UI\Backend\Cg
+import CORE\UI\Backend\Ct
+import CORE\UI\Backend\Theme
+import CORE\UI\Backend\Window
+import CORE\UI\Backend\View
+import CORE\UI\Backend\Event
+import CORE\UI\Backend\Ime
+
+// --- UI/Command layout (packed, 108 bytes) ----------------------------------
+
+let Darwin/UI/Backend/Cmd/Kind: UInt64 = 0
+let Darwin/UI/Backend/Cmd/Flags: UInt64 = 4
+let Darwin/UI/Backend/Cmd/Rect: UInt64 = 8
+let Darwin/UI/Backend/Cmd/Radius: UInt64 = 24
+let Darwin/UI/Backend/Cmd/Width: UInt64 = 28
+let Darwin/UI/Backend/Cmd/Color: UInt64 = 32
+let Darwin/UI/Backend/Cmd/Color2: UInt64 = 48
+let Darwin/UI/Backend/Cmd/Text: UInt64 = 64
+let Darwin/UI/Backend/Cmd/Text/Length: UInt64 = 72
+let Darwin/UI/Backend/Cmd/Angle: UInt64 = 76
+let Darwin/UI/Backend/Cmd/Style: UInt64 = 80
+let Darwin/UI/Backend/Cmd/Stride: UInt64 = 108
+
+let Darwin/UI/Backend/Style/Family: UInt64 = 0
+let Darwin/UI/Backend/Style/Size: UInt64 = 8
+let Darwin/UI/Backend/Style/Weight: UInt64 = 12
+let Darwin/UI/Backend/Style/Italic: UInt64 = 14
+let Darwin/UI/Backend/Style/Underline: UInt64 = 15
+let Darwin/UI/Backend/Style/Align: UInt64 = 16
+let Darwin/UI/Backend/Style/Wrap: UInt64 = 17
+let Darwin/UI/Backend/Style/Pad: UInt64 = 18
+
+@packed
+struct Darwin/UI/Backend/State {
+    created: Bool
+    dark: Bool
+    translucent: Bool
+    width: Float32
+    height: Float32
+    scale: Float32
+    saves: UInt32
+    cursor: UInt32
+    ime/active: Bool
+    redraw: Bool
+    frames: UInt64
+    unsupported: UInt32
+}
+
+var Darwin/UI/Backend/state: Darwin/UI/Backend/State
+
+// ---------------------------------------------------------------------------
+// UI/Command decoding helpers
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Backend/Command/UInt32(raw: ptr<UInt8>, base: UInt64,
+                                      offset: UInt64) : UInt32 {
+    let slot: ptr<UInt32> = cast<ptr<UInt32>>(&raw[base + offset])
+    return slot[0]
+}
+
+func Darwin/UI/Backend/Command/Float(raw: ptr<UInt8>, base: UInt64,
+                                     offset: UInt64) : Float32 {
+    let slot: ptr<Float32> = cast<ptr<Float32>>(&raw[base + offset])
+    return slot[0]
+}
+
+func Darwin/UI/Backend/Command/UInt16(raw: ptr<UInt8>, base: UInt64,
+                                      offset: UInt64) : UInt16 {
+    let slot: ptr<UInt16> = cast<ptr<UInt16>>(&raw[base + offset])
+    return slot[0]
+}
+
+func Darwin/UI/Backend/Command/Byte(raw: ptr<UInt8>, base: UInt64,
+                                    offset: UInt64) : UInt8 {
+    let slot: ptr<UInt8> = cast<ptr<UInt8>>(&raw[base + offset])
+    return slot[0]
+}
+
+func Darwin/UI/Backend/Command/Pointer(raw: ptr<UInt8>, base: UInt64,
+                                       offset: UInt64) : ptr<UInt8> {
+    let slot: ptr<UInt64> = cast<ptr<UInt64>>(&raw[base + offset])
+    return cast<ptr<UInt8>>(slot[0])
+}
+
+func Darwin/UI/Backend/Command/Rect/Read(raw: ptr<UInt8>, base: UInt64,
+                                         out: ptr<UI/Rect>) : Void {
+    if out == nil {
+        return
+    }
+    out\x = Darwin/UI/Backend/Command/Float(raw, base, Darwin/UI/Backend/Cmd/Rect)
+    out\y = Darwin/UI/Backend/Command/Float(raw, base, Darwin/UI/Backend/Cmd/Rect + 4)
+    out\w = Darwin/UI/Backend/Command/Float(raw, base, Darwin/UI/Backend/Cmd/Rect + 8)
+    out\h = Darwin/UI/Backend/Command/Float(raw, base, Darwin/UI/Backend/Cmd/Rect + 12)
+}
+
+func Darwin/UI/Backend/Command/Color/Read(raw: ptr<UInt8>, base: UInt64,
+                                           offset: UInt64, out: ptr<UI/Color>) : Void {
+    if out == nil {
+        return
+    }
+    out\r = Darwin/UI/Backend/Command/Float(raw, base, offset)
+    out\g = Darwin/UI/Backend/Command/Float(raw, base, offset + 4)
+    out\b = Darwin/UI/Backend/Command/Float(raw, base, offset + 8)
+    out\a = Darwin/UI/Backend/Command/Float(raw, base, offset + 12)
+}
+
+func Darwin/UI/Backend/Command/Style/Read(raw: ptr<UInt8>, base: UInt64,
+                                          out: ptr<UI/TextStyle>) : Void {
+    if out == nil {
+        return
+    }
+    let style/base: UInt64 = base + Darwin/UI/Backend/Cmd/Style
+    out\family = Darwin/UI/Backend/Command/Pointer(raw, style/base, Darwin/UI/Backend/Style/Family)
+    out\size = Darwin/UI/Backend/Command/Float(raw, style/base, Darwin/UI/Backend/Style/Size)
+    out\weight = Darwin/UI/Backend/Command/UInt16(raw, style/base, Darwin/UI/Backend/Style/Weight)
+    out\italic = Darwin/UI/Backend/Command/Byte(raw, style/base,
+                                                Darwin/UI/Backend/Style/Italic) != 0
+    out\underline = Darwin/UI/Backend/Command/Byte(raw, style/base,
+                                                   Darwin/UI/Backend/Style/Underline) != 0
+    out\align = Darwin/UI/Backend/Command/Byte(raw, style/base, Darwin/UI/Backend/Style/Align)
+    out\wrap = Darwin/UI/Backend/Command/Byte(raw, style/base, Darwin/UI/Backend/Style/Wrap)
+    out\pad = Darwin/UI/Backend/Command/UInt16(raw, style/base, Darwin/UI/Backend/Style/Pad)
+}
+
+// ---------------------------------------------------------------------------
+// Paint helpers
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/Backend/Paint/Color(context: ptr<UInt8>, color: ptr<UI/Color>,
+                                   fill: Bool) : Void {
+    if color == nil {
+        return
+    }
+    let r: Double = color\r as Double
+    let g: Double = color\g as Double
+    let b: Double = color\b as Double
+    let a: Double = color\a as Double
+    if fill {
+        Darwin/UI/Cg/Fill/Color(context, r, g, b, a)
+    } else {
+        Darwin/UI/Cg/Stroke/Color(context, r, g, b, a)
+    }
+}
+
+// Fake soft shadow: nested rounded rectangles, faintest and largest first.
+func Darwin/UI/Backend/Paint/Shadow(context: ptr<UInt8>, rect: ptr<UI/Rect>,
+                                    radius: Float32, blur: Float32,
+                                    color: ptr<UI/Color>) : Void {
+    if rect == nil || color == nil {
+        return
+    }
+    var spread: Double = blur as Double
+    if blur <= 0.0 {
+        spread = radius as Double
+    }
+    if spread <= 0.0 {
+        spread = 8.0
+    }
+    let base/alpha: Double = color\a as Double
+    var layer: UInt32 = 6
+    while layer >= 1 {
+        let unit: Double = cast<Double>(layer) 梅 6.0
+        let expand: Double = spread * unit
+        let alpha: Double = base/alpha * 0.12 * (1.0 - unit * 0.65)
+        let x: Double = (rect\x as Double) - expand
+        let y: Double = (rect\y as Double) - expand
+        let w: Double = (rect\w as Double) + expand * 2.0
+        let h: Double = (rect\h as Double) + expand * 2.0
+        Darwin/UI/Cg/Fill/Color(context, color\r as Double, color\g as Double,
+                                color\b as Double, alpha)
+        Darwin/UI/Cg/Fill/Round(context, x, y, w, h, (radius as Double) + expand)
+        if layer == 1 {
+            break
+        }
+        layer = layer - 1
+    }
+}
+
+// Unit direction for a gradient angle in degrees (0 = left->right, 90 = top->
+// bottom in the backend's top-left space).
+func Darwin/UI/Backend/Gradient/Vector(angle: Float32, out: ptr<Double>) : Void {
+    if out == nil {
+        return
+    }
+    var degrees: Float32 = angle
+    while degrees < 0.0 {
+        degrees = degrees + 360.0
+    }
+    while degrees >= 360.0 {
+        degrees = degrees - 360.0
+    }
+    let diagonal: Double = 0.7071067811865476
+    out[0] = 1.0
+    out[1] = 0.0
+    if degrees >= 22.5 && degrees < 67.5 {
+        out[0] = diagonal
+        out[1] = diagonal
+        return
+    }
+    if degrees >= 67.5 && degrees < 112.5 {
+        out[0] = 0.0
+        out[1] = 1.0
+        return
+    }
+    if degrees >= 112.5 && degrees < 157.5 {
+        out[0] = 0.0 - diagonal
+        out[1] = diagonal
+        return
+    }
+    if degrees >= 157.5 && degrees < 202.5 {
+        out[0] = -1.0
+        out[1] = 0.0
+        return
+    }
+    if degrees >= 202.5 && degrees < 247.5 {
+        out[0] = 0.0 - diagonal
+        out[1] = 0.0 - diagonal
+        return
+    }
+    if degrees >= 247.5 && degrees < 292.5 {
+        out[0] = 0.0
+        out[1] = -1.0
+        return
+    }
+    if degrees >= 292.5 && degrees < 337.5 {
+        out[0] = diagonal
+        out[1] = 0.0 - diagonal
+        return
+    }
+    return
+}
+
+func Darwin/UI/Backend/Paint/Gradient(context: ptr<UInt8>, rect: ptr<UI/Rect>,
+                                      from: ptr<UI/Color>, to: ptr<UI/Color>,
+                                      angle: Float32, radius: Float32) : Void {
+    if rect == nil || from == nil || to == nil {
+        return
+    }
+    var direction: [2]Double
+    Darwin/UI/Backend/Gradient/Vector(angle, &direction[0])
+    let center/x: Double = (rect\x as Double) + (rect\w as Double) * 0.5
+    let center/y: Double = (rect\y as Double) + (rect\h as Double) * 0.5
+    var length: Double = (rect\w as Double) * 0.5
+    if rect\h > rect\w {
+        length = (rect\h as Double) * 0.5
+    }
+    if length < 1.0 {
+        length = 1.0
+    }
+    let x0: Double = center/x - direction[0] * length
+    let y0: Double = center/y - direction[1] * length
+    let x1: Double = center/x + direction[0] * length
+    let y1: Double = center/y + direction[1] * length
+    var components: [8]Double
+    components[0] = from\r as Double
+    components[1] = from\g as Double
+    components[2] = from\b as Double
+    components[3] = from\a as Double
+    components[4] = to\r as Double
+    components[5] = to\g as Double
+    components[6] = to\b as Double
+    components[7] = to\a as Double
+    var locations: [2]Double
+    locations[0] = 0.0
+    locations[1] = 1.0
+    // A linear gradient paints the whole clip region: clip to the command shape
+    // first or it floods the frame.  A rounded command is clipped with the same
+    // path Cg/Fill/Round uses, so a gradient card has the same corners as a
+    // filled one.
+    Darwin/UI/Cg/Save(context)
+    if radius > 0.0 {
+        let path: ptr<UInt8> = Darwin/UI/Cg/Create/Round/Path(rect\x as Double,
+                                                              rect\y as Double,
+                                                              rect\w as Double,
+                                                              rect\h as Double,
+                                                              radius as Double)
+        if path != nil {
+            Darwin/UI/Cg/Clip/Path(context, path)
+            Darwin/UI/Cg/Release/Path(path)
+        } else {
+            Darwin/UI/Cg/Clip/Rect(context, rect\x as Double, rect\y as Double,
+                                   rect\w as Double, rect\h as Double)
+        }
+    } else {
+        Darwin/UI/Cg/Clip/Rect(context, rect\x as Double, rect\y as Double,
+                               rect\w as Double, rect\h as Double)
+    }
+    Darwin/UI/Cg/Draw/Gradient(context, &components[0], &locations[0], 2, x0, y0, x1, y1)
+    Darwin/UI/Cg/Restore(context)
+}
+
+// ---------------------------------------------------------------------------
+// Contract: lifetime
+// ---------------------------------------------------------------------------
+
+func UI/Backend/create(title: ptr<UInt8>, width: Int32, height: Int32,
+                       dark: Bool) : Bool {
+    if Darwin/UI/Backend/state\created {
+        return true
+    }
+    if !Darwin/UI/Window/Create(title, width, height, dark) {
+        return false
+    }
+    Darwin/UI/Backend/state\width = 0.0
+    Darwin/UI/Backend/state\height = 0.0
+    var client/width: Float32 = 0.0
+    var client/height: Float32 = 0.0
+    Darwin/UI/Window/Client/Size(&client/width, &client/height)
+    let scale: Double = Darwin/UI/Window/Scale()
+    if !Darwin/UI/View/Create(client/width, client/height, scale) {
+        Darwin/UI/Window/Destroy()
+        return false
+    }
+    if !Darwin/UI/Event/Start() {
+        Darwin/UI/View/Destroy/Surface()
+        Darwin/UI/Window/Destroy()
+        return false
+    }
+    Darwin/UI/Backend/state\width = client/width
+    Darwin/UI/Backend/state\height = client/height
+    Darwin/UI/Backend/state\scale = scale as Float32
+    Darwin/UI/Backend/state\dark = dark
+    Darwin/UI/Backend/state\saves = 0
+    Darwin/UI/Backend/state\ime/active = false
+    Darwin/UI/Backend/state\created = true
+    return true
+}
+
+func UI/Backend/destroy() : Void {
+    if !Darwin/UI/Backend/state\created {
+        return
+    }
+    Darwin/UI/View/Destroy/Surface()
+    Darwin/UI/Window/Destroy()
+    Darwin/UI/Backend/state\created = false
+    Darwin/UI/Backend/state\saves = 0
+    Darwin/UI/Backend/state\ime/active = false
+}
+
+// ---------------------------------------------------------------------------
+// Contract: event loop
+// ---------------------------------------------------------------------------
+
+func UI/Backend/poll(event: ptr<UI/Event>) : Bool {
+    if event == nil || !Darwin/UI/Backend/state\created {
+        return false
+    }
+    if Darwin/UI/Event/Close/Pending() {
+        event\kind = UI/Event/Close
+        event\flags = 0
+        event\x = 0.0
+        event\y = 0.0
+        event\dx = 0.0
+        event\dy = 0.0
+        event\button = 0
+        event\key = 0
+        event\mods = 0
+        event\codepoint = 0
+        event\text = nil
+        event\text/length = 0
+        event\selection/start = 0
+        event\selection/end = 0
+        return true
+    }
+    return Darwin/UI/Event/Poll(event)
+}
+
+func UI/Backend/wait(millis: UInt32) : Void {
+    Darwin/UI/Objc/Sleep/Millis(millis)
+}
+
+// ---------------------------------------------------------------------------
+// Contract: display facts
+// ---------------------------------------------------------------------------
+
+func UI/Backend/scale() : Float32 {
+    let scale: Double = Darwin/UI/View/Scale()
+    return scale as Float32
+}
+
+func UI/Backend/dark() : Bool {
+    return Darwin/UI/Backend/state\dark
+}
+
+func UI/Backend/accent(out: ptr<UI/Color>) : Bool {
+    return Darwin/UI/Theme/Accent(out)
+}
+
+func UI/Backend/client/size(w: ptr<Float32>, h: ptr<Float32>) : Void {
+    Darwin/UI/Window/Client/Size(w, h)
+}
+
+func UI/Backend/set/title(title: ptr<UInt8>) : Void {
+    Darwin/UI/Window/Set/Title(title)
+}
+
+func UI/Backend/set/cursor(kind: UInt32) : Void {
+    if Darwin/UI/Backend/state\cursor == kind {
+        return
+    }
+    Darwin/UI/Backend/state\cursor = kind
+    let cursor/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSCursor"))
+    if cursor/class == nil {
+        return
+    }
+    var name: ptr<UInt8> = cast<ptr<UInt8>>("arrowCursor")
+    if kind == UI/Cursor/IBeam {
+        name = cast<ptr<UInt8>>("IBeamCursor")
+    } else if kind == UI/Cursor/Hand {
+        name = cast<ptr<UInt8>>("pointingHandCursor")
+    } else if kind == UI/Cursor/Size/North/South {
+        name = cast<ptr<UInt8>>("resizeUpDownCursor")
+    } else if kind == UI/Cursor/Size/West/East {
+        name = cast<ptr<UInt8>>("resizeLeftRightCursor")
+    } else if kind == UI/Cursor/Cross {
+        name = cast<ptr<UInt8>>("crosshairCursor")
+    }
+    let selector: ptr<UInt8> = Darwin/UI/Objc/Sel(name)
+    let cursor: ptr<UInt8> = Darwin/UI/Objc/Send0(cursor/class, selector)
+    if cursor == nil {
+        return
+    }
+    let set: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("set"))
+    Darwin/UI/Objc/Send0(cursor, set)
+}
+
+// ---------------------------------------------------------------------------
+// Contract: frame
+// ---------------------------------------------------------------------------
+
+func UI/Backend/begin(clear: ptr<UI/Color>, translucent: Bool) : Bool {
+    if !Darwin/UI/Backend/state\created {
+        return false
+    }
+    if !Darwin/UI/View/Sync() {
+        return false
+    }
+    var width: Float32 = 0.0
+    var height: Float32 = 0.0
+    Darwin/UI/Window/Client/Size(&width, &height)
+    let context: ptr<UInt8> = Darwin/UI/View/Context()
+    if context == nil {
+        return false
+    }
+    Darwin/UI/Backend/state\width = width
+    Darwin/UI/Backend/state\height = height
+    Darwin/UI/Backend/state\translucent = translucent
+    Darwin/UI/Cg/Begin/Frame(context, width, height, Darwin/UI/View/Scale())
+    Darwin/UI/Backend/state\saves = 1
+    // Transparent base: the NSVisualEffectView behind the surface shows through.
+    Darwin/UI/Cg/Clear/Rect(context, 0.0, 0.0, width as Double, height as Double)
+    if !translucent {
+        var background: UI/Color
+        if clear != nil {
+            UI/Color/copy(&background, clear)
+        } else {
+            Darwin/UI/Theme/Background(&background)
+        }
+        let r: Double = background\r as Double
+        let g: Double = background\g as Double
+        let b: Double = background\b as Double
+        let a: Double = background\a as Double
+        Darwin/UI/Cg/Fill/Color(context, r, g, b, a)
+        Darwin/UI/Cg/Fill/Rect(context, 0.0, 0.0, width as Double, height as Double)
+    }
+    return true
+}
+
+func UI/Backend/submit(commands: ptr<UI/Command>, count: UInt32) : Bool {
+    if !Darwin/UI/Backend/state\created {
+        return false
+    }
+    if commands == nil || count == 0 {
+        return true
+    }
+    let context: ptr<UInt8> = Darwin/UI/View/Context()
+    if context == nil {
+        return false
+    }
+    let raw: ptr<UInt8> = cast<ptr<UInt8>>(commands)
+    var index: UInt32 = 0
+    while index < count {
+        let base: UInt64 = cast<UInt64>(index) * Darwin/UI/Backend/Cmd/Stride
+        Darwin/UI/Backend/Command(context, raw, base)
+        index = index + 1
+    }
+    return true
+}
+
+// One UI/Command.  Kept as a single function so the save/restore bookkeeping and
+// the command switch cannot drift apart.
+func Darwin/UI/Backend/Command(context: ptr<UInt8>, raw: ptr<UInt8>, base: UInt64) : Void {
+    let kind: UInt32 = Darwin/UI/Backend/Command/UInt32(raw, base, Darwin/UI/Backend/Cmd/Kind)
+    var rect: UI/Rect
+    Darwin/UI/Backend/Command/Rect/Read(raw, base, &rect)
+    let radius: Float32 = Darwin/UI/Backend/Command/Float(raw, base, Darwin/UI/Backend/Cmd/Radius)
+    let width: Float32 = Darwin/UI/Backend/Command/Float(raw, base, Darwin/UI/Backend/Cmd/Width)
+    var color: UI/Color
+    Darwin/UI/Backend/Command/Color/Read(raw, base, Darwin/UI/Backend/Cmd/Color, &color)
+
+    if kind == UI/Cmd/Clear {
+        if color\a <= 0.001 {
+            Darwin/UI/Cg/Clear/Rect(context, rect\x as Double, rect\y as Double,
+                                    rect\w as Double, rect\h as Double)
+            return
+        }
+        Darwin/UI/Backend/Paint/Color(context, &color, true)
+        Darwin/UI/Cg/Fill/Rect(context, rect\x as Double, rect\y as Double,
+                               rect\w as Double, rect\h as Double)
+        return
+    }
+    if kind == UI/Cmd/Fill {
+        Darwin/UI/Backend/Paint/Color(context, &color, true)
+        Darwin/UI/Cg/Fill/Rect(context, rect\x as Double, rect\y as Double,
+                               rect\w as Double, rect\h as Double)
+        return
+    }
+    if kind == UI/Cmd/Round {
+        Darwin/UI/Backend/Paint/Color(context, &color, true)
+        Darwin/UI/Cg/Fill/Round(context, rect\x as Double, rect\y as Double,
+                                rect\w as Double, rect\h as Double, radius as Double)
+        return
+    }
+    if kind == UI/Cmd/Stroke {
+        Darwin/UI/Backend/Paint/Color(context, &color, false)
+        Darwin/UI/Cg/Line/Width(context, width as Double)
+        if radius > 0.0 {
+            Darwin/UI/Cg/Stroke/Round(context, rect\x as Double, rect\y as Double,
+                                      rect\w as Double, rect\h as Double, radius as Double)
+        } else {
+            Darwin/UI/Cg/Add/Rect(context, rect\x as Double, rect\y as Double,
+                                  rect\w as Double, rect\h as Double)
+            Darwin/UI/Cg/Stroke/Path(context)
+        }
+        return
+    }
+    if kind == UI/Cmd/Line {
+        Darwin/UI/Backend/Paint/Color(context, &color, false)
+        Darwin/UI/Cg/Line/Width(context, width as Double)
+        Darwin/UI/Cg/Line/Cap(context, Darwin/UI/Cg/Line/Cap/Round)
+        // UI/Cmd/Line carries the *end point* in rect.w/rect.h (Core sets
+        // `rect.w = x2; rect.h = y2`), so the segment runs (x, y) -> (w, h).
+        // This matches the Windows D2D backend; Fill/Round/Stroke/Border keep
+        // size semantics.
+        Darwin/UI/Cg/Stroke/Line(context, rect\x as Double, rect\y as Double,
+                                 rect\w as Double, rect\h as Double)
+        return
+    }
+    if kind == UI/Cmd/Shadow {
+        Darwin/UI/Backend/Paint/Shadow(context, &rect, radius, width, &color)
+        return
+    }
+    if kind == UI/Cmd/Gradient {
+        var second: UI/Color
+        Darwin/UI/Backend/Command/Color/Read(raw, base, Darwin/UI/Backend/Cmd/Color2, &second)
+        let angle: Float32 = Darwin/UI/Backend/Command/Float(raw, base, Darwin/UI/Backend/Cmd/Angle)
+        Darwin/UI/Backend/Paint/Gradient(context, &rect, &color, &second, angle, radius)
+        return
+    }
+    if kind == UI/Cmd/Text {
+        let text: ptr<UInt8> = Darwin/UI/Backend/Command/Pointer(raw, base,
+                                                                 Darwin/UI/Backend/Cmd/Text)
+        let length: UInt32 = Darwin/UI/Backend/Command/UInt32(raw, base,
+                                                              Darwin/UI/Backend/Cmd/Text/Length)
+        if text == nil || length == 0 {
+            return
+        }
+        var style: UI/TextStyle
+        Darwin/UI/Backend/Command/Style/Read(raw, base, &style)
+        let drawn: Bool = Darwin/UI/Ct/Draw(context, text, cast<UInt64>(length), &style,
+                                            &color, rect\x as Double, rect\y as Double,
+                                            rect\w as Double, rect\h as Double)
+        if !drawn {
+            Darwin/UI/Backend/state\unsupported = Darwin/UI/Backend/state\unsupported + 1
+        }
+        return
+    }
+    if kind == UI/Cmd/Clip/Push {
+        Darwin/UI/Cg/Save(context)
+        Darwin/UI/Backend/state\saves = Darwin/UI/Backend/state\saves + 1
+        Darwin/UI/Cg/Clip/Rect(context, rect\x as Double, rect\y as Double,
+                               rect\w as Double, rect\h as Double)
+        return
+    }
+    if kind == UI/Cmd/Clip/Pop || kind == UI/Cmd/Transform/Pop {
+        if Darwin/UI/Backend/state\saves > 1 {
+            Darwin/UI/Cg/Restore(context)
+            Darwin/UI/Backend/state\saves = Darwin/UI/Backend/state\saves - 1
+        }
+        return
+    }
+    if kind == UI/Cmd/Transform/Push {
+        Darwin/UI/Cg/Save(context)
+        Darwin/UI/Backend/state\saves = Darwin/UI/Backend/state\saves + 1
+        Darwin/UI/Cg/Translate(context, rect\x as Double, rect\y as Double)
+        var sx: Double = rect\w as Double
+        if sx == 0.0 {
+            sx = 1.0
+        }
+        var sy: Double = rect\h as Double
+        if sy == 0.0 {
+            sy = 1.0
+        }
+        Darwin/UI/Cg/Scale(context, sx, sy)
+        return
+    }
+    if kind == UI/Cmd/Border {
+        Darwin/UI/Backend/Paint/Color(context, &color, false)
+        Darwin/UI/Cg/Line/Width(context, width as Double)
+        if radius > 0.0 {
+            Darwin/UI/Cg/Stroke/Round(context, rect\x as Double, rect\y as Double,
+                                      rect\w as Double, rect\h as Double, radius as Double)
+        } else {
+            Darwin/UI/Cg/Add/Rect(context, rect\x as Double, rect\y as Double,
+                                  rect\w as Double, rect\h as Double)
+            Darwin/UI/Cg/Stroke/Path(context)
+        }
+        return
+    }
+    if kind == UI/Cmd/Image || kind == UI/Cmd/Blur {
+        // Fail closed: no image decoder and no blur pass in this backend; the
+        // rest of the frame still draws.
+        Darwin/UI/Backend/state\unsupported = Darwin/UI/Backend/state\unsupported + 1
+        return
+    }
+}
+
+func UI/Backend/end() : Bool {
+    if !Darwin/UI/Backend/state\created {
+        return false
+    }
+    let context: ptr<UInt8> = Darwin/UI/View/Context()
+    if context == nil {
+        return false
+    }
+    // Unwind any clip/transform the command stream left open, but keep the
+    // frame's own flip active: the chrome is drawn in the same top-left logical
+    // space as the commands.
+    var depth: UInt32 = Darwin/UI/Backend/state\saves
+    while depth > 1 {
+        Darwin/UI/Cg/Restore(context)
+        depth = depth - 1
+    }
+    // The backend owns the window chrome.  It is painted last, over the Core
+    // command stream, so a full-window gradient or image cannot cover the title
+    // bar and its traffic lights.
+    let hover: UInt32 = Darwin/UI/Event/Hover()
+    let focused: Bool = Darwin/UI/Window/Is/Key()
+    Darwin/UI/Chrome/Draw(context, Darwin/UI/Backend/state\width as Double,
+                          Darwin/UI/Backend/state\dark, hover, focused)
+    if depth > 0 {
+        Darwin/UI/Cg/Restore(context)
+    }
+    Darwin/UI/Backend/state\saves = 0
+    let presented: Bool = Darwin/UI/View/Present()
+    Darwin/UI/Backend/state\frames = Darwin/UI/Backend/state\frames + 1
+    Darwin/UI/Backend/state\redraw = false
+    return presented
+}
+
+// ---------------------------------------------------------------------------
+// Contract: text, IME, redraw, capture
+// ---------------------------------------------------------------------------
+
+func UI/Backend/measure(text: ptr<UInt8>, length: UInt32, style: ptr<UI/TextStyle>,
+                        width: ptr<Float32>, height: ptr<Float32>) : Bool {
+    var lines: UInt32 = 0
+    return Darwin/UI/Ct/Measure(text, cast<UInt64>(length), style, nil, width, height,
+                                &lines)
+}
+
+func UI/Backend/set/ime(active: Bool, caret: ptr<UI/Rect>) : Void {
+    if !Darwin/UI/Backend/state\created {
+        return
+    }
+    Darwin/UI/Backend/state\ime/active = active
+    Darwin/UI/Ime/Set/Active(active, caret)
+}
+
+func UI/Backend/request/redraw() : Void {
+    Darwin/UI/Backend/state\redraw = true
+}
+
+func UI/Backend/capture(path: ptr<UInt8>) : Bool {
+    if !Darwin/UI/Backend/state\created {
+        return false
+    }
+    return Darwin/UI/View/Capture(path)
+}

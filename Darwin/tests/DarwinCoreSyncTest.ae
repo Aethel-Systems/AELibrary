@@ -1,0 +1,295 @@
+// ---------------------------------------------------------------------------
+// DarwinCoreSyncTest - exercises the Darwin/Core Sync facade.
+//
+// The mutex test is a real contention test: two threads each take the lock
+// 20000 times and bump one shared counter, so any lost mutual exclusion shows
+// up as a wrong total.  Condition variables are exercised across threads and
+// with a timed wait that must expire.
+//
+// Build/run on the Mac:
+//   aethelc Darwin/tests/DarwinCoreSyncTest.ae --format macos -o /tmp/DarwinCoreSyncTest
+//   /tmp/DarwinCoreSyncTest
+// ---------------------------------------------------------------------------
+
+import CORE\Sync\Sync
+import CORE\Thread\Thread
+import CORE\Darwin\System
+import CORE\Darwin\File
+
+var g/mutex: Sync/Mutex
+var g/recursive: Sync/Mutex
+var g/cond: Sync/Cond
+var g/rwlock: Sync/RwLock
+var g/once: Sync/Once
+var g/semaphore: Sync/Semaphore
+
+var g/counter: UInt64 = 0
+var g/ready: UInt64 = 0
+var g/once/count: UInt64 = 0
+var g/once/ready: UInt64 = 0
+
+func Worker/Bump(context: UInt64) : UInt64 {
+    var index: UInt64 = 0
+    while index < context {
+        if Sync/Mutex/Lock(&g/mutex) != 0 {
+            return 1
+        }
+        g/counter = g/counter + 1
+        if Sync/Mutex/Unlock(&g/mutex) != 0 {
+            return 2
+        }
+        index = index + 1
+    }
+    return 0
+}
+
+// pthread_once routine: runs exactly once for a given Sync/Once object.
+// Declared before its address is taken so the cast resolves to a real entry.
+func Once/Run() : Void {
+    g/once/count = g/once/count + 1
+}
+
+func Worker/Wait(context: UInt64) : UInt64 {
+    if Sync/Mutex/Lock(&g/mutex) != 0 {
+        return 1
+    }
+    while g/ready == 0 {
+        if Sync/Cond/Wait(&g/cond, &g/mutex) != 0 {
+            Sync/Mutex/Unlock(&g/mutex)
+            return 2
+        }
+    }
+    Sync/Mutex/Unlock(&g/mutex)
+    return 3
+}
+
+func Worker/Once(context: UInt64) : UInt64 {
+    if Sync/Once/Perform(&g/once, cast<UInt64>(Once/Run)) != 0 {
+        return 1
+    }
+    g/once/ready = 1
+    return 0
+}
+
+func Test/Fail(code: Int32) : Int32 {
+    Darwin/File/Write(1, cast<ptr<UInt8>>("FAIL code="), 10)
+    var text: [24]UInt8
+    var digits: [24]UInt8
+    var count: Int32 = 0
+    var current: UInt64 = cast<UInt64>(code)
+    while current > 0 {
+        digits[count] = cast<UInt8>(48 + (current - (current ÷ 10) * 10))
+        count = count + 1
+        current = current ÷ 10
+    }
+    var position: Int32 = 0
+    while count > 0 {
+        count = count - 1
+        text[position] = digits[count]
+        position = position + 1
+    }
+    text[position] = 10
+    Darwin/File/Write(1, &text[0], cast<UInt64>(position + 1))
+    return code
+}
+
+@entry
+func app/start() : Int32 {
+    // --- Mutex: init / try-lock / unlock / destroy -------------------------
+    if Sync/Mutex/Init(&g/mutex) != 0 {
+        return Test/Fail(1)
+    }
+    if Sync/Mutex/Try/Lock(&g/mutex) != 0 {
+        return Test/Fail(2)
+    }
+    if Sync/Mutex/Try/Lock(&g/mutex) != -16 {
+        return Test/Fail(3)
+    }
+    if Sync/Mutex/Unlock(&g/mutex) != 0 {
+        return Test/Fail(4)
+    }
+    if Sync/Mutex/Try/Lock(&g/mutex) != 0 {
+        return Test/Fail(5)
+    }
+    if Sync/Mutex/Unlock(&g/mutex) != 0 {
+        return Test/Fail(53)
+    }
+
+    // --- Mutex: two threads, 40000 contended increments -------------------
+    let bump/entry: UInt64 = cast<UInt64>(Worker/Bump)
+    var thread/a: UInt64 = 0
+    var thread/b: UInt64 = 0
+    if Thread/Create(bump/entry, 20000, &thread/a) != 0 {
+        return Test/Fail(6)
+    }
+    if Thread/Create(bump/entry, 20000, &thread/b) != 0 {
+        return Test/Fail(7)
+    }
+    var result/a: UInt64 = 1
+    var result/b: UInt64 = 1
+    if Thread/Join/Value(thread/a, &result/a) != 0 {
+        return Test/Fail(8)
+    }
+    if Thread/Join/Value(thread/b, &result/b) != 0 {
+        return Test/Fail(9)
+    }
+    if result/a != 0 || result/b != 0 {
+        return Test/Fail(10)
+    }
+    if g/counter != 40000 {
+        return Test/Fail(11)
+    }
+    if Sync/Mutex/Destroy(&g/mutex) != 0 {
+        return Test/Fail(12)
+    }
+    if Sync/Error() != 0 {
+        return Test/Fail(54)
+    }
+
+    // --- Recursive mutex --------------------------------------------------
+    if Sync/Mutex/Init/Recursive(&g/recursive) != 0 {
+        return Test/Fail(13)
+    }
+    if Sync/Mutex/Lock(&g/recursive) != 0 {
+        return Test/Fail(14)
+    }
+    if Sync/Mutex/Lock(&g/recursive) != 0 {
+        return Test/Fail(15)
+    }
+    if Sync/Mutex/Unlock(&g/recursive) != 0 {
+        return Test/Fail(16)
+    }
+    if Sync/Mutex/Unlock(&g/recursive) != 0 {
+        return Test/Fail(17)
+    }
+    if Sync/Mutex/Destroy(&g/recursive) != 0 {
+        return Test/Fail(18)
+    }
+
+    // --- Condition variable: consumer blocks, main signals ---------------
+    if Sync/Mutex/Init(&g/mutex) != 0 {
+        return Test/Fail(19)
+    }
+    if Sync/Cond/Init(&g/cond) != 0 {
+        return Test/Fail(20)
+    }
+    let wait/entry: UInt64 = cast<UInt64>(Worker/Wait)
+    var thread/waiter: UInt64 = 0
+    if Thread/Create(wait/entry, 0, &thread/waiter) != 0 {
+        return Test/Fail(21)
+    }
+    if Thread/Sleep/Millis(20) != 0 {
+        return Test/Fail(22)
+    }
+    if Sync/Mutex/Lock(&g/mutex) != 0 {
+        return Test/Fail(23)
+    }
+    g/ready = 1
+    if Sync/Cond/Signal(&g/cond) != 0 {
+        return Test/Fail(24)
+    }
+    if Sync/Mutex/Unlock(&g/mutex) != 0 {
+        return Test/Fail(25)
+    }
+    var wait/result: UInt64 = 0
+    if Thread/Join/Value(thread/waiter, &wait/result) != 0 {
+        return Test/Fail(26)
+    }
+    if wait/result != 3 {
+        return Test/Fail(27)
+    }
+
+    // --- Condition variable: timed wait expires with ETIMEDOUT -----------
+    if Sync/Mutex/Lock(&g/mutex) != 0 {
+        return Test/Fail(28)
+    }
+    if Sync/Cond/Timed/Wait(&g/cond, &g/mutex, 30) != -60 {
+        return Test/Fail(29)
+    }
+    if Sync/Mutex/Unlock(&g/mutex) != 0 {
+        return Test/Fail(30)
+    }
+    if Sync/Cond/Broadcast(&g/cond) != 0 {
+        return Test/Fail(31)
+    }
+    if Sync/Cond/Destroy(&g/cond) != 0 {
+        return Test/Fail(32)
+    }
+    if Sync/Mutex/Destroy(&g/mutex) != 0 {
+        return Test/Fail(33)
+    }
+
+    // --- Reader/writer lock ----------------------------------------------
+    if Sync/RwLock/Init(&g/rwlock) != 0 {
+        return Test/Fail(34)
+    }
+    if Sync/RwLock/Read/Lock(&g/rwlock) != 0 {
+        return Test/Fail(35)
+    }
+    if Sync/RwLock/Unlock(&g/rwlock) != 0 {
+        return Test/Fail(36)
+    }
+    if Sync/RwLock/Write/Lock(&g/rwlock) != 0 {
+        return Test/Fail(37)
+    }
+    if Sync/RwLock/Unlock(&g/rwlock) != 0 {
+        return Test/Fail(38)
+    }
+    if Sync/RwLock/Destroy(&g/rwlock) != 0 {
+        return Test/Fail(39)
+    }
+
+    // --- Once: one routine execution across two threads ------------------
+    Sync/Once/Init(&g/once)
+    let once/entry: UInt64 = cast<UInt64>(Worker/Once)
+    var thread/once/a: UInt64 = 0
+    var thread/once/b: UInt64 = 0
+    if Thread/Create(once/entry, 0, &thread/once/a) != 0 {
+        return Test/Fail(40)
+    }
+    if Thread/Create(once/entry, 1, &thread/once/b) != 0 {
+        return Test/Fail(41)
+    }
+    var once/result/a: UInt64 = 1
+    var once/result/b: UInt64 = 1
+    if Thread/Join/Value(thread/once/a, &once/result/a) != 0 {
+        return Test/Fail(42)
+    }
+    if Thread/Join/Value(thread/once/b, &once/result/b) != 0 {
+        return Test/Fail(43)
+    }
+    if once/result/a != 0 || once/result/b != 0 {
+        return Test/Fail(44)
+    }
+    if g/once/count != 1 {
+        return Test/Fail(45)
+    }
+    if g/once/ready != 1 {
+        return Test/Fail(46)
+    }
+
+    // --- Semaphore: macOS reports ENOSYS; accept either behaviour --------
+    let semaphore/init: Int32 = Sync/Semaphore/Init(&g/semaphore, 1)
+    if semaphore/init == 0 {
+        if Sync/Semaphore/Try/Wait(&g/semaphore) != 0 {
+            return Test/Fail(47)
+        }
+        if Sync/Semaphore/Post(&g/semaphore) != 0 {
+            return Test/Fail(48)
+        }
+        if Sync/Semaphore/Wait(&g/semaphore) != 0 {
+            return Test/Fail(49)
+        }
+        if Sync/Semaphore/Destroy(&g/semaphore) != 0 {
+            return Test/Fail(50)
+        }
+    } else if semaphore/init != -78 {
+        return Test/Fail(51)
+    } else if Sync/Error() != 78 {
+        // ENOSYS must be visible as a positive errno too.
+        return Test/Fail(52)
+    }
+
+    print("DarwinCoreSyncTest: ok")
+    return 0
+}

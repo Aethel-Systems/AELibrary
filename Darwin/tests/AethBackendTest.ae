@@ -1,0 +1,384 @@
+// -----------------------------------------------------------------------------
+// AethBackendTest - command-stream coverage for the Darwin AethUI backend.
+//
+// Draws one frame that exercises every UI/Command kind the backend supports
+// (Clear, Fill, Round, Stroke, Line, Shadow, Gradient, Text, Clip, Transform,
+// Border), measures text, drives the IME overlay through a composition, then
+// writes the frame to a PNG with UI/Backend/capture and checks the returned
+// metrics.  Exit code reports the mechanical failures; the PNG is the visual
+// evidence.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend
+import CORE\UI\Backend\Objc
+import CORE\UI\Backend\Ime
+
+let Test/Command/Stride: UInt64 = 108
+
+func Test/Float(stream: ptr<UInt8>, offset: UInt64, value: Float32) : Void {
+    let slot: ptr<Float32> = cast<ptr<Float32>>(&stream[offset])
+    slot[0] = value
+    return
+}
+
+func Test/UInt32(stream: ptr<UInt8>, offset: UInt64, value: UInt32) : Void {
+    let slot: ptr<UInt32> = cast<ptr<UInt32>>(&stream[offset])
+    slot[0] = value
+    return
+}
+
+func Test/Byte(stream: ptr<UInt8>, offset: UInt64, value: UInt8) : Void {
+    let slot: ptr<UInt8> = cast<ptr<UInt8>>(&stream[offset])
+    slot[0] = value
+    return
+}
+
+func Test/Pointer(stream: ptr<UInt8>, offset: UInt64, value: ptr<UInt8>) : Void {
+    let slot: ptr<UInt64> = cast<ptr<UInt64>>(&stream[offset])
+    slot[0] = cast<UInt64>(value)
+    return
+}
+
+func Test/Command/Begin(stream: ptr<UInt8>, index: UInt32, kind: UInt32) : UInt64 {
+    let base: UInt64 = cast<UInt64>(index) * Test/Command/Stride
+    var offset: UInt64 = 0
+    while offset < Test/Command/Stride {
+        Test/Byte(stream, base + offset, 0)
+        offset = offset + 1
+    }
+    Test/UInt32(stream, base + 0, kind)
+    return base
+}
+
+func Test/Command/Rect(stream: ptr<UInt8>, base: UInt64, x: Float32, y: Float32,
+                       w: Float32, h: Float32) : Void {
+    Test/Float(stream, base + 8, x)
+    Test/Float(stream, base + 12, y)
+    Test/Float(stream, base + 16, w)
+    Test/Float(stream, base + 20, h)
+    return
+}
+
+func Test/Command/Radius(stream: ptr<UInt8>, base: UInt64, radius: Float32,
+                         width: Float32) : Void {
+    Test/Float(stream, base + 24, radius)
+    Test/Float(stream, base + 28, width)
+    return
+}
+
+func Test/Command/Color(stream: ptr<UInt8>, base: UInt64, r: Float32, g: Float32,
+                        b: Float32, a: Float32) : Void {
+    Test/Float(stream, base + 32, r)
+    Test/Float(stream, base + 36, g)
+    Test/Float(stream, base + 40, b)
+    Test/Float(stream, base + 44, a)
+    return
+}
+
+func Test/Command/Color2(stream: ptr<UInt8>, base: UInt64, r: Float32, g: Float32,
+                         b: Float32, a: Float32) : Void {
+    Test/Float(stream, base + 48, r)
+    Test/Float(stream, base + 52, g)
+    Test/Float(stream, base + 56, b)
+    Test/Float(stream, base + 60, a)
+    return
+}
+
+func Test/Command/Angle(stream: ptr<UInt8>, base: UInt64, angle: Float32) : Void {
+    Test/Float(stream, base + 76, angle)
+    return
+}
+
+func Test/Command/Text(stream: ptr<UInt8>, base: UInt64, text: ptr<UInt8>,
+                       length: UInt32, family: ptr<UInt8>, size: Float32,
+                       weight: UInt16, underline: Bool, align: UInt8) : Void {
+    Test/Pointer(stream, base + 64, text)
+    Test/UInt32(stream, base + 72, length)
+    Test/Pointer(stream, base + 80, family)
+    Test/Float(stream, base + 88, size)
+    let weight/slot: ptr<UInt16> = cast<ptr<UInt16>>(&stream[base + 92])
+    weight/slot[0] = weight
+    var underline/value: UInt8 = 0
+    if underline {
+        underline/value = 1
+    }
+    Test/Byte(stream, base + 95, underline/value)
+    Test/Byte(stream, base + 96, align)
+    return
+}
+
+// --- scene ------------------------------------------------------------------
+
+func Test/Scene(stream: ptr<UInt8>, width: Float32, height: Float32) : UInt32 {
+    var count: UInt32 = 0
+    var base: UInt64 = 0
+    let accent/r: Float32 = 0.20
+    let accent/g: Float32 = 0.55
+    let accent/b: Float32 = 1.0
+
+    // Clear: translucent dark glass.
+    base = Test/Command/Begin(stream, count, UI/Cmd/Clear)
+    Test/Command/Rect(stream, base, 0.0, 0.0, width, height)
+    Test/Command/Color(stream, base, 0.10, 0.11, 0.13, 0.42)
+    count = count + 1
+
+    // Gradient panel (vertical).
+    base = Test/Command/Begin(stream, count, UI/Cmd/Gradient)
+    Test/Command/Rect(stream, base, 56.0, 88.0, 500.0, 300.0)
+    Test/Command/Color(stream, base, 0.22, 0.28, 0.42, 0.92)
+    Test/Command/Color2(stream, base, 0.10, 0.12, 0.18, 0.92)
+    Test/Command/Angle(stream, base, 90.0)
+    count = count + 1
+    base = Test/Command/Begin(stream, count, UI/Cmd/Border)
+    Test/Command/Rect(stream, base, 56.0, 88.0, 500.0, 300.0)
+    Test/Command/Radius(stream, base, 0.0, 1.0)
+    Test/Command/Color(stream, base, 0.36, 0.42, 0.55, 0.9)
+    count = count + 1
+
+    // Shadow + rounded card on the right.
+    base = Test/Command/Begin(stream, count, UI/Cmd/Shadow)
+    Test/Command/Rect(stream, base, 640.0, 120.0, 500.0, 260.0)
+    Test/Command/Radius(stream, base, 22.0, 34.0)
+    Test/Command/Color(stream, base, 0.0, 0.0, 0.0, 0.75)
+    count = count + 1
+    base = Test/Command/Begin(stream, count, UI/Cmd/Round)
+    Test/Command/Rect(stream, base, 640.0, 120.0, 500.0, 260.0)
+    Test/Command/Radius(stream, base, 22.0, 0.0)
+    Test/Command/Color(stream, base, 0.155, 0.17, 0.20, 0.96)
+    count = count + 1
+    base = Test/Command/Begin(stream, count, UI/Cmd/Border)
+    Test/Command/Rect(stream, base, 640.0, 120.0, 500.0, 260.0)
+    Test/Command/Radius(stream, base, 22.0, 1.0)
+    Test/Command/Color(stream, base, 0.30, 0.33, 0.38, 0.95)
+    count = count + 1
+
+    // Headline and body copy (two lines) inside the card.
+    let title: ptr<UInt8> = cast<ptr<UInt8>>("Backend coverage")
+    base = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, 676.0, 152.0, 420.0, 44.0)
+    Test/Command/Color(stream, base, 0.96, 0.965, 0.98, 1.0)
+    Test/Command/Text(stream, base, title, 16, nil, 28.0, 700 as UInt16, false,
+                      UI/Text/Align/Left)
+    count = count + 1
+
+    let body: ptr<UInt8> = cast<ptr<UInt8>>("Every command kind is replayed into the bitmap.&^nMulti-line runs split on newlines.")
+    base = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, 676.0, 206.0, 430.0, 56.0)
+    Test/Command/Color(stream, base, 0.72, 0.74, 0.78, 1.0)
+    Test/Command/Text(stream, base, body, 80, nil, 14.0, 400 as UInt16, false,
+                      UI/Text/Align/Left)
+    count = count + 1
+
+    let caption: ptr<UInt8> = cast<ptr<UInt8>>("underlined caption")
+    base = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, 676.0, 306.0, 430.0, 24.0)
+    Test/Command/Color(stream, base, 0.55, 0.78, 1.0, 1.0)
+    Test/Command/Text(stream, base, caption, 18, nil, 13.0, 400 as UInt16, true,
+                      UI/Text/Align/Left)
+    count = count + 1
+
+    // Primary + outline buttons.
+    base = Test/Command/Begin(stream, count, UI/Cmd/Round)
+    Test/Command/Rect(stream, base, 56.0, 430.0, 220.0, 48.0)
+    Test/Command/Radius(stream, base, 12.0, 0.0)
+    Test/Command/Color(stream, base, accent/r, accent/g, accent/b, 1.0)
+    count = count + 1
+    let primary: ptr<UInt8> = cast<ptr<UInt8>>("Continue")
+    base = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, 56.0, 444.0, 220.0, 24.0)
+    Test/Command/Color(stream, base, 1.0, 1.0, 1.0, 1.0)
+    Test/Command/Text(stream, base, primary, 8, nil, 16.0, 600 as UInt16, false,
+                      UI/Text/Align/Center)
+    count = count + 1
+
+    base = Test/Command/Begin(stream, count, UI/Cmd/Border)
+    Test/Command/Rect(stream, base, 300.0, 430.0, 220.0, 48.0)
+    Test/Command/Radius(stream, base, 12.0, 1.0)
+    Test/Command/Color(stream, base, 0.62, 0.64, 0.68, 1.0)
+    count = count + 1
+    let secondary: ptr<UInt8> = cast<ptr<UInt8>>("Cancel")
+    base = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, 300.0, 444.0, 220.0, 24.0)
+    Test/Command/Color(stream, base, 0.86, 0.87, 0.90, 1.0)
+    Test/Command/Text(stream, base, secondary, 6, nil, 16.0, 500 as UInt16, false,
+                      UI/Text/Align/Center)
+    count = count + 1
+
+    // Hairline and a clipped block.
+    base = Test/Command/Begin(stream, count, UI/Cmd/Line)
+    // UI/Cmd/Line: rect.w/rect.h are the end point (56,520) -> (1140,520).
+    Test/Command/Rect(stream, base, 56.0, 520.0, 1140.0, 520.0)
+    Test/Command/Radius(stream, base, 0.0, 1.0)
+    Test/Command/Color(stream, base, 1.0, 1.0, 1.0, 0.20)
+    count = count + 1
+
+    base = Test/Command/Begin(stream, count, UI/Cmd/Clip/Push)
+    Test/Command/Rect(stream, base, 56.0, 552.0, 320.0, 96.0)
+    count = count + 1
+    base = Test/Command/Begin(stream, count, UI/Cmd/Fill)
+    Test/Command/Rect(stream, base, 56.0, 552.0, 460.0, 96.0)
+    Test/Command/Color(stream, base, 0.30, 0.24, 0.10, 1.0)
+    count = count + 1
+    let clipped: ptr<UInt8> = cast<ptr<UInt8>>("clipped to 320 dip")
+    base = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, 72.0, 584.0, 460.0, 24.0)
+    Test/Command/Color(stream, base, 1.0, 0.90, 0.60, 1.0)
+    Test/Command/Text(stream, base, clipped, 19, nil, 15.0, 500 as UInt16, false,
+                      UI/Text/Align/Left)
+    count = count + 1
+    base = Test/Command/Begin(stream, count, UI/Cmd/Clip/Pop)
+    count = count + 1
+
+    // Transform/Push: translate to (760,552) then draw in local coordinates.
+    base = Test/Command/Begin(stream, count, UI/Cmd/Transform/Push)
+    Test/Command/Rect(stream, base, 760.0, 552.0, 1.0, 1.0)
+    count = count + 1
+    base = Test/Command/Begin(stream, count, UI/Cmd/Round)
+    Test/Command/Rect(stream, base, 0.0, 0.0, 240.0, 96.0)
+    Test/Command/Radius(stream, base, 14.0, 0.0)
+    Test/Command/Color(stream, base, 0.16, 0.20, 0.26, 1.0)
+    count = count + 1
+    let transformed: ptr<UInt8> = cast<ptr<UInt8>>("translated")
+    base = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, 20.0, 20.0, 200.0, 24.0)
+    Test/Command/Color(stream, base, 0.85, 0.90, 1.0, 1.0)
+    Test/Command/Text(stream, base, transformed, 10, nil, 15.0, 500 as UInt16, false,
+                      UI/Text/Align/Left)
+    count = count + 1
+    base = Test/Command/Begin(stream, count, UI/Cmd/Transform/Pop)
+    count = count + 1
+
+    return count
+}
+
+// --- text measuring ---------------------------------------------------------
+
+func Test/Measure/Text() : Bool {
+    var style: UI/TextStyle
+    UI/TextStyle/init(&style, nil, 20.0, 600 as UInt16)
+    let text: ptr<UInt8> = cast<ptr<UInt8>>("Measured run")
+    let length: UInt32 = 12
+    var width: Float32 = 0.0
+    var height: Float32 = 0.0
+    if !UI/Backend/measure(text, length, &style, &width, &height) {
+        return false
+    }
+    if width < 40.0 || height < 10.0 {
+        return false
+    }
+    // Draw the measured run and a rule of exactly the measured width below it,
+    // so the screenshot proves the metrics.
+    return true
+}
+
+func Test/Draw/Measured(stream: ptr<UInt8>, index: UInt32, x: Float32,
+                        y: Float32) : UInt32 {
+    var style: UI/TextStyle
+    UI/TextStyle/init(&style, nil, 20.0, 600 as UInt16)
+    let text: ptr<UInt8> = cast<ptr<UInt8>>("Measured run")
+    var width: Float32 = 0.0
+    var height: Float32 = 0.0
+    UI/Backend/measure(text, 12, &style, &width, &height)
+    var count: UInt32 = index
+    let base: UInt64 = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, x, y, width + 8.0, height + 4.0)
+    Test/Command/Color(stream, base, 0.90, 0.92, 0.95, 1.0)
+    Test/Command/Text(stream, base, text, 12, nil, 20.0, 600 as UInt16, false,
+                      UI/Text/Align/Left)
+    count = count + 1
+    let rule: UInt64 = Test/Command/Begin(stream, count, UI/Cmd/Line)
+    Test/Command/Rect(stream, rule, x, y + height + 3.0, x + width, y + height + 3.0)
+    Test/Command/Radius(stream, rule, 0.0, 1.0)
+    Test/Command/Color(stream, rule, 0.30, 0.85, 0.45, 1.0)
+    count = count + 1
+    return count
+}
+
+@entry
+func app/start() : Int32 {
+    let title: ptr<UInt8> = cast<ptr<UInt8>>("AethUI backend coverage")
+    if !UI/Backend/create(title, 1200, 780, true) {
+        print("AethBackendTest: create failed")
+        return 1
+    }
+    var width: Float32 = 0.0
+    var height: Float32 = 0.0
+    UI/Backend/client/size(&width, &height)
+
+    if !Test/Measure/Text() {
+        print("AethBackendTest: measure failed")
+        UI/Backend/destroy()
+        return 2
+    }
+
+    var stream: [64 * 108]UInt8
+    var count: UInt32 = Test/Scene(&stream[0], width, height)
+    count = Test/Draw/Measured(&stream[0], count, 760.0, 400.0)
+
+    // IME overlay: start editing, seed a composition, poll for its events, end.
+    var caret: UI/Rect
+    UI/Rect/init(&caret, 760.0, 690.0, 2.0, 20.0)
+    UI/Backend/set/ime(true, &caret)
+    Darwin/UI/Ime/Set/Text(cast<ptr<UInt8>>("nihao"))
+    var ime/events: UInt32 = 0
+    var ime/frames: UInt32 = 0
+    while ime/frames < 40 {
+        var event: UI/Event
+        if UI/Backend/poll(&event) {
+            if event\kind == UI/Event/Ime/Start || event\kind == UI/Event/Ime/Update {
+                ime/events = ime/events + 1
+            }
+            if event\kind == UI/Event/Close {
+                break
+            }
+        }
+        if ime/events > 0 {
+            break
+        }
+        UI/Backend/wait(10)
+        ime/frames = ime/frames + 1
+    }
+    UI/Backend/set/ime(false, &caret)
+
+    let start: Double = Darwin/UI/Objc/Time/Now()
+    var frames: UInt32 = 0
+    var running: Bool = true
+    while running {
+        if !UI/Backend/begin(nil, true) {
+            break
+        }
+        UI/Backend/submit(&stream[0], count)
+        UI/Backend/end()
+        var event: UI/Event
+        var drained: UInt32 = 0
+        while drained < 8 {
+            if !UI/Backend/poll(&event) {
+                break
+            }
+            if event\kind == UI/Event/Close {
+                running = false
+            }
+            if event\kind == UI/Event/Key/Down && event\key == UI/Key/Escape {
+                running = false
+            }
+            drained = drained + 1
+        }
+        UI/Backend/wait(16)
+        frames = frames + 1
+        if frames == 60 {
+            UI/Backend/capture(cast<ptr<UInt8>>("/tmp/ael-backend.png"))
+        }
+        let elapsed: Double = Darwin/UI/Objc/Time/Now() - start
+        if elapsed > 3.5 {
+            running = false
+        }
+    }
+    UI/Backend/destroy()
+    if ime/events == 0 {
+        print("AethBackendTest: ime overlay reported nothing")
+        return 3
+    }
+    print("AethBackendTest: ok")
+    return 0
+}

@@ -1,0 +1,274 @@
+// -----------------------------------------------------------------------------
+// AethWindowTest - the first real macOS AethUI window.
+//
+// Creates the backend window, draws a dark card with a title, a gradient strip
+// and two rounded buttons, pumps the event loop for ~3 seconds, then closes.
+// The visual acceptance is the screenshot captured with macrun.ps1; the exit
+// code only reports the mechanical failures (window/backend refused to start).
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend
+import CORE\UI\Backend\Objc
+
+// UI/Command layout (packed, 108 bytes) - the AArch64 backend cannot address
+// nested struct members through pointers, so the scene is written into a byte
+// buffer at the documented offsets.  This is also what makes the test validate
+// the same layout UI/Backend/submit decodes.
+let Test/Command/Stride: UInt64 = 108
+
+func Test/Float(stream: ptr<UInt8>, offset: UInt64, value: Float32) : Void {
+    let slot: ptr<Float32> = cast<ptr<Float32>>(&stream[offset])
+    slot[0] = value
+    return
+}
+
+func Test/UInt32(stream: ptr<UInt8>, offset: UInt64, value: UInt32) : Void {
+    let slot: ptr<UInt32> = cast<ptr<UInt32>>(&stream[offset])
+    slot[0] = value
+    return
+}
+
+func Test/Byte(stream: ptr<UInt8>, offset: UInt64, value: UInt8) : Void {
+    let slot: ptr<UInt8> = cast<ptr<UInt8>>(&stream[offset])
+    slot[0] = value
+    return
+}
+
+func Test/Pointer(stream: ptr<UInt8>, offset: UInt64, value: ptr<UInt8>) : Void {
+    let slot: ptr<UInt64> = cast<ptr<UInt64>>(&stream[offset])
+    slot[0] = cast<UInt64>(value)
+    return
+}
+
+func Test/Command/Begin(stream: ptr<UInt8>, index: UInt32, kind: UInt32) : UInt64 {
+    let base: UInt64 = cast<UInt64>(index) * Test/Command/Stride
+    var offset: UInt64 = 0
+    while offset < Test/Command/Stride {
+        Test/Byte(stream, base + offset, 0)
+        offset = offset + 1
+    }
+    Test/UInt32(stream, base + 0, kind)
+    Test/UInt32(stream, base + 4, 0)
+    return base
+}
+
+func Test/Command/Rect(stream: ptr<UInt8>, base: UInt64, x: Float32, y: Float32,
+                       w: Float32, h: Float32) : Void {
+    Test/Float(stream, base + 8, x)
+    Test/Float(stream, base + 12, y)
+    Test/Float(stream, base + 16, w)
+    Test/Float(stream, base + 20, h)
+    return
+}
+
+func Test/Command/Radius(stream: ptr<UInt8>, base: UInt64, radius: Float32,
+                         width: Float32) : Void {
+    Test/Float(stream, base + 24, radius)
+    Test/Float(stream, base + 28, width)
+    return
+}
+
+func Test/Command/Color(stream: ptr<UInt8>, base: UInt64, r: Float32, g: Float32,
+                        b: Float32, a: Float32) : Void {
+    Test/Float(stream, base + 32, r)
+    Test/Float(stream, base + 36, g)
+    Test/Float(stream, base + 40, b)
+    Test/Float(stream, base + 44, a)
+    return
+}
+
+func Test/Command/Color2(stream: ptr<UInt8>, base: UInt64, r: Float32, g: Float32,
+                         b: Float32, a: Float32) : Void {
+    Test/Float(stream, base + 48, r)
+    Test/Float(stream, base + 52, g)
+    Test/Float(stream, base + 56, b)
+    Test/Float(stream, base + 60, a)
+    return
+}
+
+func Test/Command/Text(stream: ptr<UInt8>, base: UInt64, text: ptr<UInt8>,
+                       length: UInt32, family: ptr<UInt8>, size: Float32,
+                       weight: UInt16, underline: Bool, align: UInt8) : Void {
+    Test/Pointer(stream, base + 64, text)
+    Test/UInt32(stream, base + 72, length)
+    Test/Float(stream, base + 76, 0.0)
+    Test/Pointer(stream, base + 80, family)
+    Test/Float(stream, base + 88, size)
+    let weight/slot: ptr<UInt16> = cast<ptr<UInt16>>(&stream[base + 92])
+    weight/slot[0] = weight
+    var underline/value: UInt8 = 0
+    if underline {
+        underline/value = 1
+    }
+    Test/Byte(stream, base + 95, underline/value)
+    Test/Byte(stream, base + 96, align)
+    Test/Byte(stream, base + 97, 0)
+    return
+}
+
+func Test/Command/Angle(stream: ptr<UInt8>, base: UInt64, angle: Float32) : Void {
+    Test/Float(stream, base + 76, angle)
+    return
+}
+
+// --- scene ------------------------------------------------------------------
+
+func Test/Draw/Scene(stream: ptr<UInt8>, width: Float32, height: Float32) : UInt32 {
+    var count: UInt32 = 0
+
+    // Window background: translucent dark glass, the vibrancy shows through.
+    var base: UInt64 = Test/Command/Begin(stream, count, UI/Cmd/Clear)
+    Test/Command/Rect(stream, base, 0.0, 0.0, width, height)
+    Test/Command/Color(stream, base, 0.10, 0.105, 0.118, 0.32)
+    count = count + 1
+
+    // A soft shadow under the card.
+    base = Test/Command/Begin(stream, count, UI/Cmd/Shadow)
+    Test/Command/Rect(stream, base, 300.0, 180.0, 600.0, 320.0)
+    Test/Command/Radius(stream, base, 18.0, 26.0)
+    Test/Command/Color(stream, base, 0.0, 0.0, 0.0, 0.55)
+    count = count + 1
+
+    // The card itself: a vertical gradient with a rounded outline.
+    base = Test/Command/Begin(stream, count, UI/Cmd/Gradient)
+    Test/Command/Rect(stream, base, 300.0, 180.0, 600.0, 320.0)
+    Test/Command/Color(stream, base, 0.165, 0.176, 0.204, 0.92)
+    Test/Command/Color2(stream, base, 0.118, 0.125, 0.145, 0.92)
+    Test/Command/Angle(stream, base, 90.0)
+    count = count + 1
+
+    base = Test/Command/Begin(stream, count, UI/Cmd/Border)
+    Test/Command/Rect(stream, base, 300.0, 180.0, 600.0, 320.0)
+    Test/Command/Radius(stream, base, 18.0, 1.0)
+    Test/Command/Color(stream, base, 0.34, 0.36, 0.40, 0.85)
+    count = count + 1
+
+    // Headline.
+    let headline: ptr<UInt8> = cast<ptr<UInt8>>("AethUI on macOS")
+    base = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, 340.0, 214.0, 520.0, 40.0)
+    Test/Command/Color(stream, base, 0.96, 0.965, 0.975, 1.0)
+    Test/Command/Text(stream, base, headline, 15, cast<ptr<UInt8>>(""), 30.0,
+                      600 as UInt16, false, UI/Text/Align/Left)
+    count = count + 1
+
+    // Subtitle.
+    let subtitle: ptr<UInt8> = cast<ptr<UInt8>>("Core Graphics + Core Text, drawn into a CALayer")
+    base = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, 340.0, 256.0, 520.0, 26.0)
+    Test/Command/Color(stream, base, 0.66, 0.68, 0.72, 1.0)
+    Test/Command/Text(stream, base, subtitle, 47, cast<ptr<UInt8>>(""), 14.0,
+                      400 as UInt16, false, UI/Text/Align/Left)
+    count = count + 1
+
+    // Accent-filled primary button.
+    base = Test/Command/Begin(stream, count, UI/Cmd/Round)
+    Test/Command/Rect(stream, base, 340.0, 320.0, 200.0, 44.0)
+    Test/Command/Radius(stream, base, 10.0, 0.0)
+    Test/Command/Color(stream, base, 0.0, 0.478, 1.0, 1.0)
+    count = count + 1
+
+    let primary: ptr<UInt8> = cast<ptr<UInt8>>("Continue")
+    base = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, 340.0, 332.0, 200.0, 24.0)
+    Test/Command/Color(stream, base, 1.0, 1.0, 1.0, 1.0)
+    Test/Command/Text(stream, base, primary, 8, cast<ptr<UInt8>>(""), 15.0,
+                      600 as UInt16, false, UI/Text/Align/Center)
+    count = count + 1
+
+    // Outline button.
+    base = Test/Command/Begin(stream, count, UI/Cmd/Border)
+    Test/Command/Rect(stream, base, 560.0, 320.0, 200.0, 44.0)
+    Test/Command/Radius(stream, base, 10.0, 1.0)
+    Test/Command/Color(stream, base, 0.55, 0.57, 0.62, 1.0)
+    count = count + 1
+
+    let secondary: ptr<UInt8> = cast<ptr<UInt8>>("Cancel")
+    base = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, 560.0, 332.0, 200.0, 24.0)
+    Test/Command/Color(stream, base, 0.88, 0.89, 0.91, 1.0)
+    Test/Command/Text(stream, base, secondary, 6, cast<ptr<UInt8>>(""), 15.0,
+                      500 as UInt16, false, UI/Text/Align/Center)
+    count = count + 1
+
+    // A hairline rule and the underline style.
+    base = Test/Command/Begin(stream, count, UI/Cmd/Line)
+    // Line carries its end point in rect.w/rect.h: (340,400) -> (900,400).
+    Test/Command/Rect(stream, base, 340.0, 400.0, 900.0, 400.0)
+    Test/Command/Radius(stream, base, 0.0, 1.0)
+    Test/Command/Color(stream, base, 1.0, 1.0, 1.0, 0.18)
+    count = count + 1
+    let note: ptr<UInt8> = cast<ptr<UInt8>>("See the AethUI backend contract")
+    base = Test/Command/Begin(stream, count, UI/Cmd/Text)
+    Test/Command/Rect(stream, base, 340.0, 416.0, 520.0, 24.0)
+    Test/Command/Color(stream, base, 0.376, 0.804, 1.0, 1.0)
+    Test/Command/Text(stream, base, note, 31, cast<ptr<UInt8>>(""), 13.0,
+                      400 as UInt16, true, UI/Text/Align/Left)
+    count = count + 1
+
+    return count
+}
+
+func Test/Clock() : Double {
+    return Darwin/UI/Objc/Time/Now()
+}
+
+@entry
+func app/start() : Int32 {
+    let title: ptr<UInt8> = cast<ptr<UInt8>>("AethUI - macOS vibrancy test")
+    if !UI/Backend/create(title, 1200, 780, true) {
+        print("AethWindowTest: create failed")
+        return 1
+    }
+    var width: Float32 = 0.0
+    var height: Float32 = 0.0
+    UI/Backend/client/size(&width, &height)
+    if width < 100.0 || height < 100.0 {
+        UI/Backend/destroy()
+        return 2
+    }
+
+    var stream: [64 * 108]UInt8
+    let count: UInt32 = Test/Draw/Scene(&stream[0], width, height)
+    let clear: ptr<UI/Color> = nil
+
+    let start: Double = Test/Clock()
+    var frames: UInt32 = 0
+    var running: Bool = true
+    while running {
+        if !UI/Backend/begin(clear, true) {
+            break
+        }
+        UI/Backend/submit(&stream[0], count)
+        UI/Backend/end()
+
+        // Pump events for ~3 seconds, then quit.
+        var event: UI/Event
+        var drained: UInt32 = 0
+        while drained < 8 {
+            if !UI/Backend/poll(&event) {
+                break
+            }
+            if event\kind == UI/Event/Close {
+                running = false
+            }
+            if event\kind == UI/Event/Key/Down && event\key == UI/Key/Escape {
+                running = false
+            }
+            drained = drained + 1
+        }
+        UI/Backend/wait(16)
+        frames = frames + 1
+        if frames == 40 {
+            UI/Backend/capture(cast<ptr<UInt8>>("/tmp/ael-frame.png"))
+        }
+        let elapsed: Double = Test/Clock() - start
+        if elapsed > 3.5 {
+            running = false
+        }
+    }
+    UI/Backend/destroy()
+    print("AethWindowTest: ok")
+    return 0
+}

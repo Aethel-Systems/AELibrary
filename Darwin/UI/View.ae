@@ -1,0 +1,234 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Darwin/UI/View - the backend's bitmap surface.
+//
+// One CGBitmapContext holds the frame (BGRA8 premultiplied, device RGB,
+// `logical * scale` pixels).  `end()` turns it into a CGImage and hands that to
+// the content view's CALayer with resize gravity, so the layer stretches the
+// image to the view bounds while the transparency lets the NSVisualEffectView
+// underneath show the desktop blur through.
+//
+// The same bitmap is the source for `UI/Backend/capture`: it is wrapped in an
+// NSBitmapImageRep and written as a PNG, which makes the acceptance screenshots
+// reproducible without a second renderer.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend\Objc
+import CORE\UI\Backend\Cg
+import CORE\UI\Backend\Ct
+import CORE\UI\Backend\Window
+
+// NSBitmapImageFileTypePNG
+let Darwin/UI/View/Png/Type: UInt64 = 4
+
+@packed
+struct Darwin/UI/View/State {
+    created: Bool
+    context: ptr<UInt8>
+    image: ptr<UInt8>
+    width: Float32
+    height: Float32
+    scale: Double
+    pixel/width: UInt64
+    pixel/height: UInt64
+    frames: UInt64
+}
+
+var Darwin/UI/View/state: Darwin/UI/View/State
+
+func Darwin/UI/View/Context() : ptr<UInt8> {
+    return Darwin/UI/View/state\context
+}
+
+func Darwin/UI/View/Scale() : Double {
+    if Darwin/UI/View/state\scale <= 0.0 {
+        return 2.0
+    }
+    return Darwin/UI/View/state\scale
+}
+
+func Darwin/UI/View/Destroy/Surface() : Void {
+    if Darwin/UI/View/state\image != nil {
+        Darwin/UI/Cg/Release/Image(Darwin/UI/View/state\image)
+        Darwin/UI/View/state\image = nil
+    }
+    if Darwin/UI/View/state\context != nil {
+        Darwin/UI/Cg/Release/Context(Darwin/UI/View/state\context)
+        Darwin/UI/View/state\context = nil
+    }
+    Darwin/UI/View/state\created = false
+    Darwin/UI/View/state\width = 0.0
+    Darwin/UI/View/state\height = 0.0
+    Darwin/UI/View/state\pixel/width = 0
+    Darwin/UI/View/state\pixel/height = 0
+}
+
+// (Re)build the bitmap for a logical size at the current display scale.
+func Darwin/UI/View/Allocate(width: Float32, height: Float32, scale: Double) : Bool {
+    if width <= 0.0 || height <= 0.0 {
+        return false
+    }
+    var pixels/width: UInt64 = Darwin/UI/Objc/UInt/of((width as Double) * scale)
+    var pixels/height: UInt64 = Darwin/UI/Objc/UInt/of((height as Double) * scale)
+    if pixels/width < 1 {
+        pixels/width = 1
+    }
+    if pixels/height < 1 {
+        pixels/height = 1
+    }
+    let context: ptr<UInt8> = Darwin/UI/Cg/Create/Context(pixels/width, pixels/height)
+    if context == nil {
+        return false
+    }
+    Darwin/UI/View/Destroy/Surface()
+    Darwin/UI/View/state\context = context
+    Darwin/UI/View/state\width = width
+    Darwin/UI/View/state\height = height
+    Darwin/UI/View/state\scale = scale
+    Darwin/UI/View/state\pixel/width = pixels/width
+    Darwin/UI/View/state\pixel/height = pixels/height
+    Darwin/UI/View/state\created = true
+    return true
+}
+
+func Darwin/UI/View/Create(width: Float32, height: Float32, scale: Double) : Bool {
+    if !Darwin/UI/Cg/Start() {
+        return false
+    }
+    return Darwin/UI/View/Allocate(width, height, scale)
+}
+
+// Follow the window if it was zoomed/resized since the last frame.
+func Darwin/UI/View/Sync() : Bool {
+    Darwin/UI/Window/Sync()
+    var width: Float32 = 0.0
+    var height: Float32 = 0.0
+    Darwin/UI/Window/Client/Size(&width, &height)
+    if width <= 0.0 || height <= 0.0 {
+        return false
+    }
+    if Darwin/UI/View/state\created {
+        if width == Darwin/UI/View/state\width && height == Darwin/UI/View/state\height {
+            return true
+        }
+    }
+    let scale: Double = Darwin/UI/View/Scale()
+    return Darwin/UI/View/Allocate(width, height, scale)
+}
+
+// ---------------------------------------------------------------------------
+// Presentation
+// ---------------------------------------------------------------------------
+
+func Darwin/UI/View/Transaction/Begin() : Void {
+    let cls: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("CATransaction"))
+    if cls == nil {
+        return
+    }
+    let disable: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setDisableActions:"))
+    Darwin/UI/Objc/Send1(cls, disable, 1)
+    let begin: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("begin"))
+    Darwin/UI/Objc/Send0(cls, begin)
+}
+
+func Darwin/UI/View/Transaction/Commit() : Void {
+    let cls: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("CATransaction"))
+    if cls == nil {
+        return
+    }
+    let commit: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("commit"))
+    Darwin/UI/Objc/Send0(cls, commit)
+    let flush: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("flush"))
+    Darwin/UI/Objc/Send0(cls, flush)
+}
+
+// Publish the bitmap as the content layer's image.
+func Darwin/UI/View/Present() : Bool {
+    let context: ptr<UInt8> = Darwin/UI/View/state\context
+    if context == nil {
+        return false
+    }
+    let layer: ptr<UInt8> = Darwin/UI/Window/Layer()
+    if layer == nil {
+        return false
+    }
+    let image: ptr<UInt8> = Darwin/UI/Cg/Create/Image(context)
+    if image == nil {
+        return false
+    }
+    Darwin/UI/View/Transaction/Begin()
+    let contents: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setContents:"))
+    Darwin/UI/Objc/Send1(layer, contents, cast<UInt64>(image))
+    let gravity: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setContentsGravity:"))
+    let resize: ptr<UInt8> = Darwin/UI/Objc/String(cast<ptr<UInt8>>("resize"))
+    Darwin/UI/Objc/Send1(layer, gravity, cast<UInt64>(resize))
+    let contents/scale: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setContentsScale:"))
+    Darwin/UI/Objc/Send/D1(layer, contents/scale, Darwin/UI/View/Scale())
+    let opaque: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setOpaque:"))
+    Darwin/UI/Objc/Send1(layer, opaque, 0)
+    let background: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("setBackgroundColor:"))
+    Darwin/UI/Objc/Send1(layer, background, 0)
+    Darwin/UI/View/Transaction/Commit()
+    if Darwin/UI/View/state\image != nil && Darwin/UI/View/state\image != image {
+        Darwin/UI/Cg/Release/Image(Darwin/UI/View/state\image)
+    }
+    Darwin/UI/View/state\image = image
+    Darwin/UI/View/state\frames = Darwin/UI/View/state\frames + 1
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// PNG capture
+// ---------------------------------------------------------------------------
+
+// Write any bitmap context as a PNG.  The frame path and the offscreen probes
+// share it.
+func Darwin/UI/View/Capture/Context(context: ptr<UInt8>, path: ptr<UInt8>) : Bool {
+    if path == nil {
+        return false
+    }
+    if context == nil {
+        return false
+    }
+    let image: ptr<UInt8> = Darwin/UI/Cg/Create/Image(context)
+    if image == nil {
+        return false
+    }
+    // ImageIO writes the CGImage with its real pixel format; an NSBitmapImageRep
+    // round trip mis-reads the BGRA order of this surface.
+    let url/factory: ptr<UInt8> = Darwin/UI/Objc/Find(cast<ptr<UInt8>>("CFURLCreateFromFileSystemRepresentation"))
+    let destination/factory: ptr<UInt8> = Darwin/UI/Objc/Find(cast<ptr<UInt8>>("CGImageDestinationCreateWithURL"))
+    let add/image: ptr<UInt8> = Darwin/UI/Objc/Find(cast<ptr<UInt8>>("CGImageDestinationAddImage"))
+    let finalize: ptr<UInt8> = Darwin/UI/Objc/Find(cast<ptr<UInt8>>("CGImageDestinationFinalize"))
+    if url/factory == nil || destination/factory == nil || add/image == nil ||
+       finalize == nil {
+        Darwin/UI/Cg/Release/Image(image)
+        return false
+    }
+    let length: UInt64 = Darwin/UI/Objc/Text/Length(path)
+    let url: ptr<UInt8> = cast<ptr<UInt8>>(darwin/call(url/factory, 0, path, length, 0))
+    let type: ptr<UInt8> = Darwin/UI/Ct/Text/String(cast<ptr<UInt8>>("public.png"))
+    if url == nil || type == nil {
+        if url != nil {
+            Darwin/UI/Ct/Release(url)
+        }
+        Darwin/UI/Cg/Release/Image(image)
+        return false
+    }
+    let destination: ptr<UInt8> = cast<ptr<UInt8>>(darwin/call(destination/factory, url,
+                                                               type, 1, nil))
+    var saved: Bool = false
+    if destination != nil {
+        darwin/call(add/image, destination, image, nil)
+        saved = cast<UInt64>(darwin/call(finalize, destination)) != 0
+        Darwin/UI/Ct/Release(destination)
+    }
+    Darwin/UI/Ct/Release(type)
+    Darwin/UI/Ct/Release(url)
+    Darwin/UI/Cg/Release/Image(image)
+    return saved
+}
+
+func Darwin/UI/View/Capture(path: ptr<UInt8>) : Bool {
+    return Darwin/UI/View/Capture/Context(Darwin/UI/View/state\context, path)
+}
