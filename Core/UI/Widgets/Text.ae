@@ -1,0 +1,65 @@
+// AELibrary/Core/UI/Widgets/Text - text and rich-text nodes.
+
+import CORE\String
+import CORE\UI\Types
+import CORE\UI\Node
+import CORE\UI\Theme
+
+func UI/Widgets/Text/add(tree: ptr<UI/Tree>, parent: Int32, text: ptr<UInt8>, preset: UInt32) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/Text)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    let length: UInt32 = Str/Len(text) as UInt32
+    UI/Node/set/text(n, text, length)
+    UI/Theme/style(preset, &n\style)
+    UI/Node/measure/text(n)
+    return index
+}
+
+func UI/Widgets/Text/add/measured(tree: ptr<UI/Tree>, parent: Int32, text: ptr<UInt8>,
+                                 w: Float32, h: Float32) : Int32 {
+    let index: Int32 = UI/Widgets/Text/add(tree, parent, text, UI/Theme/Text/Body)
+    if index != UI/Node/None {
+        UI/Node/set/measured(&tree\nodes[index], w, h)
+    }
+    return index
+}
+
+func UI/Widgets/Text/set(tree: ptr<UI/Tree>, index: Int32, text: ptr<UInt8>) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Node/set/text(n, text, Str/Len(text) as UInt32)
+    UI/Node/measure/text(n)
+    return true
+}
+
+func UI/Widgets/Text/preset(tree: ptr<UI/Tree>, index: Int32, preset: UInt32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Theme/style(preset, &n\style)
+    UI/Node/measure/text(n)
+    return true
+}
+
+func UI/Widgets/Text/align(tree: ptr<UI/Tree>, index: Int32, align: UInt8) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    tree\nodes[index]\style\align = align
+    return true
+}
+
+func UI/Widgets/Text/color(tree: ptr<UI/Tree>, index: Int32, r: Float32, g: Float32,
+                           b: Float32, a: Float32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Node/set/foreground(&tree\nodes[index], r, g, b, a)
+    return true
+}

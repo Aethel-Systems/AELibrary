@@ -1,0 +1,251 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/UI/DXGI - the composition swap chain for the AethUI window.
+//
+// Path: ID3D11Device -> IDXGIDevice -> IDXGIAdapter -> IDXGIFactory2 ->
+// CreateSwapChainForComposition (flip-sequential, 2 buffers, premultiplied
+// B8G8R8A8) -> IDXGISwapChain1.  The swap chain is handed to DirectComposition
+// as visual content, so the parts of the frame the renderer leaves transparent
+// show the DWM backdrop (Mica/Acrylic) underneath.
+//
+// This replaces the IDCompositionSurface path: a composition surface deadlocks
+// on the first D2D internal flush inside an open surface update (see
+// Backend.ae).  A composition swap chain has no such update window - D2D draws
+// into the back buffer and Present/Commit publish it.
+//
+// Vtable slots are the SDK declaration order, counted from 0 (IUnknown's
+// QueryInterface is 0).  Everything below was read off MinGW's dxgi1_2.h and
+// dxgi.h, not guessed:
+//
+//   IDXGIDevice::GetAdapter ........................ 7
+//   IDXGIAdapter::GetParent (IDXGIObject) .......... 6
+//   IDXGIFactory2::CreateSwapChainForComposition ... 24
+//   IDXGISwapChain::Present ........................ 8
+//   IDXGISwapChain::GetBuffer ...................... 9
+//   IDXGISwapChain::ResizeBuffers .................. 13
+//
+// Every call goes through Win32/Com's `win/call` bridges (integer arguments in
+// rcx/rdx/r8/r9, then the stack), and the raw HRESULT is kept so the backend can
+// report exactly which step failed instead of failing closed silently.
+// -----------------------------------------------------------------------------
+
+import CORE\Win32\Com
+import CORE\UI\Backend\Abi
+
+use "../ABI/dxgi.aecb"
+
+let AethUI/DXGI/Format/B8G8R8A8/Unorm: UInt32 = 87
+let AethUI/DXGI/Usage/Render/Target: UInt32 = 0x20
+let AethUI/DXGI/Scaling/Stretch: UInt32 = 0
+let AethUI/DXGI/Scaling/None: UInt32 = 1
+let AethUI/DXGI/Scaling/Aspect/Ratio: UInt32 = 2
+let AethUI/DXGI/Swap/Effect/Flip/Sequential: UInt32 = 3
+let AethUI/DXGI/Alpha/Premultiplied: UInt32 = 1
+let AethUI/DXGI/Alpha/Ignore: UInt32 = 3
+
+// IDXGIObject / IDXGIDevice / IDXGIFactory2 / IDXGISwapChain slots.
+let AethUI/DXGI/SLOT/Get/Adapter: UInt32 = 7
+let AethUI/DXGI/SLOT/Get/Parent: UInt32 = 6
+// IDXGIFactory2: IUnknown 0..2, IDXGIObject 3..6, IDXGIFactory 7..11,
+// IDXGIFactory1 12..13, then IsWindowedStereoEnabled 14,
+// CreateSwapChainForHwnd 15, CreateSwapChainForCoreWindow 16,
+// GetSharedResourceAdapterLuid 17, RegisterStereoStatusWindow 18,
+// RegisterStereoStatusEvent 19, UnregisterStereoStatus 20,
+// RegisterOcclusionStatusWindow 21, RegisterOcclusionStatusEvent 22,
+// UnregisterOcclusionStatus 23, CreateSwapChainForComposition 24.
+let AethUI/DXGI/SLOT/Create/Swap/For/Composition: UInt32 = 24
+let AethUI/DXGI/Slot/Present: UInt32 = 8
+let AethUI/DXGI/Slot/Get/Buffer: UInt32 = 9
+let AethUI/DXGI/Slot/Resize/Buffers: UInt32 = 13
+
+// DXGI_SWAP_CHAIN_DESC1, 48 bytes: 12 consecutive 4-byte fields, no padding.
+@packed
+struct AethUI/DXGI/SwapDesc {
+    width: UInt32
+    height: UInt32
+    format: UInt32
+    stereo: UInt32
+    sample/count: UInt32
+    sample/quality: UInt32
+    usage: UInt32
+    buffer/count: UInt32
+    scaling: UInt32
+    effect: UInt32
+    alpha: UInt32
+    flags: UInt32
+}
+
+// --- GUIDs ------------------------------------------------------------------
+
+func AethUI/DXGI/iid/dxgi/device(guid: ptr<Win32/Com/Guid>) : Bool {
+    if guid == nil {
+        return false
+    }
+    Win32/Com/guid/init(guid, 0x54EC77FA, 0x1377, 0x44E6,
+                        0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C)
+    return true
+}
+
+func AethUI/DXGI/iid/dxgi/factory/2(guid: ptr<Win32/Com/Guid>) : Bool {
+    if guid == nil {
+        return false
+    }
+    Win32/Com/guid/init(guid, 0x50C83A1C, 0xE072, 0x4C48,
+                        0x87, 0xB0, 0x36, 0x30, 0xFA, 0x36, 0xA6, 0xD0)
+    return true
+}
+
+func AethUI/DXGI/iid/dxgi/surface(guid: ptr<Win32/Com/Guid>) : Bool {
+    if guid == nil {
+        return false
+    }
+    Win32/Com/guid/init(guid, 0xCAFCB56C, 0x6AC3, 0x4889,
+                        0xBF, 0x47, 0x9E, 0x23, 0xBB, 0xD2, 0x60, 0xEC)
+    return true
+}
+
+func AethUI/DXGI/iid/dxgi/swap/chain/1(guid: ptr<Win32/Com/Guid>) : Bool {
+    if guid == nil {
+        return false
+    }
+    Win32/Com/guid/init(guid, 0x790A45F7, 0x0D42, 0x4876,
+                        0x98, 0x3A, 0x0A, 0x55, 0xCF, 0xE6, 0xF4, 0xAA)
+    return true
+}
+
+// --- pipeline ---------------------------------------------------------------
+
+func AethUI/DXGI/desc/init(desc: ptr<AethUI/DXGI/SwapDesc>, width: UInt32,
+                           height: UInt32, scaling: UInt32) : Void {
+    desc\width = width
+    desc\height = height
+    desc\format = AethUI/DXGI/Format/B8G8R8A8/Unorm
+    desc\stereo = 0
+    desc\sample/count = 1
+    desc\sample/quality = 0
+    desc\usage = AethUI/DXGI/Usage/Render/Target
+    desc\buffer/count = 2
+    desc\scaling = scaling
+    desc\effect = AethUI/DXGI/Swap/Effect/Flip/Sequential
+    desc\alpha = AethUI/DXGI/Alpha/Premultiplied
+    desc\flags = 0
+}
+
+// ID3D11Device -> IDXGIDevice.
+func AethUI/DXGI/device/of(device: UInt64, out: ptr<UInt64>) : Bool {
+    if out == nil {
+        return false
+    }
+    out[0] = 0
+    var iid: Win32/Com/Guid
+    if !AethUI/DXGI/iid/dxgi/device(&iid) {
+        return false
+    }
+    return Win32/Com/query/interface(device, &iid, out) == 0 && out[0] != 0
+}
+
+// IDXGIDevice -> IDXGIAdapter.
+func AethUI/DXGI/adapter/of(dxgi/device: UInt64, out: ptr<UInt64>) : Bool {
+    if out == nil {
+        return false
+    }
+    out[0] = 0
+    let status: UInt64 = Win32/Com/call1(dxgi/device, AethUI/DXGI/SLOT/Get/Adapter,
+                                         cast<UInt64>(out))
+    return AethUI/Abi/hresult/ok(status) && out[0] != 0
+}
+
+// IDXGIAdapter -> IDXGIFactory2.  The factory must come from the *same* adapter
+// that backs the D3D device, otherwise CreateSwapChainForComposition rejects the
+// device with DXGI_ERROR_INVALID_CALL.
+func AethUI/DXGI/factory/of(adapter: UInt64, out: ptr<UInt64>) : Bool {
+    if out == nil {
+        return false
+    }
+    out[0] = 0
+    var iid: Win32/Com/Guid
+    if !AethUI/DXGI/iid/dxgi/factory/2(&iid) {
+        return false
+    }
+    let status: UInt64 = Win32/Com/call2(adapter, AethUI/DXGI/SLOT/Get/Parent,
+                                         cast<UInt64>(&iid), cast<UInt64>(out))
+    return AethUI/Abi/hresult/ok(status) && out[0] != 0
+}
+
+// CreateSwapChainForComposition(pDevice, pDesc, pRestrictToOutput, ppSwapChain).
+// Returns the raw HRESULT so the caller can print exactly what DXGI rejected;
+// `out` is only non-zero on success.
+func AethUI/DXGI/swap/create/status(factory: UInt64, dxgi/device: UInt64, width: UInt32,
+                                    height: UInt32, scaling: UInt32,
+                                    out: ptr<UInt64>) : UInt64 {
+    if factory == 0 || dxgi/device == 0 || out == nil || width == 0 || height == 0 {
+        return AethUI/Abi/hresult/code(0x80070057)
+    }
+    out[0] = 0
+    var iid: Win32/Com/Guid
+    if !AethUI/DXGI/iid/dxgi/swap/chain/1(&iid) {
+        return AethUI/Abi/hresult/code(0x80070057)
+    }
+    var desc: AethUI/DXGI/SwapDesc
+    AethUI/DXGI/desc/init(&desc, width, height, scaling)
+    return Win32/Com/call4(factory, AethUI/DXGI/SLOT/Create/Swap/For/Composition,
+                           dxgi/device, cast<UInt64>(&desc), 0, cast<UInt64>(out))
+}
+
+// STRETCH is the documented scaling mode for a composition swap chain.
+func AethUI/DXGI/swap/create(factory: UInt64, dxgi/device: UInt64, width: UInt32,
+                             height: UInt32, out: ptr<UInt64>) : Bool {
+    let status: UInt64 = AethUI/DXGI/swap/create/status(factory, dxgi/device, width,
+                                                        height, AethUI/DXGI/Scaling/Stretch,
+                                                        out)
+    return AethUI/Abi/hresult/ok(status) && out[0] != 0
+}
+
+// GetBuffer(index, IID_IDXGISurface, out).
+func AethUI/DXGI/swap/buffer/status(swap: UInt64, index: UInt32, out: ptr<UInt64>) : UInt64 {
+    if swap == 0 || out == nil {
+        return AethUI/Abi/hresult/code(0x80070057)
+    }
+    out[0] = 0
+    var iid: Win32/Com/Guid
+    if !AethUI/DXGI/iid/dxgi/surface(&iid) {
+        return AethUI/Abi/hresult/code(0x80070057)
+    }
+    return Win32/Com/call3(swap, AethUI/DXGI/Slot/Get/Buffer, index as UInt64,
+                           cast<UInt64>(&iid), cast<UInt64>(out))
+}
+
+func AethUI/DXGI/swap/buffer(swap: UInt64, index: UInt32, out: ptr<UInt64>) : Bool {
+    let status: UInt64 = AethUI/DXGI/swap/buffer/status(swap, index, out)
+    return AethUI/Abi/hresult/ok(status) && out[0] != 0
+}
+
+// Present(SyncInterval, Flags).  Interval 1 = wait for the next vblank.
+func AethUI/DXGI/swap/present/status(swap: UInt64, interval: UInt32) : UInt64 {
+    if swap == 0 {
+        return AethUI/Abi/hresult/code(0x80070057)
+    }
+    return Win32/Com/call2(swap, AethUI/DXGI/Slot/Present, interval as UInt64, 0)
+}
+
+func AethUI/DXGI/swap/present(swap: UInt64, interval: UInt32) : Bool {
+    return AethUI/Abi/hresult/ok(AethUI/DXGI/swap/present/status(swap, interval))
+}
+
+// ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags).  Every
+// reference to a back buffer the renderer holds (the D2D target bitmap) must be
+// released before this is called.
+func AethUI/DXGI/swap/resize/status(swap: UInt64, width: UInt32, height: UInt32) : UInt64 {
+    if swap == 0 || width == 0 || height == 0 {
+        return AethUI/Abi/hresult/code(0x80070057)
+    }
+    return Win32/Com/call5(swap, AethUI/DXGI/Slot/Resize/Buffers,
+                           2,
+                           width as UInt64,
+                           height as UInt64,
+                           AethUI/DXGI/Format/B8G8R8A8/Unorm as UInt64,
+                           0)
+}
+
+func AethUI/DXGI/swap/resize(swap: UInt64, width: UInt32, height: UInt32) : Bool {
+    return AethUI/Abi/hresult/ok(AethUI/DXGI/swap/resize/status(swap, width, height))
+}

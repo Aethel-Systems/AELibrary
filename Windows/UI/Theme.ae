@@ -1,0 +1,132 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/UI/Theme - what Windows says about the current look.
+//
+// Two facts only, both read from the OS rather than guessed:
+//
+//   dark    HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize
+//           \AppsUseLightTheme (DWORD; 0 means the app theme is dark);
+//   accent  DwmGetColorizationColor (0xAARRGGBB, the shell accent the user
+//           picked), reported as UI/Color floats.
+//
+// UI/Backend/create passes `dark` as a *preference*: true pins the dark theme,
+// false follows the OS.  WM_SETTINGCHANGE re-reads through refresh().
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\Win32\Dwm
+import CORE\Win32\Registry
+import CORE\UI\Backend\Abi
+
+// String literals are only constants inside a function body, so the key paths
+// are small accessors rather than top-level `let`s.
+func AethUI/Theme/personalize/key() : ptr<UInt8> {
+    return cast<ptr<UInt8>>("Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+}
+
+func AethUI/Theme/apps/light/value() : ptr<UInt8> {
+    return cast<ptr<UInt8>>("AppsUseLightTheme")
+}
+
+// True when the OS app theme is light.  A missing key is treated as light: the
+// conservative default for an app that has not seen the setting yet.
+func AethUI/Theme/system/light() : Bool {
+    var key: UInt64 = 0
+    if !Win32/Registry/open(Win32/Registry/Key/Current/User,
+                            AethUI/Theme/personalize/key(),
+                            Win32/Registry/Access/Query/Value,
+                            &key) {
+        return true
+    }
+    var value: UInt32 = 1
+    let loaded: Bool = Win32/Registry/get/dword(key, AethUI/Theme/apps/light/value(), &value)
+    Win32/Registry/close(key)
+    if !loaded {
+        return true
+    }
+    return value != 0
+}
+
+func AethUI/Theme/system/dark() : Bool {
+    return !AethUI/Theme/system/light()
+}
+
+// Recompute the effective theme from the pinned preference and the OS.
+func AethUI/Theme/refresh() : Bool {
+    var next: Bool = false
+    if AethUI/Abi/Session/Forced {
+        next = true
+    } else {
+        next = AethUI/Theme/system/dark()
+    }
+    let changed: Bool = next != AethUI/Abi/Session/Dark
+    AethUI/Abi/Session/Dark = next
+    return changed
+}
+
+// Accent colour as UI/Color.  Returns false only when the DWM call itself
+// fails; a plausible shell blue is still written so Core never sees black.
+func AethUI/Theme/accent(out: ptr<UI/Color>) : Bool {
+    if out == nil {
+        return false
+    }
+    var packed: UInt32 = 0
+    var opaque: Int32 = 0
+    if !Win32/Dwm/colorization(&packed, &opaque) {
+        UI/Color/rgba(out, 0.0, 0.4706, 0.8314, 1.0)
+        return false
+    }
+    let red: UInt32 = (packed >> 16) & 0xFF
+    let green: UInt32 = (packed >> 8) & 0xFF
+    let blue: UInt32 = packed & 0xFF
+    let rf: Float32 = red as Float32
+    let gf: Float32 = green as Float32
+    let bf: Float32 = blue as Float32
+    UI/Color/rgba(out, rf ÷ 255.0, gf ÷ 255.0, bf ÷ 255.0, 1.0)
+    return true
+}
+
+// Window border colour as a Win32 COLORREF (0x00BBGGRR).
+func AethUI/Theme/border/colorref() : UInt32 {
+    if AethUI/Abi/Session/Dark {
+        return 0x00403A38
+    }
+    return 0x00D6D0CE
+}
+
+func AethUI/Theme/caption/colorref() : UInt32 {
+    if AethUI/Abi/Session/Dark {
+        return 0x00202020
+    }
+    return 0x00F3F3F3
+}
+
+func AethUI/Theme/text/colorref() : UInt32 {
+    if AethUI/Abi/Session/Dark {
+        return 0x00FFFFFF
+    }
+    return 0x00000000
+}
+
+// Background clear colour used by begin() as a last resort.
+func AethUI/Theme/background(out: ptr<UI/Color>) : Void {
+    if out == nil {
+        return
+    }
+    if AethUI/Abi/Session/Dark {
+        UI/Color/rgba(out, 0.0784, 0.0784, 0.0863, 1.0)
+        return
+    }
+    UI/Color/rgba(out, 0.9529, 0.9529, 0.9608, 1.0)
+}
+
+// Text colour used by the self-drawn title bar.
+func AethUI/Theme/titlebar/text(out: ptr<UI/Color>) : Void {
+    if out == nil {
+        return
+    }
+    if AethUI/Abi/Session/Dark {
+        UI/Color/rgba(out, 0.9608, 0.9608, 0.9608, 1.0)
+        return
+    }
+    UI/Color/rgba(out, 0.1059, 0.1059, 0.1059, 1.0)
+}

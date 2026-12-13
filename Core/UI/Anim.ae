@@ -1,0 +1,103 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/Anim - tiny easing and spring helpers.
+//
+// No clocks and no global state: the host supplies dt and owns UI/Anim values.
+// -----------------------------------------------------------------------------
+
+@packed
+struct UI/Anim {
+    current: Float32
+    target: Float32
+    velocity: Float32
+    pad: UInt32
+}
+
+func UI/Anim/init(anim: ptr<UI/Anim>, current: Float32, target: Float32) : Void {
+    anim\current = current
+    anim\target = target
+    anim\velocity = 0.0
+    anim\pad = 0
+}
+
+func UI/Anim/lerp(a: Float32, b: Float32, t: Float32) : Float32 {
+    return a + (b - a) * t
+}
+
+func UI/Anim/floored(value: Float32) : Float32 {
+    if value < 0.0 {
+        return 0.0
+    }
+    return value
+}
+
+func UI/Anim/capped(value: Float32) : Float32 {
+    if value > 1.0 {
+        return 1.0
+    }
+    return value
+}
+
+func UI/Anim/ease/out/cubic(t: Float32) : Float32 {
+    let u: Float32 = 1.0 - UI/Anim/capped(UI/Anim/floored(t))
+    return 1.0 - u * u * u
+}
+
+func UI/Anim/ease/in/out(t: Float32) : Float32 {
+    let x: Float32 = UI/Anim/capped(UI/Anim/floored(t))
+    return x * x * (3.0 - 2.0 * x)
+}
+
+func UI/Anim/ease/in/cubic(t: Float32) : Float32 {
+    let x: Float32 = UI/Anim/capped(UI/Anim/floored(t))
+    return x * x * x
+}
+
+// Critically damped spring step.  Returns the new position; the optional
+// velocity pointer receives the new velocity for frame-to-frame integration.
+func UI/Anim/spring/step(target: Float32, current: Float32, velocity: Float32,
+                         dt: Float32, out/velocity: ptr<Float32>) : Float32 {
+    var step: Float32 = dt
+    if step < 0.0 {
+        step = 0.0
+    }
+    if step > 0.1 {
+        step = 0.1
+    }
+    let stiffness: Float32 = 180.0
+    let damping: Float32 = 26.0
+    var v: Float32 = velocity
+    let accel: Float32 = (target - current) * stiffness - v * damping
+    v = v + accel * step
+    var next: Float32 = current + v * step
+    if (next - target) * (next - target) < 0.0001 && v * v < 0.0001 {
+        next = target
+        v = 0.0
+    }
+    if out/velocity != nil {
+        out/velocity[0] = v
+    }
+    return next
+}
+
+// Four-argument form: the caller does not keep velocity across frames.
+func UI/Anim/spring(target: Float32, current: Float32, velocity: Float32, dt: Float32) : Float32 {
+    var v: Float32 = velocity
+    return UI/Anim/spring/step(target, current, velocity, dt, &v)
+}
+
+func UI/Anim/advance(anim: ptr<UI/Anim>, dt: Float32) : Float32 {
+    if anim == nil {
+        return 0.0
+    }
+    let next: Float32 = UI/Anim/spring/step(anim\target, anim\current, anim\velocity, dt, &anim\velocity)
+    anim\current = next
+    return next
+}
+
+func UI/Anim/at/target(anim: ptr<UI/Anim>) : Bool {
+    if anim == nil {
+        return true
+    }
+    let d: Float32 = anim\target - anim\current
+    return d * d < 0.0001 && anim\velocity * anim\velocity < 0.0001
+}

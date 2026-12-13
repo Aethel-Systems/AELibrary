@@ -1,0 +1,37 @@
+// AELibrary/Core/UI/Widgets/Canvas - custom command insertion point.
+//
+// Paint emits a Canvas marker (UI/Cmd/Image with the Canvas flag) at this node;
+// the host appends its own UI/Command records with UI/Paint/push after build, or
+// builds a segment list itself around marker positions.
+
+import CORE\UI\Types
+import CORE\UI\Node
+
+let UI/Widgets/Canvas/Flag/Marker: UInt32 = 0x8000
+
+func UI/Widgets/Canvas/add(tree: ptr<UI/Tree>, parent: Int32, w: Float32, h: Float32) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/Canvas)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Node/set/measured(n, w, h)
+    UI/Node/set/background(n, 0.0, 0.0, 0.0, 0.0)
+    return index
+}
+
+func UI/Widgets/Canvas/set/size(tree: ptr<UI/Tree>, index: Int32, w: Float32, h: Float32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Node/set/measured(&tree\nodes[index], w, h)
+    return true
+}
+
+func UI/Widgets/Canvas/add/marker(tree: ptr<UI/Tree>, parent: Int32, w: Float32, h: Float32, id: UInt32) : Int32 {
+    let index: Int32 = UI/Widgets/Canvas/add(tree, parent, w, h)
+    if index != UI/Node/None {
+        tree\nodes[index]\id = id
+    }
+    return index
+}

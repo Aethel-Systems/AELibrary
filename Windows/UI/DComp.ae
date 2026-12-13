@@ -1,0 +1,145 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/UI/DComp - DirectComposition glue.
+//
+// The composition tree is the minimum that shows a swap chain on a window that
+// has no redirection surface:
+//
+//   device->CreateTargetForHwnd(hwnd, topmost=TRUE, &target)
+//   device->CreateVisual(&visual)
+//   visual->SetContent(swap chain)
+//   target->SetRoot(visual)
+//   device->Commit()
+//
+// Commit() is what actually publishes the frame to the DWM, so the renderer
+// calls it once per present.
+//
+// The device is the v1 IDCompositionDevice created from the *IDXGIDevice*: that
+// is the documented way to put a DXGI composition swap chain on a visual.  No
+// IDCompositionSurface is involved anywhere - an open surface update deadlocks
+// the moment D2D flushes internally, which is what the swap chain removes.
+//
+// Vtable slots (0-based, IUnknown QueryInterface = 0), from MinGW dcomp.h:
+//   IDCompositionDevice::Commit ......................... 3
+//   IDCompositionDevice::CreateTargetForHwnd ............ 6
+//   IDCompositionDevice::CreateVisual ................... 7
+//   IDCompositionTarget::SetRoot ........................ 3
+//   IDCompositionVisual::SetContent ..................... 15
+// -----------------------------------------------------------------------------
+
+import CORE\Win32\Com
+import CORE\UI\Backend\Abi
+
+use "../ABI/dcomp.aecb"
+
+let AethUI/DComp/Slot/Commit: UInt32 = 3
+let AethUI/DComp/Slot/Create/Target: UInt32 = 6
+let AethUI/DComp/Slot/Create/Visual: UInt32 = 7
+let AethUI/DComp/Target/Slot/Set/Root: UInt32 = 3
+let AethUI/DComp/Visual/Slot/Set/Content: UInt32 = 15
+
+@link(dll: "dcomp", symbol: "DCompositionCreateDevice")
+extern func AethUI/DComp/CreateDevice(dxgi/device: UInt64, iid: ptr<Win32/Com/Guid>,
+                                      device: ptr<UInt64>) : Int32
+
+// The 2/3 variants take a *rendering device* (an ID2D1Device) instead of an
+// IDXGIDevice.  Only those can hand out an ID2D1DeviceContext from
+// IDCompositionSurface::BeginDraw; a v1 device answers E_INVALIDARG.
+@link(dll: "dcomp", symbol: "DCompositionCreateDevice2")
+extern func AethUI/DComp/CreateDevice2(rendering/device: UInt64,
+                                       iid: ptr<Win32/Com/Guid>,
+                                       device: ptr<UInt64>) : Int32
+
+@link(dll: "dcomp", symbol: "DCompositionCreateDevice3")
+extern func AethUI/DComp/CreateDevice3(rendering/device: UInt64,
+                                       iid: ptr<Win32/Com/Guid>,
+                                       device: ptr<UInt64>) : Int32
+
+func AethUI/DComp/iid/device(guid: ptr<Win32/Com/Guid>) : Bool {
+    if guid == nil {
+        return false
+    }
+    Win32/Com/guid/init(guid, 0xC37EA93A, 0xE7AA, 0x450D,
+                        0xB1, 0x6F, 0x97, 0x46, 0xCB, 0x04, 0x07, 0xF3)
+    return true
+}
+
+func AethUI/DComp/create(dxgi/device: UInt64, out: ptr<UInt64>) : Bool {
+    if dxgi/device == 0 || out == nil {
+        return false
+    }
+    out[0] = 0
+    var iid: Win32/Com/Guid
+    if !AethUI/DComp/iid/device(&iid) {
+        return false
+    }
+    return AethUI/DComp/CreateDevice(dxgi/device, &iid, out) == 0 && out[0] != 0
+}
+
+// Preferred form: the compositor is built from the D2D device, so its surfaces
+// can be drawn with an ID2D1DeviceContext directly.
+func AethUI/DComp/create/rendering(rendering/device: UInt64, out: ptr<UInt64>) : Bool {
+    if rendering/device == 0 || out == nil {
+        return false
+    }
+    out[0] = 0
+    var iid: Win32/Com/Guid
+    if !AethUI/DComp/iid/device(&iid) {
+        return false
+    }
+    if AethUI/DComp/CreateDevice3(rendering/device, &iid, out) == 0 && out[0] != 0 {
+        return true
+    }
+    out[0] = 0
+    if AethUI/DComp/CreateDevice2(rendering/device, &iid, out) == 0 && out[0] != 0 {
+        return true
+    }
+    out[0] = 0
+    return false
+}
+
+func AethUI/DComp/commit(device: UInt64) : Bool {
+    if device == 0 {
+        return false
+    }
+    let status: UInt64 = Win32/Com/call0(device, AethUI/DComp/Slot/Commit)
+    return AethUI/Abi/hresult/ok(status)
+}
+
+func AethUI/DComp/target(device: UInt64, hwnd: UInt64, out: ptr<UInt64>) : Bool {
+    if device == 0 || hwnd == 0 || out == nil {
+        return false
+    }
+    out[0] = 0
+    // CreateTargetForHwnd(hwnd, BOOL topmost, target**): three arguments.
+    let status: UInt64 = Win32/Com/call3(device, AethUI/DComp/Slot/Create/Target,
+                                         hwnd, 1, cast<UInt64>(out))
+    return AethUI/Abi/hresult/ok(status) && out[0] != 0
+}
+
+func AethUI/DComp/visual(device: UInt64, out: ptr<UInt64>) : Bool {
+    if device == 0 || out == nil {
+        return false
+    }
+    out[0] = 0
+    let status: UInt64 = Win32/Com/call1(device, AethUI/DComp/Slot/Create/Visual,
+                                         cast<UInt64>(out))
+    return AethUI/Abi/hresult/ok(status) && out[0] != 0
+}
+
+func AethUI/DComp/visual/content(visual: UInt64, content: UInt64) : Bool {
+    if visual == 0 {
+        return false
+    }
+    let status: UInt64 = Win32/Com/call1(visual, AethUI/DComp/Visual/Slot/Set/Content,
+                                         content)
+    return AethUI/Abi/hresult/ok(status)
+}
+
+func AethUI/DComp/target/root(target: UInt64, visual: UInt64) : Bool {
+    if target == 0 {
+        return false
+    }
+    let status: UInt64 = Win32/Com/call1(target, AethUI/DComp/Target/Slot/Set/Root,
+                                         visual)
+    return AethUI/Abi/hresult/ok(status)
+}

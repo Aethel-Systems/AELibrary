@@ -1,0 +1,44 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/Backend/Interface - the AethUI backend contract.
+//
+// There is deliberately no ABI here: the platform backend is selected by
+// Library.aecf under [Target/Windows] / [Target/Darwin] and provides the
+// functions below with these exact names and signatures.  Core calls them
+// through `import CORE\UI\Backend`; no function pointer ever crosses the
+// boundary.
+//
+// Required backend surface (logical pixels, Float32 geometry):
+//
+//   UI/Backend/create(title: ptr<UInt8>, width: Int32, height: Int32, dark: Bool) : Bool
+//   UI/Backend/destroy() : Void
+//   UI/Backend/poll(event: ptr<UI/Event>) : Bool
+//   UI/Backend/wait(millis: UInt32) : Void
+//   UI/Backend/scale() : Float32
+//   UI/Backend/dark() : Bool
+//   UI/Backend/accent(out: ptr<UI/Color>) : Bool
+//   UI/Backend/client/size(w: ptr<Float32>, h: ptr<Float32>) : Void
+//   UI/Backend/set/title(title: ptr<UInt8>) : Void
+//   UI/Backend/set/cursor(kind: UInt32) : Void
+//   UI/Backend/begin(clear: ptr<UI/Color>, translucent: Bool) : Bool
+//   UI/Backend/submit(commands: ptr<UI/Command>, count: UInt32) : Bool
+//   UI/Backend/end() : Bool
+//   UI/Backend/measure(text: ptr<UInt8>, length: UInt32, style: ptr<UI/TextStyle>,
+//                      width: ptr<Float32>, height: ptr<Float32>) : Bool
+//   UI/Backend/set/ime(active: Bool, caret: ptr<UI/Rect>) : Void
+//   UI/Backend/request/redraw() : Void
+//   UI/Backend/capture(path: ptr<UInt8>) : Bool   // offscreen/screenshot probe
+//
+// submit() must honour the command stream in order: Clear, Fill, Round,
+// Stroke, Line, Shadow, Gradient, Text, Clip/Push|Pop, Transform/Push|Pop,
+// Image, Border, Blur.  Text commands carry UTF-8 bytes and a UI/TextStyle.
+// The backend owns text shaping, DPI scaling and window chrome (self-drawn
+// title bar); Core draws the content below `UI/Theme/titlebar`.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+
+let UI/Backend/Cap/Mica: UInt32 = 1
+let UI/Backend/Cap/Acrylic: UInt32 = 2
+let UI/Backend/Cap/Vibrancy: UInt32 = 4
+let UI/Backend/Cap/Ime: UInt32 = 8
+let UI/Backend/Cap/Dark: UInt32 = 16

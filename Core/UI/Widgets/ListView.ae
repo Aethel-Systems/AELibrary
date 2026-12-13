@@ -1,0 +1,83 @@
+// AELibrary/Core/UI/Widgets/ListView - virtual-ready list rows on a scroll view.
+
+import CORE\String
+import CORE\UI\Types
+import CORE\UI\Node
+import CORE\UI\Theme
+import CORE\UI\Event
+import CORE\UI\Widgets\Text
+import CORE\UI\Widgets\Scroll
+
+let UI/Widgets/ListView/Row/Height: Float32 = 36.0
+
+func UI/Widgets/ListView/add(tree: ptr<UI/Tree>, parent: Int32) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/ListView)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Node/set/measured(n, 280.0, 240.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    n\grow = 1.0
+    n\padding\right = 8.0
+    n\direction = UI/Node/Dir/Column
+    return index
+}
+
+func UI/Widgets/ListView/add/item(tree: ptr<UI/Tree>, list: Int32, label: ptr<UInt8>) : Int32 {
+    if !UI/Node/valid(tree, list) {
+        return UI/Node/None
+    }
+    let index: Int32 = UI/Tree/add(tree, list, UI/Node/Kind/Text)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    let length: UInt32 = Str/Len(label) as UInt32
+    UI/Node/set/text(n, label, length)
+    UI/Theme/style(UI/Theme/Text/Body, &n\style)
+    UI/Node/set/measured(n, 0.0, UI/Widgets/ListView/Row/Height)
+    UI/Node/set/pad(n, 12.0, 8.0, 12.0, 8.0)
+    UI/Node/set/align(n, UI/Node/Align/Stretch)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    return index
+}
+
+func UI/Widgets/ListView/add/avatar/item(tree: ptr<UI/Tree>, list: Int32, label: ptr<UInt8>) : Int32 {
+    let row: Int32 = UI/Tree/add(tree, list, UI/Node/Kind/Row)
+    if row == UI/Node/None {
+        return row
+    }
+    UI/Node/set/measured(&tree\nodes[row], 0.0, 56.0)
+    UI/Node/set/gap(&tree\nodes[row], 12.0)
+    UI/Node/set/align(&tree\nodes[row], UI/Node/Align/Center)
+    let icon: Int32 = UI/Widgets/Text/add(tree, row, cast<ptr<UInt8>>("*"), UI/Theme/Text/Title)
+    if icon != UI/Node/None {
+        UI/Node/set/measured(&tree\nodes[icon], 32.0, 32.0)
+        tree\nodes[icon]\style\align = UI/Text/Align/Center
+    }
+    UI/Widgets/Text/add(tree, row, label, UI/Theme/Text/Body)
+    return row
+}
+
+func UI/Widgets/ListView/select(tree: ptr<UI/Tree>, list: Int32, row: Int32) : Bool {
+    if !UI/Node/valid(tree, list) || !UI/Node/valid(tree, row) {
+        return false
+    }
+    let ordinal: UInt32 = UI/Event/parent/ordinal(tree, list, row)
+    tree\nodes[list]\select = ordinal
+    var child: Int32 = tree\nodes[list]\first/child
+    while child != UI/Node/None {
+        UI/Node/set/state(&tree\nodes[child], UI/Node/State/Selected, child == row)
+        child = tree\nodes[child]\next/sibling
+    }
+    return true
+}
+
+func UI/Widgets/ListView/row/count(tree: ptr<UI/Tree>, list: Int32) : UInt32 {
+    return UI/Tree/child/count(tree, list)
+}
+
+func UI/Widgets/ListView/scroll/to(tree: ptr<UI/Tree>, list: Int32, y: Float32) : Bool {
+    return UI/Widgets/Scroll/to(tree, list, 0.0, y)
+}

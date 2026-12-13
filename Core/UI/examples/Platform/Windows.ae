@@ -1,0 +1,188 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/examples/Platform/Windows - the gallery's Windows host.
+//
+// This is the ONLY file in the AethUI Gallery that touches a Win32 entry point.
+// It is selected by Library.aecf's [Target/Windows] [Module/UI/Example/Host]
+// mapping; Platform/Darwin.ae provides the same four calls for the macOS target,
+// so the gallery source itself stays portable.
+//
+//   Host/prepare()  hide the console window until the compiler grows a /gui
+//                   option (GetConsoleWindow + ShowWindow(SW_HIDE));
+//   Host/raise()    lift the real backend window above the desktop for
+//                   interactive runs and screenshots (SetWindowPos HWND_TOPMOST,
+//                   SetForegroundWindow);
+//   Host/alloc()    zero-filled process-heap storage for the app's node pool and
+//                   command list (PE globals are too small for either);
+//   Host/millis()   monotonic wall clock for animation, demo pacing and the fps
+//                   read-out;
+//   Host/argc()     CLI argument count;
+//   Host/arg(i,..)  one CLI argument copied to bounded UTF-8.
+//
+// `--demo`, `--page <n>` and `--shot` are parsed by the application, not here.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend\Window
+import CORE\UI\Backend\Theme
+import CORE\Win32\Base
+import CORE\Win32\Gui
+
+use "../../../../Windows/ABI/kernel32.aecb"
+
+@link(dll: "kernel32", symbol: "GetConsoleWindow")
+extern func Host/GetConsoleWindow() : UInt64
+
+// ---------------------------------------------------------------------------
+// Console and window placement.
+// ---------------------------------------------------------------------------
+
+func Host/prepare() : Void {
+    let console: UInt64 = Host/GetConsoleWindow()
+    if console != 0 {
+        Win32/Gui/window/show(console, Win32/Gui/SW/HIDE)
+    }
+}
+
+func Host/raise() : Void {
+    let hwnd: UInt64 = AethUI/Window/handle()
+    if hwnd == 0 {
+        return
+    }
+    let flags: UInt32 = Win32/Gui/SWP/NOMOVE | Win32/Gui/SWP/NOSIZE |
+                        Win32/Gui/SWP/SHOWWINDOW
+    Win32/Gui/window/position(hwnd, Win32/Gui/HWND/TOPMOST, 0, 0, 0, 0, flags)
+    Win32/Gui/window/foreground(hwnd)
+}
+
+// ---------------------------------------------------------------------------
+// Clock.
+// ---------------------------------------------------------------------------
+
+func Host/millis() : UInt64 {
+    return Win32/Base/ticks()
+}
+
+// ---------------------------------------------------------------------------
+// Command line.  The gallery only needs ASCII flags (--demo, --shot, --dump,
+// --page <n>), so this tokenizes the ANSI command line in place.  That avoids
+// CommandLineToArgvW, whose LocalAlloc block proved unreliable when called from
+// a process that has already grown the heap by a megabyte.
+// ---------------------------------------------------------------------------
+
+func Host/argc() : UInt32 {
+    let line: ptr<UInt8> = Win32/Base/command/line/ansi()
+    if line == nil {
+        return 0
+    }
+    var count: UInt32 = 0
+    var inside: Bool = false
+    var i: UInt64 = 0
+    while line[i] != 0 {
+        if line[i] == 32 || line[i] == 9 {
+            inside = false
+        } else if !inside {
+            inside = true
+            count = count + 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+func Host/arg(index: UInt32, buffer: ptr<UInt8>, capacity: UInt32) : UInt32 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    let line: ptr<UInt8> = Win32/Base/command/line/ansi()
+    if line == nil {
+        return 0
+    }
+    var token: UInt32 = 0
+    var inside: Bool = false
+    var i: UInt64 = 0
+    var out: UInt32 = 0
+    while line[i] != 0 {
+        let ch: UInt8 = line[i]
+        if ch == 32 || ch == 9 {
+            if inside {
+                if token == index {
+                    buffer[out as UInt64] = 0
+                    return out
+                }
+                inside = false
+                token = token + 1
+            }
+        } else if !inside {
+            inside = true
+            if token == index {
+                out = 0
+                if ch != 34 {
+                    buffer[0] = ch
+                    out = 1
+                }
+            }
+        } else if token == index {
+            if out + 1 < capacity && ch != 34 {
+                buffer[out as UInt64] = ch
+                out = out + 1
+            }
+        }
+        i = i + 1
+    }
+    if inside && token == index {
+        buffer[out as UInt64] = 0
+        return out
+    }
+    buffer[0] = 0
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Storage.
+// ---------------------------------------------------------------------------
+
+func Host/alloc(amount: UInt64) : ptr<UInt8> {
+    return cast<ptr<UInt8>>(Win32/Base/heap/alloc(amount))
+}
+
+// --- appearance --------------------------------------------------------------
+
+func Host/dark() : Bool {
+    return AethUI/Theme/system/dark()
+}
+
+// --- iconography -------------------------------------------------------------
+// Fluent codepoints; the gallery draws them with Host/icon/font().
+
+func Host/icon/font() : ptr<UInt8> {
+    return cast<ptr<UInt8>>("Segoe Fluent Icons")
+}
+
+func Host/icon(kind: UInt32) : ptr<UInt8> {
+    if kind == 0 {
+        return cast<ptr<UInt8>>("")
+    }
+    if kind == 1 {
+        return cast<ptr<UInt8>>("")
+    }
+    if kind == 2 {
+        return cast<ptr<UInt8>>("")
+    }
+    if kind == 3 {
+        return cast<ptr<UInt8>>("")
+    }
+    if kind == 4 {
+        return cast<ptr<UInt8>>("")
+    }
+    if kind == 5 {
+        return cast<ptr<UInt8>>("")
+    }
+    if kind == 6 {
+        return cast<ptr<UInt8>>("")
+    }
+    if kind == 7 {
+        return cast<ptr<UInt8>>("")
+    }
+    return cast<ptr<UInt8>>("")
+}

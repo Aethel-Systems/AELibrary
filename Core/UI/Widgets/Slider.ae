@@ -1,0 +1,43 @@
+// AELibrary/Core/UI/Widgets/Slider - continuous value slider.
+
+import CORE\UI\Types
+import CORE\UI\Node
+
+func UI/Widgets/Slider/add(tree: ptr<UI/Tree>, parent: Int32,
+                           low: Float32, high: Float32, value: Float32) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/Slider)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Node/set/measured(n, 200.0, 24.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    UI/Node/set/value/range(n, low, high)
+    UI/Node/set/value(n, value)
+    n\value/step = 0.1
+    return index
+}
+
+func UI/Widgets/Slider/set/value(tree: ptr<UI/Tree>, index: Int32, value: Float32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Node/set/value(&tree\nodes[index], value)
+    return true
+}
+
+func UI/Widgets/Slider/set/range(tree: ptr<UI/Tree>, index: Int32, low: Float32, high: Float32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Node/set/value/range(&tree\nodes[index], low, high)
+    return true
+}
+
+func UI/Widgets/Slider/set/step(tree: ptr<UI/Tree>, index: Int32, step: Float32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    tree\nodes[index]\value/step = step
+    return true
+}

@@ -1,0 +1,458 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/Types - AethUI shared value types and protocol constants.
+//
+// This module is platform-neutral.  Everything here is a plain value; the
+// platform backend (Windows/UI/Backend.ae or Darwin/UI/Backend.ae) consumes
+// UI/Command records and produces UI/Event records.  No allocation and no
+// window-system type ever leaks through this boundary.
+//
+// Coordinates are logical pixels (DIP).  The backend applies the display
+// scale; Core never sees device pixels.
+// -----------------------------------------------------------------------------
+
+@packed
+struct UI/Point {
+    x: Float32
+    y: Float32
+}
+
+@packed
+struct UI/Size {
+    w: Float32
+    h: Float32
+}
+
+@packed
+struct UI/Rect {
+    x: Float32
+    y: Float32
+    w: Float32
+    h: Float32
+}
+
+@packed
+struct UI/Insets {
+    left: Float32
+    top: Float32
+    right: Float32
+    bottom: Float32
+}
+
+@packed
+struct UI/Color {
+    r: Float32
+    g: Float32
+    b: Float32
+    a: Float32
+}
+
+// Font description.  `family` is UTF-8 and must outlive the command; use a
+// static literal or a core-owned string arena.
+@packed
+struct UI/TextStyle {
+    family: ptr<UInt8>
+    size: Float32
+    weight: UInt16
+    italic: Bool
+    underline: Bool
+    align: UInt8
+    wrap: UInt8
+    pad: UInt16
+}
+
+// One draw command.  The union is flattened: a command reads only the fields
+// its kind defines.  Pointers reference frame-lifetime data owned by Core.
+@packed
+struct UI/Command {
+    kind: UInt32
+    flags: UInt32
+    rect: UI/Rect
+    radius: Float32
+    width: Float32
+    color: UI/Color
+    color2: UI/Color
+    text: ptr<UInt8>
+    text/length: UInt32
+    gradient/angle: Float32
+    style: UI/TextStyle
+    index: UInt32
+    pad: UInt32
+}
+
+// Input event delivered by the backend.  `text` points to UTF-8 bytes owned by
+// the backend until the next poll; a TextField must copy what it keeps.
+@packed
+struct UI/Event {
+    kind: UInt32
+    flags: UInt32
+    x: Float32
+    y: Float32
+    dx: Float32
+    dy: Float32
+    button: Int32
+    key: UInt32
+    mods: UInt32
+    codepoint: UInt32
+    text: ptr<UInt8>
+    text/length: UInt32
+    selection/start: Int32
+    selection/end: Int32
+}
+
+// A widget action drained by the application (no function-pointer callbacks in
+// the ABI: the application polls).
+@packed
+struct UI/Action {
+    kind: UInt32
+    id: UInt32
+    value: Float32
+    pad: UInt32
+    text: ptr<UInt8>
+    text/length: UInt32
+    selection/start: Int32
+    selection/end: Int32
+}
+
+@packed
+struct UI/Theme {
+    dark: Bool
+    translucent: Bool
+    accent: UI/Color
+    background: UI/Color
+    surface: UI/Color
+    surface/alt: UI/Color
+    surface/hover: UI/Color
+    outline: UI/Color
+    text: UI/Color
+    text/muted: UI/Color
+    accent/text: UI/Color
+    danger: UI/Color
+    success: UI/Color
+    radius: Float32
+    spacing: Float32
+    titlebar: Float32
+}
+
+// --- command kinds -----------------------------------------------------------
+let UI/Cmd/Clear: UInt32 = 0
+let UI/Cmd/Fill: UInt32 = 1
+let UI/Cmd/Round: UInt32 = 2
+let UI/Cmd/Stroke: UInt32 = 3
+let UI/Cmd/Line: UInt32 = 4
+let UI/Cmd/Shadow: UInt32 = 5
+let UI/Cmd/Gradient: UInt32 = 6
+let UI/Cmd/Text: UInt32 = 7
+let UI/Cmd/Clip/Push: UInt32 = 8
+let UI/Cmd/Clip/Pop: UInt32 = 9
+let UI/Cmd/Transform/Push: UInt32 = 10
+let UI/Cmd/Transform/Pop: UInt32 = 11
+let UI/Cmd/Image: UInt32 = 12
+let UI/Cmd/Border: UInt32 = 13
+let UI/Cmd/Blur: UInt32 = 14
+
+let UI/Cmd/Flag/Inset: UInt32 = 1
+let UI/Cmd/Flag/Scroll: UInt32 = 2
+let UI/Cmd/Flag/Disabled: UInt32 = 4
+let UI/Cmd/Flag/Acrylic: UInt32 = 8
+
+// --- event kinds -------------------------------------------------------------
+let UI/Event/None: UInt32 = 0
+let UI/Event/Close: UInt32 = 1
+let UI/Event/Resize: UInt32 = 2
+let UI/Event/Move: UInt32 = 3
+let UI/Event/Mouse/Down: UInt32 = 4
+let UI/Event/Mouse/Up: UInt32 = 5
+let UI/Event/Mouse/Move: UInt32 = 6
+let UI/Event/Mouse/Wheel: UInt32 = 7
+let UI/Event/Key/Down: UInt32 = 8
+let UI/Event/Key/Up: UInt32 = 9
+let UI/Event/Char: UInt32 = 10
+let UI/Event/Ime/Start: UInt32 = 11
+let UI/Event/Ime/Update: UInt32 = 12
+let UI/Event/Ime/End: UInt32 = 13
+let UI/Event/Dpi: UInt32 = 14
+let UI/Event/Focus: UInt32 = 15
+let UI/Event/Blur: UInt32 = 16
+let UI/Event/Mouse/Leave: UInt32 = 17
+
+let UI/Mod/Shift: UInt32 = 1
+let UI/Mod/Control: UInt32 = 2
+let UI/Mod/Alt: UInt32 = 4
+let UI/Mod/Meta: UInt32 = 8
+
+let UI/Button/Left: Int32 = 0
+let UI/Button/Right: Int32 = 1
+let UI/Button/Middle: Int32 = 2
+
+// --- keys --------------------------------------------------------------------
+let UI/Key/Backspace: UInt32 = 8
+let UI/Key/Tab: UInt32 = 9
+let UI/Key/Enter: UInt32 = 13
+let UI/Key/Escape: UInt32 = 27
+let UI/Key/Space: UInt32 = 32
+let UI/Key/Left: UInt32 = 0x100
+let UI/Key/Right: UInt32 = 0x101
+let UI/Key/Up: UInt32 = 0x102
+let UI/Key/Down: UInt32 = 0x103
+let UI/Key/Home: UInt32 = 0x104
+let UI/Key/End: UInt32 = 0x105
+let UI/Key/Delete: UInt32 = 0x106
+let UI/Key/Page/Up: UInt32 = 0x107
+let UI/Key/Page/Down: UInt32 = 0x108
+let UI/Key/F1: UInt32 = 0x110
+
+// --- cursor kinds ------------------------------------------------------------
+let UI/Cursor/Arrow: UInt32 = 0
+let UI/Cursor/IBeam: UInt32 = 1
+let UI/Cursor/Hand: UInt32 = 2
+let UI/Cursor/Size/North/South: UInt32 = 3
+let UI/Cursor/Size/West/East: UInt32 = 4
+let UI/Cursor/Cross: UInt32 = 5
+
+// --- action kinds ------------------------------------------------------------
+let UI/Action/Click: UInt32 = 1
+let UI/Action/Toggle: UInt32 = 2
+let UI/Action/Change: UInt32 = 3
+let UI/Action/Submit: UInt32 = 4
+let UI/Action/Select: UInt32 = 5
+let UI/Action/Scroll: UInt32 = 6
+let UI/Action/Close: UInt32 = 7
+
+let UI/Text/Align/Left: UInt8 = 0
+let UI/Text/Align/Center: UInt8 = 1
+let UI/Text/Align/Right: UInt8 = 2
+let UI/Text/Wrap/None: UInt8 = 0
+let UI/Text/Wrap/Word: UInt8 = 1
+let UI/Text/Wrap/Char: UInt8 = 2
+
+// --- value helpers -----------------------------------------------------------
+// NOTE: the compiler copies only the first 8 bytes of an aggregate returned by
+// value, so AethUI never returns a struct.  Every geometry/colour helper writes
+// through an out pointer instead.
+
+func UI/Point/init(p: ptr<UI/Point>, x: Float32, y: Float32) : Void {
+    p\x = x
+    p\y = y
+}
+
+func UI/Size/init(s: ptr<UI/Size>, w: Float32, h: Float32) : Void {
+    s\w = w
+    s\h = h
+}
+
+func UI/Rect/init(r: ptr<UI/Rect>, x: Float32, y: Float32, w: Float32, h: Float32) : Void {
+    r\x = x
+    r\y = y
+    r\w = w
+    r\h = h
+}
+
+func UI/Rect/contains(r: ptr<UI/Rect>, x: Float32, y: Float32) : Bool {
+    if x < r\x {
+        return false
+    }
+    if y < r\y {
+        return false
+    }
+    if x > r\x + r\w {
+        return false
+    }
+    if y > r\y + r\h {
+        return false
+    }
+    return true
+}
+
+func UI/Rect/inset(r: ptr<UI/Rect>, by: Float32, out: ptr<UI/Rect>) : Void {
+    out\x = r\x + by
+    out\y = r\y + by
+    out\w = r\w - by - by
+    out\h = r\h - by - by
+}
+
+func UI/Rect/offset(r: ptr<UI/Rect>, dx: Float32, dy: Float32, out: ptr<UI/Rect>) : Void {
+    out\x = r\x + dx
+    out\y = r\y + dy
+    out\w = r\w
+    out\h = r\h
+}
+
+func UI/Rect/intersects(a: ptr<UI/Rect>, b: ptr<UI/Rect>) : Bool {
+    if a\x + a\w <= b\x {
+        return false
+    }
+    if b\x + b\w <= a\x {
+        return false
+    }
+    if a\y + a\h <= b\y {
+        return false
+    }
+    if b\y + b\h <= a\y {
+        return false
+    }
+    return true
+}
+
+func UI/Color/init(c: ptr<UI/Color>, r: Float32, g: Float32, b: Float32, a: Float32) : Void {
+    c\r = r
+    c\g = g
+    c\b = b
+    c\a = a
+}
+
+func UI/Color/rgb(c: ptr<UI/Color>, r: Float32, g: Float32, b: Float32) : Void {
+    c\r = r
+    c\g = g
+    c\b = b
+    c\a = 1.0
+}
+
+func UI/Color/rgba(c: ptr<UI/Color>, r: Float32, g: Float32, b: Float32, a: Float32) : Void {
+    c\r = r
+    c\g = g
+    c\b = b
+    c\a = a
+}
+func UI/Color/with/alpha(c: ptr<UI/Color>, alpha: Float32, out: ptr<UI/Color>) : Void {
+    out\r = c\r
+    out\g = c\g
+    out\b = c\b
+    out\a = alpha
+}
+
+func UI/Color/with/light(c: ptr<UI/Color>, delta: Float32, out: ptr<UI/Color>) : Void {
+    out\r = c\r + delta
+    out\g = c\g + delta
+    out\b = c\b + delta
+    out\a = c\a
+}
+
+func UI/TextStyle/init(s: ptr<UI/TextStyle>, family: ptr<UInt8>, size: Float32, weight: UInt16) : Void {
+    s\family = family
+    s\size = size
+    s\weight = weight
+    s\italic = false
+    s\underline = false
+    s\align = 0
+    s\wrap = 1
+    s\pad = 0
+}
+
+func UI/Command/reset(c: ptr<UI/Command>) : Void {
+    c\kind = 0
+    c\flags = 0
+    UI/Rect/init(&c\rect, 0.0, 0.0, 0.0, 0.0)
+    c\radius = 0.0
+    c\width = 0.0
+    UI/Color/init(&c\color, 0.0, 0.0, 0.0, 0.0)
+    UI/Color/init(&c\color2, 0.0, 0.0, 0.0, 0.0)
+    c\text = nil
+    c\text/length = 0
+    c\gradient/angle = 0.0
+    c\index = 0
+    c\pad = 0
+}
+
+// --- value copies ------------------------------------------------------------
+// The compiler copies only the first 8 bytes of an aggregate assigned or
+// returned by value, so every struct copy below is explicit, field by field.
+
+func UI/Color/copy(dst: ptr<UI/Color>, src: ptr<UI/Color>) : Void {
+    dst\r = src\r
+    dst\g = src\g
+    dst\b = src\b
+    dst\a = src\a
+}
+
+func UI/Color/scale(c: ptr<UI/Color>, factor: Float32, out: ptr<UI/Color>) : Void {
+    out\r = c\r * factor
+    out\g = c\g * factor
+    out\b = c\b * factor
+    out\a = c\a
+}
+
+func UI/Color/mix(a: ptr<UI/Color>, b: ptr<UI/Color>, t: Float32, out: ptr<UI/Color>) : Void {
+    out\r = a\r + (b\r - a\r) * t
+    out\g = a\g + (b\g - a\g) * t
+    out\b = a\b + (b\b - a\b) * t
+    out\a = a\a + (b\a - a\a) * t
+}
+
+func UI/Insets/init(i: ptr<UI/Insets>, left: Float32, top: Float32, right: Float32, bottom: Float32) : Void {
+    i\left = left
+    i\top = top
+    i\right = right
+    i\bottom = bottom
+}
+
+func UI/Insets/copy(dst: ptr<UI/Insets>, src: ptr<UI/Insets>) : Void {
+    dst\left = src\left
+    dst\top = src\top
+    dst\right = src\right
+    dst\bottom = src\bottom
+}
+
+func UI/Size/copy(dst: ptr<UI/Size>, src: ptr<UI/Size>) : Void {
+    dst\w = src\w
+    dst\h = src\h
+}
+
+func UI/Point/copy(dst: ptr<UI/Point>, src: ptr<UI/Point>) : Void {
+    dst\x = src\x
+    dst\y = src\y
+}
+
+func UI/TextStyle/copy(dst: ptr<UI/TextStyle>, src: ptr<UI/TextStyle>) : Void {
+    dst\family = src\family
+    dst\size = src\size
+    dst\weight = src\weight
+    dst\italic = src\italic
+    dst\underline = src\underline
+    dst\align = src\align
+    dst\wrap = src\wrap
+    dst\pad = src\pad
+}
+
+func UI/Command/copy(dst: ptr<UI/Command>, src: ptr<UI/Command>) : Void {
+    dst\kind = src\kind
+    dst\flags = src\flags
+    dst\rect\x = src\rect\x
+    dst\rect\y = src\rect\y
+    dst\rect\w = src\rect\w
+    dst\rect\h = src\rect\h
+    dst\radius = src\radius
+    dst\width = src\width
+    dst\color\r = src\color\r
+    dst\color\g = src\color\g
+    dst\color\b = src\color\b
+    dst\color\a = src\color\a
+    dst\color2\r = src\color2\r
+    dst\color2\g = src\color2\g
+    dst\color2\b = src\color2\b
+    dst\color2\a = src\color2\a
+    dst\text = src\text
+    dst\text/length = src\text/length
+    dst\gradient/angle = src\gradient/angle
+    dst\style\family = src\style\family
+    dst\style\size = src\style\size
+    dst\style\weight = src\style\weight
+    dst\style\italic = src\style\italic
+    dst\style\underline = src\style\underline
+    dst\style\align = src\style\align
+    dst\style\wrap = src\style\wrap
+    dst\style\pad = src\style\pad
+    dst\index = src\index
+    dst\pad = src\pad
+}
+
+func UI/Command/empty(c: ptr<UI/Command>) : Bool {
+    if c\kind != 0 {
+        return false
+    }
+    if c\rect\w != 0.0 || c\rect\h != 0.0 {
+        return false
+    }
+    return true
+}
+
+

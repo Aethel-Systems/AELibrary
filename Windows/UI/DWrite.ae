@@ -1,0 +1,400 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/UI/DWrite - DirectWrite text for the AethUI backend.
+//
+// One shared factory.  Each Text command becomes an IDWriteTextLayout built from
+// an IDWriteTextFormat (family/size/weight/italic/alignment/wrapping), and the
+// layout is drawn by D2D's DrawTextLayout.  Measurement uses the layout's
+// DWRITE_TEXT_METRICS, which is the same box D2D paints into, so Core's layout
+// pass and the painted glyphs can never disagree.
+//
+// The float-bearing methods go through `win/call` because their size/max-width
+// parameters are inline FLOATs; the rest use the integer bridges.
+// -----------------------------------------------------------------------------
+
+import CORE\NT\Text
+import CORE\Win32\Gui
+import CORE\Win32\Com
+import CORE\UI\Types
+import CORE\UI\Backend\Abi
+
+use "../ABI/dwrite.aecb"
+
+// DWRITE_FACTORY_TYPE_ISOLATED.  The SHARED factory (0) routes font lookups
+// through the cross-process font cache, and on this machine CreateTextFormat
+// then blocks in an LPC reply to the font-cache service whenever it is called
+// from inside the command dispatcher.  An isolated factory keeps the font set
+// in-process: no cross-process cache, no LPC, and the same glyphs.
+let AethUI/DWrite/Factory/Shared: UInt32 = 1
+let AethUI/DWrite/Weight/Normal: UInt32 = 400
+let AethUI/DWrite/Weight/Medium: UInt32 = 500
+let AethUI/DWrite/Weight/Semi/Bold: UInt32 = 600
+let AethUI/DWrite/Style/Normal: UInt32 = 0
+let AethUI/DWrite/Style/Italic: UInt32 = 2
+let AethUI/DWrite/Stretch/Normal: UInt32 = 5
+let AethUI/DWrite/Align/Leading: UInt32 = 0
+let AethUI/DWrite/Align/Center: UInt32 = 1
+let AethUI/DWrite/Align/Trailing: UInt32 = 2
+let AethUI/DWrite/Paragraph/Near: UInt32 = 0
+let AethUI/DWrite/Paragraph/Center: UInt32 = 1
+let AethUI/DWrite/Paragraph/Far: UInt32 = 2
+let AethUI/DWrite/Wrap/Wrap: UInt32 = 0
+let AethUI/DWrite/Wrap/No: UInt32 = 1
+
+// IDWriteFactory slots.
+let AethUI/DWrite/Slot/System/Collection: UInt32 = 3
+let AethUI/DWrite/Slot/Create/Format: UInt32 = 15
+let AethUI/DWrite/Slot/Create/Layout: UInt32 = 18
+
+// System font collection, obtained once with the factory.  CreateTextFormat with
+// a NULL collection builds it lazily, and on this machine that lazy path blocks
+// in a font-cache LPC reply when the backend reaches it; an explicit collection
+// is created at factory time (before any frame exists) and passed in.
+var AethUI/DWrite/System: UInt64 = 0
+
+// IDWriteTextFormat slots.
+let AethUI/DWrite/Slot/Set/Text/Align: UInt32 = 3
+let AethUI/DWrite/Slot/Set/Paragraph/Align: UInt32 = 4
+let AethUI/DWrite/Slot/Set/Wrap: UInt32 = 5
+
+// IDWriteTextLayout slots (it inherits IDWriteTextFormat's 40 methods).
+// Authoritative order from the MinGW dwrite.h: SetMaxWidth 28, SetMaxHeight 29,
+// Draw 58, GetMetrics 60.
+let AethUI/DWrite/Slot/Set/Max/Width: UInt32 = 28
+let AethUI/DWrite/Slot/Set/Max/Height: UInt32 = 29
+let AethUI/DWrite/Layout/Slot/Metrics: UInt32 = 60
+
+// DWRITE_TEXT_METRICS, 36 bytes.
+@packed
+struct AethUI/DWrite/Metrics {
+    left: Float32
+    top: Float32
+    width: Float32
+    width/trailing: Float32
+    height: Float32
+    layout/width: Float32
+    layout/height: Float32
+    depth: UInt32
+    line/count: UInt32
+}
+
+@link(dll: "dwrite", symbol: "DWriteCreateFactory")
+extern func AethUI/DWrite/CreateFactoryRaw(kind: UInt32, iid: ptr<Win32/Com/Guid>,
+                                           factory: ptr<UInt64>) : Int32
+
+// --- factory ----------------------------------------------------------------
+
+func AethUI/DWrite/iid/factory(guid: ptr<Win32/Com/Guid>) : Bool {
+    if guid == nil {
+        return false
+    }
+    Win32/Com/guid/init(guid, 0xB859EE5A, 0xD838, 0x4B5B,
+                        0xA2, 0xE8, 0x1A, 0xDC, 0x7D, 0x93, 0xDB, 0x48)
+    return true
+}
+
+func AethUI/DWrite/factory/create(out: ptr<UInt64>) : Bool {
+    if out == nil {
+        return false
+    }
+    out[0] = 0
+    var iid: Win32/Com/Guid
+    if !AethUI/DWrite/iid/factory(&iid) {
+        return false
+    }
+    let status: Int32 = AethUI/DWrite/CreateFactoryRaw(AethUI/DWrite/Factory/Shared, &iid, out)
+    if status != 0 || out[0] == 0 {
+        return false
+    }
+    var collection: UInt64 = 0
+    Win32/Com/call2(out[0], AethUI/DWrite/Slot/System/Collection,
+                    cast<UInt64>(&collection), 0)
+    AethUI/DWrite/System = collection
+    return true
+}
+
+// --- text format ------------------------------------------------------------
+
+func AethUI/DWrite/format/create(factory: UInt64, family: ptr<UInt16>, weight: UInt32,
+                                 italic: Bool, size: Float32, out: ptr<UInt64>) : Bool {
+    if factory == 0 || family == nil || out == nil {
+        return false
+    }
+    out[0] = 0
+    var style: UInt32 = AethUI/DWrite/Style/Normal
+    if italic {
+        style = AethUI/DWrite/Style/Italic
+    }
+    var stretch: UInt32 = AethUI/DWrite/Stretch/Normal
+    var points: Float32 = size
+    // A NULL locale is rejected on this build; "en-us" as a wide literal.
+    var locale: [6]UInt16
+    locale[0] = 101
+    locale[1] = 110
+    locale[2] = 45
+    locale[3] = 117
+    locale[4] = 115
+    locale[5] = 0
+    // CreateTextFormat(this, family, collection, weight, style, stretch,
+    //                  FLOAT size, locale, out): nine slots, the size is the
+    // stack float at slot 6 and `locale` must not be skipped.
+    let status: UInt64 = win/call(Win32/Com/slot(factory, AethUI/DWrite/Slot/Create/Format),
+                                  factory, cast<UInt64>(family),
+                                  AethUI/DWrite/System, weight,
+                                  style, stretch, points, cast<UInt64>(&locale[0]), cast<UInt64>(out))
+    return AethUI/Abi/hresult/ok(status) && out[0] != 0
+}
+
+func AethUI/DWrite/format/align(format: UInt64, align: UInt32, wrap: UInt32) : Void {
+    if format == 0 {
+        return
+    }
+    var paragraph: UInt32 = AethUI/DWrite/Paragraph/Near
+    if align == UI/Text/Align/Center {
+        align = AethUI/DWrite/Align/Center
+        paragraph = AethUI/DWrite/Paragraph/Center
+    } else if align == UI/Text/Align/Right {
+        align = AethUI/DWrite/Align/Trailing
+        paragraph = AethUI/DWrite/Paragraph/Far
+    } else {
+        align = AethUI/DWrite/Align/Leading
+    }
+    var mode: UInt32 = AethUI/DWrite/Wrap/Wrap
+    if wrap == UI/Text/Wrap/None {
+        mode = AethUI/DWrite/Wrap/No
+    }
+    Win32/Com/call1(format, AethUI/DWrite/Slot/Set/Text/Align, align)
+    Win32/Com/call1(format, AethUI/DWrite/Slot/Set/Paragraph/Align, paragraph)
+    Win32/Com/call1(format, AethUI/DWrite/Slot/Set/Wrap, mode)
+}
+
+// Build a text format from a Core UI/TextStyle, family conversion included.
+//
+// This is the only path that issues CreateTextFormat, and it passes the system
+// font collection that was obtained with the factory.  With a NULL collection
+// DWrite builds that collection lazily, and the lazy path blocks in a font-cache
+// LPC reply when the backend reaches it (the frame just stops, no CPU, no crash);
+// an explicit collection makes the call return immediately.
+func AethUI/DWrite/format/create/styled(factory: UInt64, style: ptr<UI/TextStyle>,
+                                        out: ptr<UInt64>) : Bool {
+    if factory == 0 || style == nil || out == nil {
+        return false
+    }
+    out[0] = 0
+    // Family name in the process-lifetime block (stable address, no big stack
+    // frame); the text itself uses the same buffer later in the frame.
+    let family: ptr<UInt16> = cast<ptr<UInt16>>(AethUI/Abi/block/at(AethUI/Abi/Wide/Offset))
+    if family == nil {
+        return false
+    }
+    let face: ptr<UInt8> = style\family
+    if face == nil {
+        if Nt/Text/utf8/to/utf16(cast<ptr<UInt8>>("Segoe UI"), family, 128) == Nt/Text/Failed {
+            return false
+        }
+    } else if Nt/Text/utf8/to/utf16(face, family, 128) == Nt/Text/Failed {
+        return false
+    }
+    if !AethUI/DWrite/format/create(factory, family, style\weight as UInt32,
+                                    style\italic, style\size, out) {
+        return false
+    }
+    AethUI/DWrite/format/align(out[0], style\align, style\wrap)
+    return true
+}
+
+// --- text layout ------------------------------------------------------------
+
+// --- format cache -----------------------------------------------------------
+//
+// The gallery and the chrome use many family/size/weight combinations.  Formats
+// are cached in a 64-slot table: a miss creates the format immediately (the
+// explicit system font collection makes CreateTextFormat return without the
+// font-cache LPC), and when the table is full the oldest slot is released and
+// reused round-robin, so a new style never silently loses its text.
+
+let AethUI/DWrite/Cache/Count: UInt32 = 64
+let AethUI/DWrite/Cache/Stride: UInt64 = 48
+let AethUI/DWrite/Cache/Bytes: UInt64 = 64 * 48
+
+@packed
+struct AethUI/DWrite/Cache/Entry {
+    family: UInt64
+    format: UInt64
+    size: Float32
+    weight: UInt32
+    italic: UInt32
+    align: UInt32
+    wrap: UInt32
+    used: UInt32
+}
+
+var AethUI/DWrite/Cache/Table: ptr<UInt8> = nil
+var AethUI/DWrite/Cache/Used: UInt32 = 0
+var AethUI/DWrite/Cache/Next: UInt32 = 0
+
+func AethUI/DWrite/cache/entry(index: UInt32) : ptr<AethUI/DWrite/Cache/Entry> {
+    let base: ptr<UInt8> = AethUI/DWrite/Cache/Table
+    if base == nil || index >= AethUI/DWrite/Cache/Count {
+        return nil
+    }
+    let at: UInt64 = cast<UInt64>(base) + (index as UInt64) * AethUI/DWrite/Cache/Stride
+    return cast<ptr<AethUI/DWrite/Cache/Entry>>(at)
+}
+
+func AethUI/DWrite/cache/italic(style: ptr<UI/TextStyle>) : UInt32 {
+    if style == nil {
+        return 0
+    }
+    if style\italic {
+        return 1
+    }
+    return 0
+}
+
+func AethUI/DWrite/cache/matches(entry: ptr<AethUI/DWrite/Cache/Entry>,
+                                 style: ptr<UI/TextStyle>) : Bool {
+    if entry == nil || style == nil {
+        return false
+    }
+    if entry\used == 0 {
+        return false
+    }
+    if entry\family != cast<UInt64>(style\family) {
+        return false
+    }
+    if entry\size != style\size {
+        return false
+    }
+    if entry\weight != style\weight as UInt32 {
+        return false
+    }
+    if entry\italic != AethUI/DWrite/cache/italic(style) {
+        return false
+    }
+    if entry\align != style\align as UInt32 {
+        return false
+    }
+    if entry\wrap != style\wrap as UInt32 {
+        return false
+    }
+    return true
+}
+
+// Find, or create, the IDWriteTextFormat for a style.  0 means no format (the
+// caller draws nothing rather than aborting the frame).
+func AethUI/DWrite/format/use(factory: UInt64, style: ptr<UI/TextStyle>) : UInt64 {
+    if factory == 0 || style == nil {
+        return 0
+    }
+    if AethUI/DWrite/Cache/Table == nil {
+        let heap: ptr<UInt8> = Win32/Gui/memory/alloc(AethUI/DWrite/Cache/Bytes)
+        if heap == nil {
+            return 0
+        }
+        AethUI/DWrite/Cache/Table = heap
+        AethUI/DWrite/Cache/Used = 0
+        AethUI/DWrite/Cache/Next = 0
+    }
+    var index: UInt32 = 0
+    while index < AethUI/DWrite/Cache/Used {
+        let entry: ptr<AethUI/DWrite/Cache/Entry> = AethUI/DWrite/cache/entry(index)
+        if entry != nil {
+            if AethUI/DWrite/cache/matches(entry, style) {
+                return entry\format
+            }
+        }
+        index = index + 1
+    }
+
+    var slot: UInt32 = AethUI/DWrite/Cache/Used
+    if slot >= AethUI/DWrite/Cache/Count {
+        // Full: release the oldest entry and reuse its slot.
+        slot = AethUI/DWrite/Cache/Next
+        AethUI/DWrite/Cache/Next =
+            (AethUI/DWrite/Cache/Next + 1) % AethUI/DWrite/Cache/Count
+        let old: ptr<AethUI/DWrite/Cache/Entry> = AethUI/DWrite/cache/entry(slot)
+        if old != nil {
+            if old\used != 0 && old\format != 0 {
+                AethUI/DWrite/release(old\format)
+            }
+            old\used = 0
+            old\format = 0
+        }
+    } else {
+        AethUI/DWrite/Cache/Used = slot + 1
+    }
+
+    let entry: ptr<AethUI/DWrite/Cache/Entry> = AethUI/DWrite/cache/entry(slot)
+    if entry == nil {
+        return 0
+    }
+    var format: UInt64 = 0
+    if !AethUI/DWrite/format/create/styled(factory, style, &format) {
+        entry\used = 0
+        return 0
+    }
+    entry\family = cast<UInt64>(style\family)
+    entry\format = format
+    entry\size = style\size
+    entry\weight = style\weight as UInt32
+    entry\italic = AethUI/DWrite/cache/italic(style)
+    entry\align = style\align as UInt32
+    entry\wrap = style\wrap as UInt32
+    entry\used = 1
+    return format
+}
+
+func AethUI/DWrite/layout/create(factory: UInt64, text: ptr<UInt16>, length: UInt32,
+                                 format: UInt64, max/width: Float32, max/height: Float32,
+                                 out: ptr<UInt64>) : Bool {
+    if factory == 0 || text == nil || format == 0 || out == nil {
+        return false
+    }
+    out[0] = 0
+    var width: Float32 = max/width
+    var height: Float32 = max/height
+    let status: UInt64 = win/call(Win32/Com/slot(factory, AethUI/DWrite/Slot/Create/Layout),
+                                  factory, cast<UInt64>(text), length as UInt64, format,
+                                  width, height, cast<UInt64>(out))
+    return AethUI/Abi/hresult/ok(status) && out[0] != 0
+}
+
+func AethUI/DWrite/layout/measure(layout: UInt64, metrics: ptr<AethUI/DWrite/Metrics>) : Bool {
+    if layout == 0 || metrics == nil {
+        return false
+    }
+    metrics\left = 0.0
+    metrics\top = 0.0
+    metrics\width = 0.0
+    metrics\width/trailing = 0.0
+    metrics\height = 0.0
+    metrics\layout/width = 0.0
+    metrics\layout/height = 0.0
+    metrics\depth = 0
+    metrics\line/count = 0
+    let status: UInt64 = Win32/Com/call1(layout, AethUI/DWrite/Layout/Slot/Metrics,
+                                         cast<UInt64>(metrics))
+    return AethUI/Abi/hresult/ok(status)
+}
+
+// UTF-8 -> UTF-16 into the caller's buffer.  Returns the code-unit count, or
+// Nt/Text/Failed when the text does not fit.
+func AethUI/DWrite/wide(text: ptr<UInt8>, length: UInt32, out: ptr<UInt16>,
+                        capacity: UInt64) : UInt64 {
+    if text == nil || out == nil || capacity == 0 {
+        return Nt/Text/Failed
+    }
+    var narrow: [1024]UInt8
+    var wanted: UInt32 = length
+    if wanted > 1023 {
+        wanted = 1023
+    }
+    AethUI/Abi/text/copy(&narrow[0], 1024, text, wanted)
+    return Nt/Text/utf8/to/utf16(&narrow[0], out, capacity)
+}
+
+func AethUI/DWrite/release(object: UInt64) : Void {
+    if object != 0 {
+        Win32/Com/release(object)
+    }
+}

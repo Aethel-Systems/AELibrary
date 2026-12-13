@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: dcomp.dll
+// `use "../ABI/dcomp.aecb"` + @link(dll: \dcomp, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\dcomp
+[Dll/dcomp]: [dcomp.dll]

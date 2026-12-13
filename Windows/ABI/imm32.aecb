@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: imm32.dll (IMM32 input-method manager)
+// `use "../ABI/imm32.aecb"` + @link(dll: \imm32, symbol: "ImmGetContext")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\imm32
+[Dll/imm32]: [imm32.dll]

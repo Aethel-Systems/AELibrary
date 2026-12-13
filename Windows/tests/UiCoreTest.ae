@@ -1,0 +1,295 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/tests/UiCoreTest - the AethUI umbrella gate.
+//
+// Imports only CORE\UI (no App, no Backend).  Builds a desktop-shaped tree with
+// every major widget, lays it out at 1280x800, paints it, dispatches real input,
+// and checks the command/action/state results.  ASCII output, exit 0 on PASS.
+// -----------------------------------------------------------------------------
+
+import CORE\UI
+
+var U/arena: [16384]UInt64 = [0]
+var U/tree/mem: [64]UInt64 = [0]
+var U/theme/mem: [64]UInt64 = [0]
+var U/list/mem: [16]UInt64 = [0]
+var U/cmd/mem: [16384]UInt64 = [0]
+var U/action/mem: [2048]UInt64 = [0]
+var U/text: [96]UInt8 = [0]
+var U/values: [16]Float32 = [0.0]
+
+func U/near(a: Float32, b: Float32) : Bool {
+    var d: Float32 = a - b
+    if d < 0.0 {
+        d = -d
+    }
+    return d < 0.01
+}
+
+func U/check(name: ptr<UInt8>, cond: Bool, failures: ptr<UInt32>) : Void {
+    if cond {
+        print("ok", name)
+    } else {
+        print("FAIL", name)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func U/kind/count(cmds: ptr<UI/Command>, count: UInt32, kind: UInt32) : UInt32 {
+    var n: UInt32 = 0
+    var i: UInt32 = 0
+    while i < count {
+        if cmds[i]\kind == kind {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+func U/click(tree: ptr<UI/Tree>, actions: ptr<UI/Action>, capacity: UInt32,
+             count: ptr<UInt32>, node: ptr<UI/Node>) : Bool {
+    var ev: UI/Event
+    ev\kind = UI/Event/Mouse/Down
+    ev\flags = 0
+    ev\x = node\rect\x + node\rect\w * 0.5
+    ev\y = node\rect\y + node\rect\h * 0.5
+    ev\dx = 0.0
+    ev\dy = 0.0
+    ev\button = 0
+    ev\key = 0
+    ev\mods = 0
+    ev\codepoint = 0
+    ev\text = nil
+    ev\text/length = 0
+    ev\selection/start = 0
+    ev\selection/end = 0
+    var sink: UInt32 = 0
+    UI/Event/dispatch(tree, &ev, actions, capacity, &sink)
+    ev\kind = UI/Event/Mouse/Up
+    return UI/Event/dispatch(tree, &ev, actions, capacity, count)
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    let tree: ptr<UI/Tree> = cast<ptr<UI/Tree>>(&U/tree/mem[0])
+    let nodes: ptr<UI/Node> = cast<ptr<UI/Node>>(&U/arena[0])
+    let theme: ptr<UI/Theme> = cast<ptr<UI/Theme>>(&U/theme/mem[0])
+    let list: ptr<UI/List> = cast<ptr<UI/List>>(&U/list/mem[0])
+    let cmds: ptr<UI/Command> = cast<ptr<UI/Command>>(&U/cmd/mem[0])
+    let actions: ptr<UI/Action> = cast<ptr<UI/Action>>(&U/action/mem[0])
+    var count: UInt32 = 0
+
+    U/text[0] = 65
+    U/text[1] = 66
+    U/text[2] = 67
+    U/text[3] = 0
+
+    UI/Theme/light(theme)
+    UI/Tree/init(tree, nodes, 512)
+    UI/List/init(list, cmds, 512)
+
+    let top: Int32 = UI/Tree/add(tree, UI/Node/None, UI/Node/Kind/Row)
+    UI/Node/set/background(&tree\nodes[top], 0.96, 0.97, 0.98, 1.0)
+
+    let side: Int32 = UI/Widgets/Navigation/add/sidebar(tree, top)
+    UI/Widgets/Navigation/add/sidebar/item(tree, side, cast<ptr<UInt8>>("Overview"))
+    UI/Widgets/Navigation/add/sidebar/item(tree, side, cast<ptr<UInt8>>("Activity"))
+    UI/Widgets/Navigation/add/sidebar/item(tree, side, cast<ptr<UInt8>>("Settings"))
+    UI/Node/set/measured(&tree\nodes[side], 240.0, 0.0)
+    UI/Node/set/grow(&tree\nodes[side], 0.0)
+
+    let content: Int32 = UI/Tree/add(tree, top, UI/Node/Kind/Column)
+    UI/Node/set/grow(&tree\nodes[content], 1.0)
+    UI/Node/set/pad(&tree\nodes[content], 24.0, 24.0, 24.0, 24.0)
+    UI/Node/set/gap(&tree\nodes[content], 16.0)
+
+    let header: Int32 = UI/Tree/add(tree, content, UI/Node/Kind/Row)
+    UI/Node/set/measured(&tree\nodes[header], 0.0, 48.0)
+    UI/Node/set/gap(&tree\nodes[header], 12.0)
+    let heading: Int32 = UI/Widgets/Text/add(tree, header, cast<ptr<UInt8>>("Dashboard"), UI/Theme/Text/Title)
+    UI/Node/set/align(&tree\nodes[heading], UI/Node/Align/Center)
+    let refresh: Int32 = UI/Widgets/Button/add(tree, header, cast<ptr<UInt8>>("Refresh"))
+    UI/Node/set/align(&tree\nodes[refresh], UI/Node/Align/Center)
+
+    let tabs: Int32 = UI/Widgets/Navigation/add/tab(tree, content)
+    UI/Widgets/Navigation/add/tab/item(tree, tabs, cast<ptr<UInt8>>("Overview"))
+    UI/Widgets/Navigation/add/tab/item(tree, tabs, cast<ptr<UInt8>>("Metrics"))
+    UI/Widgets/Navigation/add/tab/item(tree, tabs, cast<ptr<UInt8>>("Logs"))
+
+    let card: Int32 = UI/Tree/add(tree, content, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[card], 0.0, 140.0)
+    UI/Node/set/background(&tree\nodes[card], 1.0, 1.0, 1.0, 1.0)
+    UI/Node/set/radius(&tree\nodes[card], 12.0)
+    UI/Node/set/border(&tree\nodes[card], 1.0)
+    UI/Node/set/pad(&tree\nodes[card], 16.0, 16.0, 16.0, 16.0)
+    UI/Node/set/gap(&tree\nodes[card], 10.0)
+    UI/Widgets/Text/add(tree, card, cast<ptr<UInt8>>("Workspace"), UI/Theme/Text/Body)
+    let toggle: Int32 = UI/Widgets/Toggle/add(tree, card, cast<ptr<UInt8>>("Live updates"), true)
+    let slider: Int32 = UI/Widgets/Slider/add(tree, card, 0.0, 100.0, 60.0)
+
+    let dash: Int32 = UI/Tree/add(tree, content, UI/Node/Kind/Row)
+    UI/Node/set/measured(&tree\nodes[dash], 0.0, 160.0)
+    UI/Node/set/gap(&tree\nodes[dash], 16.0)
+    U/values[0] = 2.0
+    U/values[1] = 5.0
+    U/values[2] = 3.0
+    U/values[3] = 8.0
+    U/values[4] = 6.0
+    let chart: Int32 = UI/Widgets/Chart/add(tree, dash, &U/values[0], 5, UI/Widgets/Chart/Bar)
+    UI/Node/set/measured(&tree\nodes[chart], 360.0, 160.0)
+    let canvas: Int32 = UI/Widgets/Canvas/add(tree, dash, 200.0, 160.0)
+
+    let listv: Int32 = UI/Widgets/ListView/add(tree, content)
+    UI/Node/set/grow(&tree\nodes[listv], 1.0)
+    let row0: Int32 = UI/Widgets/ListView/add/item(tree, listv, cast<ptr<UInt8>>("Row one"))
+    let row1: Int32 = UI/Widgets/ListView/add/item(tree, listv, cast<ptr<UInt8>>("Row two"))
+    UI/Widgets/ListView/add/item(tree, listv, cast<ptr<UInt8>>("Row three"))
+    UI/Widgets/ListView/add/item(tree, listv, cast<ptr<UInt8>>("Row four"))
+    UI/Widgets/ListView/add/item(tree, listv, cast<ptr<UInt8>>("Row five"))
+    UI/Widgets/ListView/add/item(tree, listv, cast<ptr<UInt8>>("Row six"))
+    UI/Widgets/ListView/add/item(tree, listv, cast<ptr<UInt8>>("Row seven"))
+    UI/Widgets/ListView/add/item(tree, listv, cast<ptr<UInt8>>("Row eight"))
+    UI/Widgets/ListView/select(tree, listv, row1)
+
+    let footer: Int32 = UI/Tree/add(tree, content, UI/Node/Kind/Row)
+    UI/Node/set/measured(&tree\nodes[footer], 0.0, 40.0)
+    UI/Node/set/gap(&tree\nodes[footer], 12.0)
+    let field: Int32 = UI/Widgets/TextField/add/buffer(tree, footer, cast<ptr<UInt8>>("Message"),
+                                                     &U/text[0], 90, 3)
+    UI/Node/set/grow(&tree\nodes[field], 1.0)
+    UI/Node/set/align(&tree\nodes[field], UI/Node/Align/Center)
+    let send: Int32 = UI/Widgets/Button/add(tree, footer, cast<ptr<UInt8>>("Send"))
+    UI/Node/set/align(&tree\nodes[send], UI/Node/Align/Center)
+
+    let menu: Int32 = UI/Widgets/Menu/add(tree, top, 200.0)
+    UI/Widgets/Menu/add/item(tree, menu, cast<ptr<UInt8>>("Duplicate"))
+    UI/Widgets/Menu/add/item(tree, menu, cast<ptr<UInt8>>("Archive"))
+    UI/Widgets/Menu/add/separator(tree, menu)
+    UI/Widgets/Menu/add/item(tree, menu, cast<ptr<UInt8>>("Delete"))
+    UI/Widgets/Menu/show(tree, menu, 900.0, 420.0)
+    let tip: Int32 = UI/Widgets/Tooltip/add(tree, top, cast<ptr<UInt8>>("Acrylic tooltip"))
+    UI/Widgets/Tooltip/show(tree, tip, 980.0, 600.0)
+    let dialog: Int32 = UI/Widgets/Dialog/add(tree, top, cast<ptr<UInt8>>("Confirm change"), 480.0, 260.0)
+    UI/Widgets/Dialog/show(tree, dialog)
+    UI/Widgets/Dialog/center(tree, dialog, 1280.0, 800.0)
+
+    // --- layout -------------------------------------------------------------
+    UI/Layout/run(tree, 1280.0, 800.0)
+    print("layout", tree\nodes[side]\rect\w, tree\nodes[content]\rect\x,
+          tree\nodes[content]\rect\w, tree\nodes[listv]\rect\h)
+    U/check(cast<ptr<UInt8>>("side/240"), U/near(tree\nodes[side]\rect\w, 240.0), &failures)
+    U/check(cast<ptr<UInt8>>("content/x"), U/near(tree\nodes[content]\rect\x, 240.0), &failures)
+    U/check(cast<ptr<UInt8>>("content/w"), U/near(tree\nodes[content]\rect\w, 1040.0), &failures)
+    U/check(cast<ptr<UInt8>>("list/grow"), tree\nodes[listv]\rect\h > 100.0, &failures)
+    U/check(cast<ptr<UInt8>>("overlay/center"), U/near(tree\nodes[dialog]\rect\x, 400.0) &&
+            U/near(tree\nodes[dialog]\rect\y, 270.0), &failures)
+
+    // --- paint --------------------------------------------------------------
+    let built: Bool = UI/Paint/build(tree, theme, list)
+    print("paint", built, list\count, list\overflow)
+    U/check(cast<ptr<UInt8>>("paint/ok"), built && list\overflow == 0, &failures)
+    U/check(cast<ptr<UInt8>>("paint/volume"), list\count >= 60, &failures)
+    U/check(cast<ptr<UInt8>>("paint/text"), U/kind/count(cmds, list\count, UI/Cmd/Text) >= 12, &failures)
+    U/check(cast<ptr<UInt8>>("paint/clip"), U/kind/count(cmds, list\count, UI/Cmd/Clip/Push) >= 2, &failures)
+    U/check(cast<ptr<UInt8>>("paint/shadow"), U/kind/count(cmds, list\count, UI/Cmd/Shadow) >= 2, &failures)
+    U/check(cast<ptr<UInt8>>("paint/canvas"), U/kind/count(cmds, list\count, UI/Cmd/Image) >= 1, &failures)
+    U/check(cast<ptr<UInt8>>("paint/button"), U/kind/count(cmds, list\count, UI/Cmd/Text) >= 1, &failures)
+
+    // --- dark theme repaint is stable --------------------------------------
+    let light/count: UInt32 = list\count
+    UI/Theme/dark(theme)
+    UI/List/reset(list)
+    let dark/built: Bool = UI/Paint/build(tree, theme, list)
+    print("dark", dark/built, list\count, light/count)
+    U/check(cast<ptr<UInt8>>("dark/ok"), dark/built && list\count == light/count, &failures)
+    UI/Theme/light(theme)
+    UI/List/reset(list)
+    UI/Paint/build(tree, theme, list)
+
+    // --- toggle click -------------------------------------------------------
+    count = 0
+    let clicked: Bool = U/click(tree, actions, 64, &count, &tree\nodes[toggle])
+    print("toggle", clicked, count, actions[0]\kind, actions[0]\value,
+          (tree\nodes[toggle]\flags & UI/Node/Flag/Checked) != 0)
+    U/check(cast<ptr<UInt8>>("toggle/click"), clicked && count == 1 &&
+            actions[0]\kind == UI/Action/Toggle, &failures)
+    U/check(cast<ptr<UInt8>>("toggle/off"), (tree\nodes[toggle]\flags & UI/Node/Flag/Checked) == 0, &failures)
+
+    // --- slider drag --------------------------------------------------------
+    var ev: UI/Event
+    ev\kind = UI/Event/Mouse/Down
+    ev\flags = 0
+    ev\x = tree\nodes[slider]\rect\x
+    ev\y = tree\nodes[slider]\rect\y + tree\nodes[slider]\rect\h * 0.5
+    ev\dx = 0.0
+    ev\dy = 0.0
+    ev\button = 0
+    ev\key = 0
+    ev\mods = 0
+    ev\codepoint = 0
+    ev\text = nil
+    ev\text/length = 0
+    ev\selection/start = 0
+    ev\selection/end = 0
+    UI/Event/dispatch(tree, &ev, actions, 64, &count)
+    ev\kind = UI/Event/Mouse/Move
+    ev\x = tree\nodes[slider]\rect\x + tree\nodes[slider]\rect\w * 0.25
+    count = 0
+    UI/Event/dispatch(tree, &ev, actions, 64, &count)
+    ev\kind = UI/Event/Mouse/Up
+    UI/Event/dispatch(tree, &ev, actions, 64, &count)
+    print("slider", tree\nodes[slider]\value, count, actions[0]\kind)
+    U/check(cast<ptr<UInt8>>("slider/value"), U/near(tree\nodes[slider]\value, 25.0), &failures)
+    U/check(cast<ptr<UInt8>>("slider/change"), actions[0]\kind == UI/Action/Change, &failures)
+
+    // --- text field edit and submit ----------------------------------------
+    count = 0
+    print("field/rect", tree\nodes[field]\rect\x, tree\nodes[field]\rect\y,
+          tree\nodes[field]\rect\w, tree\nodes[field]\rect\h)
+    print("footer/rect", tree\nodes[footer]\rect\x, tree\nodes[footer]\rect\y,
+          tree\nodes[footer]\rect\w, tree\nodes[footer]\rect\h)
+    print("send/rect", tree\nodes[send]\rect\x, tree\nodes[send]\rect\y,
+          tree\nodes[send]\rect\w, tree\nodes[send]\rect\h)
+    print("field/hit", UI/Event/hit(tree,
+          tree\nodes[field]\rect\x + tree\nodes[field]\rect\w * 0.5,
+          tree\nodes[field]\rect\y + tree\nodes[field]\rect\h * 0.5), field, tree\focus)
+    U/click(tree, actions, 64, &count, &tree\nodes[field])
+    print("field/focus", tree\focus)
+    U/check(cast<ptr<UInt8>>("field/focus"), tree\focus == field, &failures)
+    UI/Widgets/TextField/caret/set(tree, field, 3)
+    UI/Widgets/TextField/insert(tree, field, cast<ptr<UInt8>>("!"), 1)
+    print("field", tree\nodes[field]\text/length, U/text[3])
+    U/check(cast<ptr<UInt8>>("field/edit"), tree\nodes[field]\text/length == 4 && U/text[3] == 33, &failures)
+    ev\kind = UI/Event/Key/Down
+    ev\key = UI/Key/Enter
+    ev\mods = 0
+    ev\text = nil
+    ev\text/length = 0
+    count = 0
+    UI/Event/dispatch(tree, &ev, actions, 64, &count)
+    U/check(cast<ptr<UInt8>>("field/submit"), count == 1 && actions[0]\kind == UI/Action/Submit, &failures)
+
+    // --- keyboard focus -----------------------------------------------------
+    UI/Event/focus/set(tree, UI/Node/None)
+    ev\kind = UI/Event/Key/Down
+    ev\key = UI/Key/Tab
+    count = 0
+    UI/Event/dispatch(tree, &ev, actions, 64, &count)
+    print("focus", tree\focus)
+    U/check(cast<ptr<UInt8>>("focus/tab"), tree\focus != UI/Node/None &&
+            (tree\nodes[tree\focus]\state & UI/Node/State/Focus) != 0, &failures)
+
+    // --- menu selection -----------------------------------------------------
+    print("menu", tree\nodes[menu]\select, tree\nodes[menu]\state)
+    U/check(cast<ptr<UInt8>>("menu/shown"), (tree\nodes[menu]\state & UI/Node/State/Open) != 0, &failures)
+    U/check(cast<ptr<UInt8>>("chart/series"), tree\nodes[chart]\series/count == 5, &failures)
+    U/check(cast<ptr<UInt8>>("canvas/node"), tree\nodes[canvas]\kind == UI/Node/Kind/Canvas, &failures)
+
+    if failures == 0 {
+        print("RESULT PASS")
+        return 0
+    }
+    print("RESULT FAIL", failures)
+    return 1
+}

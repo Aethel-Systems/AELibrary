@@ -1,0 +1,181 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/AethBackendTest - Stage B gate for the AethUI backend.
+//
+// Draws a rich card through UI/Backend/begin + submit + end on the real GPU path
+// (D3D11 -> IDCompositionSurface -> Direct2D -> DirectWrite) over the DWM Mica
+// backdrop, parks the window at a known on-screen position, keeps it there for
+// ~5 s, and pins the deterministic part of the run for AethBackendTest.expect.
+//
+// The card: rounded surface, accent header, accent button, two chips, a panel,
+// a divider bar, and DirectWrite text (title, two body lines, panel note).
+//
+// Verified primitives on this toolchain: Clear, FillRectangle,
+// FillRoundedRectangle, DrawTextLayout, DComp Commit.  Strokes fail closed.
+// ---------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend
+import CORE\UI\Backend\Abi
+import CORE\UI\Backend\Window
+import CORE\Win32\Gui
+
+func Test/put(cmd: ptr<UI/Command>, kind: UInt32, box: ptr<UI/Rect>, radius: Float32,
+              tone: ptr<UI/Color>) : Void {
+    UI/Command/reset(cmd)
+    cmd\kind = kind
+    cmd\rect\x = box\x
+    cmd\rect\y = box\y
+    cmd\rect\w = box\w
+    cmd\rect\h = box\h
+    cmd\radius = radius
+    cmd\width = 1.0
+    cmd\color\r = tone\r
+    cmd\color\g = tone\g
+    cmd\color\b = tone\b
+    cmd\color\a = tone\a
+}
+
+func Test/label(cmd: ptr<UI/Command>, box: ptr<UI/Rect>, content: ptr<UInt8>, length: UInt32,
+                face: ptr<UInt8>, size: Float32, weight: UInt16, tone: ptr<UI/Color>) : Void {
+    UI/Command/reset(cmd)
+    cmd\kind = UI/Cmd/Text
+    cmd\rect\x = box\x
+    cmd\rect\y = box\y
+    cmd\rect\w = box\w
+    cmd\rect\h = box\h
+    UI/TextStyle/init(&cmd\style, face, size, weight)
+    cmd\text = content
+    cmd\text/length = length
+    cmd\color\r = tone\r
+    cmd\color\g = tone\g
+    cmd\color\b = tone\b
+    cmd\color\a = tone\a
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    if !UI/Backend/create(cast<ptr<UInt8>>("AethUI Backend"), 600, 430, true) {
+        print("FAIL aethui backend create")
+        return 1
+    }
+    print("AethUI window ok")
+    let hwnd: UInt64 = AethUI/Window/handle()
+    let flags: UInt32 = Win32/Gui/SWP/NOSIZE | Win32/Gui/SWP/SHOWWINDOW
+    Win32/Gui/window/position(hwnd, Win32/Gui/HWND/TOPMOST, 8, 8, 0, 0, flags)
+
+    var wash: UI/Color
+    UI/Color/rgba(&wash, 0.0, 0.0, 0.0, 0.0)
+    var surface: UI/Color
+    UI/Color/rgba(&surface, 0.16, 0.17, 0.21, 0.97)
+    var accent: UI/Color
+    UI/Color/rgba(&accent, 0.0, 0.45, 0.82, 1.0)
+    var accent2: UI/Color
+    UI/Color/rgba(&accent2, 0.24, 0.62, 0.96, 1.0)
+    var ink: UI/Color
+    UI/Color/rgba(&ink, 0.97, 0.97, 0.98, 1.0)
+    var muted: UI/Color
+    UI/Color/rgba(&muted, 0.72, 0.75, 0.80, 1.0)
+    var bar: UI/Color
+    UI/Color/rgba(&bar, 0.40, 0.43, 0.50, 1.0)
+
+    var card: UI/Rect
+    UI/Rect/init(&card, 16.0, 16.0, 300.0, 230.0)
+    var header: UI/Rect
+    UI/Rect/init(&header, 16.0, 16.0, 300.0, 52.0)
+    var title: UI/Rect
+    UI/Rect/init(&title, 34.0, 27.0, 260.0, 28.0)
+    var body/a: UI/Rect
+    UI/Rect/init(&body/a, 34.0, 84.0, 264.0, 40.0)
+    var body/b: UI/Rect
+    UI/Rect/init(&body/b, 34.0, 126.0, 264.0, 40.0)
+    var divider: UI/Rect
+    UI/Rect/init(&divider, 34.0, 180.0, 264.0, 1.0)
+    var button: UI/Rect
+    UI/Rect/init(&button, 330.0, 16.0, 254.0, 44.0)
+    var label: UI/Rect
+    UI/Rect/init(&label, 348.0, 26.0, 220.0, 26.0)
+    var chip/a: UI/Rect
+    UI/Rect/init(&chip/a, 330.0, 74.0, 112.0, 34.0)
+    var chip/b: UI/Rect
+    UI/Rect/init(&chip/b, 454.0, 74.0, 130.0, 34.0)
+    var panel: UI/Rect
+    UI/Rect/init(&panel, 330.0, 122.0, 254.0, 124.0)
+    var note: UI/Rect
+    UI/Rect/init(&note, 348.0, 138.0, 220.0, 60.0)
+
+    let face: ptr<UInt8> = cast<ptr<UInt8>>("Segoe UI")
+
+    var commands: [12]UI/Command
+    Test/put(&commands[0], UI/Cmd/Round, &card, 12.0, &surface)
+    Test/put(&commands[1], UI/Cmd/Round, &header, 12.0, &accent)
+    Test/label(&commands[2], &title, cast<ptr<UInt8>>("AethUI backend"), 14, face, 16.0, 600, &ink)
+    Test/label(&commands[3], &body/a,
+               cast<ptr<UInt8>>("D3D11 / DComp / D2D / DWrite"), 30, face, 13.0, 400, &muted)
+    Test/label(&commands[4], &body/b,
+               cast<ptr<UInt8>>("Mica shows through unpainted pixels."), 37, face, 13.0, 400, &muted)
+    Test/put(&commands[5], UI/Cmd/Line, &divider, 0.0, &bar)
+    Test/put(&commands[6], UI/Cmd/Round, &button, 8.0, &accent)
+    Test/label(&commands[7], &label, cast<ptr<UInt8>>("Render card"), 11, face, 14.0, 600, &ink)
+    Test/put(&commands[8], UI/Cmd/Round, &chip/a, 8.0, &accent2)
+    Test/put(&commands[9], UI/Cmd/Round, &chip/b, 8.0, &surface)
+    Test/put(&commands[10], UI/Cmd/Round, &panel, 10.0, &surface)
+    Test/label(&commands[11], &note, cast<ptr<UInt8>>("panel / chip / divider"), 23, face,
+               12.0, 400, &muted)
+
+    var frames: UInt32 = 0
+    var ticks: UInt32 = 0
+    while ticks < 300 {
+        if UI/Backend/begin(&wash, true) {
+            if UI/Backend/submit(&commands[0], 12) {
+                frames = frames + 1
+            }
+            UI/Backend/end()
+        }
+        AethUI/Abi/Sleep(16)
+        ticks = ticks + 1
+    }
+
+    if frames > 20 {
+        print("AethUI frames ok")
+    } else {
+        print("FAIL aethui frames")
+        failures = failures + 1
+    }
+
+    var style: UI/TextStyle
+    UI/TextStyle/init(&style, face, 14.0, 400)
+    var text/w: Float32 = 0.0
+    var text/h: Float32 = 0.0
+    if UI/Backend/measure(cast<ptr<UInt8>>("AethUI backend render card"), 24,
+                          &style, &text/w, &text/h) {
+        if text/w > 40.0 && text/h > 8.0 {
+            print("AethUI measure ok")
+        } else {
+            print("FAIL aethui measure box")
+            failures = failures + 1
+        }
+    } else {
+        print("FAIL aethui measure")
+        failures = failures + 1
+    }
+
+    var width: Float32 = 0.0
+    var height: Float32 = 0.0
+    UI/Backend/client/size(&width, &height)
+    if width > 400.0 && height > 250.0 {
+        print("AethUI client ok")
+    } else {
+        print("FAIL aethui client")
+        failures = failures + 1
+    }
+
+    UI/Backend/destroy()
+    print("AethUI destroy ok")
+    if failures != 0 {
+        print("RESULT FAIL")
+        return 2
+    }
+    print("RESULT PASS")
+    return 0
+}

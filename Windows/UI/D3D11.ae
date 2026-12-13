@@ -1,0 +1,60 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/UI/D3D11 - the D3D11 device the AethUI renderer draws with.
+//
+// One device, one immediate context, BGRA support on (D2D interop needs it).
+// Hardware first, WARP second: a machine without a usable adapter (or a remote
+// session) still renders, just in software.
+// -----------------------------------------------------------------------------
+
+import CORE\Win32\Com
+import CORE\UI\Backend\Abi
+
+use "../ABI/d3d11.aecb"
+
+let AethUI/D3D11/SDK/Version: UInt32 = 7
+let AethUI/D3D11/Driver/Hardware: UInt32 = 1
+let AethUI/D3D11/Driver/Warp: UInt32 = 5
+let AethUI/D3D11/Create/BGRA: UInt32 = 0x20
+let AethUI/D3D11/Create/Bgra/Srgb: UInt32 = 0x20 | 0x100
+
+@link(dll: "d3d11", symbol: "D3D11CreateDevice")
+extern func AethUI/D3D11/CreateDevice(adapter: UInt64, driver/type: UInt32, software: UInt64,
+                                      flags: UInt32, levels: ptr<UInt32>, count: UInt32,
+                                      sdk: UInt32, device: ptr<UInt64>, level: ptr<UInt32>,
+                                      context: ptr<UInt64>) : Int32
+
+// Create the device/context pair.  Writes 0 on failure.
+func AethUI/D3D11/create/type(device: ptr<UInt64>, context: ptr<UInt64>,
+                              driver: UInt32) : Bool {
+    if device == nil || context == nil {
+        return false
+    }
+    device[0] = 0
+    context[0] = 0
+    var level: UInt32 = 0
+    let status: Int32 = AethUI/D3D11/CreateDevice(0, driver, 0,
+                                                  AethUI/D3D11/Create/BGRA, nil, 0,
+                                                  AethUI/D3D11/SDK/Version,
+                                                  device, &level, context)
+    if status != 0 {
+        return false
+    }
+    return device[0] != 0 && context[0] != 0
+}
+
+// Create the device/context pair.  Hardware first, WARP second: a machine
+// without a usable adapter (or a remote session) still renders, just in
+// software.
+func AethUI/D3D11/create(device: ptr<UInt64>, context: ptr<UInt64>) : Bool {
+    if AethUI/D3D11/create/type(device, context, AethUI/D3D11/Driver/Hardware) {
+        return true
+    }
+    return AethUI/D3D11/create/type(device, context, AethUI/D3D11/Driver/Warp)
+}
+
+// Release a D3D11 object (device or context).
+func AethUI/D3D11/release(object: UInt64) : Void {
+    if object != 0 {
+        Win32/Com/release(object)
+    }
+}

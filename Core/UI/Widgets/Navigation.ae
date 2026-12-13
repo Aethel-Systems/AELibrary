@@ -1,0 +1,102 @@
+// AELibrary/Core/UI/Widgets/Navigation - tab bar, sidebar and navigation lists.
+
+import CORE\String
+import CORE\UI\Types
+import CORE\UI\Node
+import CORE\UI\Theme
+import CORE\UI\Widgets\Text
+
+func UI/Widgets/Navigation/add/tab(tree: ptr<UI/Tree>, parent: Int32) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/TabBar)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Node/set/measured(n, 0.0, 40.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    n\padding\left = 4.0
+    n\padding\right = 4.0
+    n\gap = 4.0
+    n\align = UI/Node/Align/Stretch
+    return index
+}
+
+func UI/Widgets/Navigation/add/tab/item(tree: ptr<UI/Tree>, bar: Int32, label: ptr<UInt8>) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, bar, UI/Node/Kind/Text)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    let length: UInt32 = Str/Len(label) as UInt32
+    UI/Node/set/text(n, label, length)
+    UI/Theme/style(UI/Theme/Text/Button, &n\style)
+    var w: Float32 = (length as Float32) * n\style\size * 0.55 + 28.0
+    if w < 80.0 {
+        w = 80.0
+    }
+    UI/Node/set/measured(n, w, 32.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    if UI/Tree/child/count(tree, bar) == 1 {
+        UI/Node/set/state(n, UI/Node/State/Selected, true)
+    }
+    return index
+}
+
+func UI/Widgets/Navigation/add/sidebar(tree: ptr<UI/Tree>, parent: Int32) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/Sidebar)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Node/set/measured(n, 220.0, 0.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    n\grow = 1.0
+    n\gap = 2.0
+    n\padding\left = 6.0
+    n\padding\right = 6.0
+    n\padding\top = 8.0
+    n\radius = 8.0
+    return index
+}
+
+func UI/Widgets/Navigation/add/sidebar/item(tree: ptr<UI/Tree>, bar: Int32, label: ptr<UInt8>) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, bar, UI/Node/Kind/Text)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    let length: UInt32 = Str/Len(label) as UInt32
+    UI/Node/set/text(n, label, length)
+    UI/Theme/style(UI/Theme/Text/Body, &n\style)
+    UI/Node/set/measured(n, 0.0, 34.0)
+    UI/Node/set/pad(n, 12.0, 8.0, 12.0, 8.0)
+    UI/Node/set/align(n, UI/Node/Align/Stretch)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    if UI/Tree/child/count(tree, bar) == 1 {
+        UI/Node/set/state(n, UI/Node/State/Selected, true)
+    }
+    return index
+}
+
+func UI/Widgets/Navigation/add(tree: ptr<UI/Tree>, parent: Int32) : Int32 {
+    return UI/Widgets/Navigation/add/sidebar(tree, parent)
+}
+
+func UI/Widgets/Navigation/add/item(tree: ptr<UI/Tree>, bar: Int32, label: ptr<UInt8>) : Int32 {
+    return UI/Widgets/Navigation/add/sidebar/item(tree, bar, label)
+}
+
+func UI/Widgets/Navigation/select(tree: ptr<UI/Tree>, bar: Int32, ordinal: UInt32) : Bool {
+    if !UI/Node/valid(tree, bar) {
+        return false
+    }
+    tree\nodes[bar]\select = ordinal
+    var child: Int32 = tree\nodes[bar]\first/child
+    var at: UInt32 = 0
+    while child != UI/Node/None {
+        UI/Node/set/state(&tree\nodes[child], UI/Node/State/Selected, at == ordinal)
+        at = at + 1
+        child = tree\nodes[child]\next/sibling
+    }
+    return true
+}

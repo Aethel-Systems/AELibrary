@@ -1,0 +1,1192 @@
+﻿// -----------------------------------------------------------------------------
+// AELibrary/Windows/UI/Backend - AethUI Windows backend: the contract.
+//
+// This module is the ONLY place that defines UI/Backend/* (see
+// Core/UI/Backend/Interface.ae); Window/Event/Theme/Ime/Chrome/D2D/DWrite/DXGI/
+// DComp/D3D11 provide the helpers.
+//
+// Frame pipeline:
+//
+//   create()  -> native window + DWM backdrop (Window, Theme)
+//   begin()   -> lazily build D3D11 -> DXGI device -> composition swap chain ->
+//                DirectComposition tree -> D2D device context -> DWrite factory,
+//                then BeginDraw on the context that targets the swap-chain buffer
+//   submit()  -> walk the UI/Command stream (Clear/Fill/Round/Stroke/Line/Shadow/
+//                Gradient/Text/Clip/Transform/Border; Image and Blur fail closed)
+//   end()     -> DrawRoundedRectangle/self-drawn title bar, EndDraw,
+//                SwapChain->Present(1,0), IDCompositionDevice->Commit()
+//
+// The client area is deliberately *not* cleared when Core asks for a
+// translucent frame, so the DWM Mica/Acrylic backdrop is what shows through the
+// untouched pixels.
+// -----------------------------------------------------------------------------
+
+import CORE\NT\Text
+import CORE\UI\Types
+import CORE\UI\Backend\Abi
+import CORE\UI\Backend\Event
+import CORE\UI\Backend\Window
+import CORE\UI\Backend\Theme
+import CORE\UI\Backend\Ime
+import CORE\UI\Backend\Chrome
+import CORE\UI\Backend\D2D
+import CORE\UI\Backend\DWrite
+import CORE\UI\Backend\D3D11
+import CORE\UI\Backend\DXGI
+import CORE\UI\Backend\DComp
+import CORE\Win32\Gui
+import CORE\Win32\Gdi
+
+let UI/Backend/Text/Limit: UInt32 = 1023
+
+// --- renderer state (every global carries an initializer) -------------------
+
+var UI/Backend/Render/Ready: Bool = false
+// DirectWrite text: CreateTextFormat takes `fontSize` as an inline FLOAT in a
+// stack argument slot, which is the shape this toolchain loses arguments in.
+// DWrite.ae now passes a Float32 variable plus the required "en-us" locale and
+// that path is verified, so text is on.
+var UI/Backend/Text/On: Bool = true
+// Per-command trace for diagnosing a stalled frame: prints the kind before each
+// dispatch.  Off in normal runs.
+var UI/Backend/Trace: Bool = false
+var UI/Backend/Render/Device: UInt64 = 0
+var UI/Backend/Render/Immediate: UInt64 = 0
+var UI/Backend/Render/Dxgi/Device: UInt64 = 0
+var UI/Backend/Render/Adapter: UInt64 = 0
+var UI/Backend/Render/Factory: UInt64 = 0
+var UI/Backend/Render/Swap: UInt64 = 0
+var UI/Backend/Render/Bitmap: UInt64 = 0
+var UI/Backend/Render/Compositor: UInt64 = 0
+var UI/Backend/Render/Target: UInt64 = 0
+var UI/Backend/Render/Visual: UInt64 = 0
+var UI/Backend/Render/Context/2d: UInt64 = 0
+var UI/Backend/Render/Writer: UInt64 = 0
+var UI/Backend/Render/Width: UInt32 = 0
+var UI/Backend/Render/Height: UInt32 = 0
+var UI/Backend/Render/Scaling: UInt32 = 0
+var UI/Backend/Render/Depth/Transform: UInt32 = 0
+var UI/Backend/Render/Depth/Clip: UInt32 = 0
+var UI/Backend/Render/Frame/Open: Bool = false
+// Last failing step (0 = none) and its HRESULT.  Diagnostics only: the success
+// path prints nothing, so the tests' pinned output does not move.
+var UI/Backend/Render/Status: UInt64 = 0
+var UI/Backend/Render/Status/Code: UInt64 = 0
+
+
+// ---------------------------------------------------------------------------
+// Lifetime.
+// ---------------------------------------------------------------------------
+
+func UI/Backend/title/store(title: ptr<UInt8>) : Void {
+    let buffer: ptr<UInt8> = AethUI/Abi/block/at(AethUI/Abi/Title/Offset)
+    if buffer == nil || title == nil {
+        AethUI/Abi/Session/Title/Length = 0
+        return
+    }
+    let length: UInt32 = AethUI/Abi/text/length(title, AethUI/Abi/Title/Limit - 1)
+    AethUI/Abi/Session/Title/Length = AethUI/Abi/text/copy(buffer, AethUI/Abi/Title/Limit,
+                                                          title, length)
+}
+
+func UI/Backend/create(title: ptr<UInt8>, width: Int32, height: Int32, dark: Bool) : Bool {
+    if !AethUI/Abi/boot() {
+        return false
+    }
+    if AethUI/Abi/Session/Created {
+        return false
+    }
+    AethUI/Event/drain()
+    AethUI/Abi/Session/Forced = dark
+    AethUI/Abi/Session/Dark = dark
+    AethUI/Abi/Session/Cursor = UI/Cursor/Arrow
+    AethUI/Abi/Session/Density = 1.0
+    AethUI/Abi/Session/Ime = false
+    AethUI/Abi/Session/High = 0
+    AethUI/Abi/Session/Translucent = false
+    UI/Backend/title/store(title)
+    if !AethUI/Window/create(title, width, height) {
+        return false
+    }
+    return true
+}
+
+func UI/Backend/destroy() : Void {
+    if !AethUI/Abi/live() {
+        return
+    }
+    AethUI/Window/destroy()
+    UI/Backend/Render/Frame/Open = false
+}
+
+// ---------------------------------------------------------------------------
+// Event pump.
+// ---------------------------------------------------------------------------
+
+func UI/Backend/poll(event: ptr<UI/Event>) : Bool {
+    if event == nil {
+        return false
+    }
+    if !AethUI/Abi/live() || !AethUI/Abi/Session/Created {
+        AethUI/Event/reset(event)
+        return false
+    }
+    if AethUI/Event/pop(event) {
+        return true
+    }
+    AethUI/Window/pump()
+    if AethUI/Event/pop(event) {
+        return true
+    }
+    AethUI/Event/reset(event)
+    return false
+}
+
+func UI/Backend/wait(milliseconds: UInt32) : Void {
+    AethUI/Window/wait(milliseconds)
+}
+
+// ---------------------------------------------------------------------------
+// Environment facts.
+// ---------------------------------------------------------------------------
+
+func UI/Backend/scale() : Float32 {
+    return AethUI/Abi/scale()
+}
+
+func UI/Backend/dark() : Bool {
+    if !AethUI/Abi/live() {
+        return false
+    }
+    return AethUI/Abi/Session/Dark
+}
+
+func UI/Backend/accent(out: ptr<UI/Color>) : Bool {
+    return AethUI/Theme/accent(out)
+}
+
+func UI/Backend/client/size(width: ptr<Float32>, height: ptr<Float32>) : Void {
+    if !AethUI/Abi/live() {
+        return
+    }
+    if width != nil {
+        width[0] = AethUI/Abi/dip(AethUI/Abi/window/width())
+    }
+    if height != nil {
+        height[0] = AethUI/Abi/dip(AethUI/Abi/window/height())
+    }
+}
+
+func UI/Backend/set/title(title: ptr<UInt8>) : Void {
+    if title == nil || !AethUI/Abi/live() {
+        return
+    }
+    UI/Backend/title/store(title)
+    let hwnd: UInt64 = AethUI/Abi/Session/Hwnd
+    if hwnd != 0 {
+        Win32/Gui/window/text/set(hwnd, title)
+    }
+}
+
+func UI/Backend/set/cursor(kind: UInt32) : Void {
+    if !AethUI/Abi/live() {
+        return
+    }
+    AethUI/Window/cursor/set(kind)
+}
+
+func UI/Backend/request/redraw() : Void {
+    AethUI/Window/redraw()
+}
+
+// ===========================================================================
+// Renderer.
+// ===========================================================================
+
+func UI/Backend/render/matrix(level: UInt32) : ptr<AethUI/D2D/Matrix> {
+    let base: ptr<AethUI/D2D/Matrix> = cast<ptr<AethUI/D2D/Matrix>>(
+        AethUI/Abi/block/at(AethUI/Abi/Matrix/Offset))
+    if base == nil {
+        return nil
+    }
+    return &base[level as UInt64]
+}
+
+func UI/Backend/render/identity() : Void {
+    let slot: ptr<AethUI/D2D/Matrix> = UI/Backend/render/matrix(0)
+    if slot == nil {
+        return
+    }
+    AethUI/D2D/matrix/identity(slot)
+    // The swap-chain back buffer is in device pixels and the D2D context runs at
+    // 96 dpi, so the base transform is the display scale: everything drawn above
+    // this point speaks logical pixels (DIP), as the contract says.
+    let density: Float32 = AethUI/Abi/scale()
+    slot\m11 = density
+    slot\m22 = density
+}
+
+// Record a failing step and its HRESULT.  Only failure paths print, so the tests'
+// pinned stdout is untouched on a healthy run.
+func UI/Backend/render/fail(step: UInt32, status: UInt64) : Bool {
+    UI/Backend/Render/Status = step as UInt64
+    UI/Backend/Render/Status/Code = AethUI/Abi/hresult/code(status)
+    print("render fail step", step as UInt64, "hresult", UI/Backend/Render/Status/Code)
+    return false
+}
+
+// Create the composition swap chain.
+//
+// DXGI_SCALING_STRETCH is the documented scaling mode for a swap chain handed to
+// DirectComposition; NONE and ASPECT_RATIO_STRETCH are only attempted if DXGI
+// rejects it.  Every attempt's HRESULT is printed when the first one fails, so a
+// rejection can never be reported as a bare "false".
+func UI/Backend/render/swap/create(width: UInt32, height: UInt32, out: ptr<UInt64>) : Bool {
+    if out == nil {
+        return false
+    }
+    let factory: UInt64 = UI/Backend/Render/Factory
+    let dxgi/device: UInt64 = UI/Backend/Render/Dxgi/Device
+    var status: UInt64 = AethUI/DXGI/swap/create/status(factory, dxgi/device, width, height,
+                                                        AethUI/DXGI/Scaling/Stretch, out)
+    UI/Backend/Render/Scaling = AethUI/DXGI/Scaling/Stretch
+    if !AethUI/Abi/hresult/ok(status) || out[0] == 0 {
+        print("swap stretch hresult", AethUI/Abi/hresult/code(status),
+              "size", width as UInt64, height as UInt64)
+        status = AethUI/DXGI/swap/create/status(factory, dxgi/device, width, height,
+                                                AethUI/DXGI/Scaling/None, out)
+        UI/Backend/Render/Scaling = AethUI/DXGI/Scaling/None
+    }
+    if !AethUI/Abi/hresult/ok(status) || out[0] == 0 {
+        print("swap none hresult", AethUI/Abi/hresult/code(status))
+        status = AethUI/DXGI/swap/create/status(factory, dxgi/device, width, height,
+                                                AethUI/DXGI/Scaling/Aspect/Ratio, out)
+        UI/Backend/Render/Scaling = AethUI/DXGI/Scaling/Aspect/Ratio
+    }
+    if !AethUI/Abi/hresult/ok(status) || out[0] == 0 {
+        // The desc every attempt used; together with the HRESULT above this names
+        // the exact rejected configuration.
+        print("swap aspect hresult", AethUI/Abi/hresult/code(status),
+              "width", width as UInt64, "height", height as UInt64,
+              "format B8G8R8A8_UNORM(87) buffers 2 usage 32 effect 3 alpha 1")
+        return UI/Backend/render/fail(5, status)
+    }
+    return true
+}
+
+// Build the whole GPU stack.  Idempotent; returns true when it is usable.
+//
+//   D3D11 device (BGRA, hardware then WARP)
+//     -> IDXGIDevice -> IDXGIAdapter -> IDXGIFactory2 (same adapter!)
+//     -> CreateSwapChainForComposition (B8G8R8A8, 2 buffers, flip sequential,
+//        premultiplied, scaling STRETCH)
+//   D2D factory -> ID2D1Device -> ID2D1DeviceContext
+//     -> target bitmap wrapping swap-chain buffer 0 -> SetTarget
+//   DComp device from the IDXGIDevice -> target for the HWND -> visual
+//     -> SetContent(swap chain) -> SetRoot -> Commit
+//
+// No IDCompositionSurface is created.  An open surface update deadlocks as soon
+// as D2D flushes internally (which it does after a handful of primitives); a
+// swap-chain back buffer has no such update window, so any number of draws and
+// any D2D internal flush inside a frame is safe.
+func UI/Backend/render/start() : Bool {
+    if UI/Backend/Render/Ready {
+        return true
+    }
+    let hwnd: UInt64 = AethUI/Abi/Session/Hwnd
+    if hwnd == 0 {
+        return false
+    }
+    let width: UInt32 = AethUI/Abi/Session/Width
+    let height: UInt32 = AethUI/Abi/Session/Height
+    if width == 0 || height == 0 {
+        return false
+    }
+
+    var device: UInt64 = 0
+    var immediate: UInt64 = 0
+    if !AethUI/D3D11/create(&device, &immediate) {
+        return UI/Backend/render/fail(1, 0)
+    }
+    UI/Backend/Render/Device = device
+    UI/Backend/Render/Immediate = immediate
+
+    var dxgi/device: UInt64 = 0
+    if !AethUI/DXGI/device/of(device, &dxgi/device) {
+        return UI/Backend/render/fail(2, 0)
+    }
+    UI/Backend/Render/Dxgi/Device = dxgi/device
+
+    var adapter: UInt64 = 0
+    if !AethUI/DXGI/adapter/of(dxgi/device, &adapter) {
+        return UI/Backend/render/fail(3, 0)
+    }
+    UI/Backend/Render/Adapter = adapter
+
+    var factory: UInt64 = 0
+    if !AethUI/DXGI/factory/of(adapter, &factory) {
+        return UI/Backend/render/fail(4, 0)
+    }
+    UI/Backend/Render/Factory = factory
+
+    var swap: UInt64 = 0
+    if !UI/Backend/render/swap/create(width, height, &swap) {
+        return false
+    }
+    UI/Backend/Render/Swap = swap
+    UI/Backend/Render/Width = width
+    UI/Backend/Render/Height = height
+
+    var d2d/factory: UInt64 = 0
+    if !AethUI/D2D/factory/create(&d2d/factory) {
+        return UI/Backend/render/fail(10, 0)
+    }
+    var d2d/device: UInt64 = 0
+    if !AethUI/D2D/device/create(d2d/factory, dxgi/device, &d2d/device) {
+        return UI/Backend/render/fail(11, 0)
+    }
+    var context: UInt64 = 0
+    if !AethUI/D2D/context/create(d2d/device, &context) {
+        return UI/Backend/render/fail(12, 0)
+    }
+    UI/Backend/Render/Context/2d = context
+
+    var compositor: UInt64 = 0
+    if !AethUI/DComp/create(dxgi/device, &compositor) {
+        return UI/Backend/render/fail(13, 0)
+    }
+    UI/Backend/Render/Compositor = compositor
+
+    var target: UInt64 = 0
+    if !AethUI/DComp/target(compositor, hwnd, &target) {
+        return UI/Backend/render/fail(14, 0)
+    }
+    UI/Backend/Render/Target = target
+
+    var visual: UInt64 = 0
+    if !AethUI/DComp/visual(compositor, &visual) {
+        return UI/Backend/render/fail(15, 0)
+    }
+    UI/Backend/Render/Visual = visual
+
+    if !AethUI/DComp/target/root(target, visual) {
+        return UI/Backend/render/fail(16, 0)
+    }
+    if !UI/Backend/render/target() {
+        return false
+    }
+    if !AethUI/DComp/visual/content(visual, swap) {
+        return UI/Backend/render/fail(18, 0)
+    }
+
+    var writer: UInt64 = 0
+    if AethUI/DWrite/factory/create(&writer) {
+        UI/Backend/Render/Writer = writer
+    }
+    AethUI/DComp/commit(compositor)
+    UI/Backend/render/identity()
+    UI/Backend/Render/Depth/Transform = 0
+    UI/Backend/Render/Depth/Clip = 0
+    UI/Backend/Render/Ready = true
+    return true
+}
+
+// Bind swap-chain buffer 0 as the D2D context's target.  This is the only place
+// a target bitmap is created: once at start and once per resize, never per frame.
+func UI/Backend/render/target() : Bool {
+    let context: UInt64 = UI/Backend/Render/Context/2d
+    let swap: UInt64 = UI/Backend/Render/Swap
+    if context == 0 || swap == 0 {
+        return false
+    }
+    var surface: UInt64 = 0
+    let status: UInt64 = AethUI/DXGI/swap/buffer/status(swap, 0, &surface)
+    if !AethUI/Abi/hresult/ok(status) || surface == 0 {
+        return UI/Backend/render/fail(20, status)
+    }
+    var bitmap: UInt64 = 0
+    let made: Bool = AethUI/D2D/target/surface(context, surface, &bitmap)
+    AethUI/D2D/release(surface)
+    if !made {
+        return UI/Backend/render/fail(21, 0)
+    }
+    if !AethUI/D2D/target/set(context, bitmap) {
+        AethUI/D2D/release(bitmap)
+        return UI/Backend/render/fail(22, 0)
+    }
+    UI/Backend/Render/Bitmap = bitmap
+    return true
+}
+
+// Resize the swap chain and rebuild the target bitmap.  ResizeBuffers requires
+// that nothing holds a reference to a back buffer, so the D2D target is cleared
+// and the bitmap released before the call.
+func UI/Backend/render/resize() : Bool {
+    if !UI/Backend/Render/Ready {
+        return false
+    }
+    let width: UInt32 = AethUI/Abi/Session/Width
+    let height: UInt32 = AethUI/Abi/Session/Height
+    if width == 0 || height == 0 {
+        return false
+    }
+    if width == UI/Backend/Render/Width && height == UI/Backend/Render/Height &&
+       UI/Backend/Render/Bitmap != 0 {
+        return true
+    }
+    let context: UInt64 = UI/Backend/Render/Context/2d
+    if context != 0 {
+        AethUI/D2D/target/set(context, 0)
+    }
+    if UI/Backend/Render/Bitmap != 0 {
+        AethUI/D2D/release(UI/Backend/Render/Bitmap)
+        UI/Backend/Render/Bitmap = 0
+    }
+    let status: UInt64 = AethUI/DXGI/swap/resize/status(UI/Backend/Render/Swap,
+                                                        width, height)
+    if !AethUI/Abi/hresult/ok(status) {
+        return UI/Backend/render/fail(30, status)
+    }
+    UI/Backend/Render/Width = width
+    UI/Backend/Render/Height = height
+    if !UI/Backend/render/target() {
+        return false
+    }
+    AethUI/DComp/commit(UI/Backend/Render/Compositor)
+    return true
+}
+
+// The frame target must exist before BeginDraw.  It is created once by start()
+// and again after a resize, never per frame.
+func UI/Backend/render/acquire() : Bool {
+    if UI/Backend/Render/Bitmap != 0 {
+        return true
+    }
+    return UI/Backend/render/target()
+}
+// ===========================================================================
+// Command translation.
+// ===========================================================================
+
+// Built field by field: routing this through a helper that takes four inline
+// Floats (AethUI/D2D/rect/set) drops arguments on this toolchain, which left
+// every card with a garbage rectangle and painted nothing.
+func UI/Backend/render/box(command: ptr<UI/Command>, out: ptr<AethUI/D2D/Rect>) : Void {
+    let f: ptr<Float32> = cast<ptr<Float32>>(command)
+    out\left = f[2]
+    out\top = f[3]
+    out\right = f[2] + f[4]
+    out\bottom = f[3] + f[5]
+}
+
+func UI/Backend/render/round(command: ptr<UI/Command>, out: ptr<AethUI/D2D/Round>) : Void {
+    let f: ptr<Float32> = cast<ptr<Float32>>(command)
+    var radius: Float32 = f[6]
+    if radius < 0.0 {
+        radius = 0.0
+    }
+    out\rect\left = f[2]
+    out\rect\top = f[3]
+    out\rect\right = f[2] + f[4]
+    out\rect\bottom = f[3] + f[5]
+    out\radius/x = radius
+    out\radius/y = radius
+}
+
+// A shadow is a stack of concentric rounded rectangles with falling alpha: the
+// shape of a blur stage at a fraction of the cost.  The command carries the
+// radius, so nothing here takes an inline Float32 (a helper with a Float
+// parameter followed by a pointer loses the pointer on this toolchain, which is
+// why shadows used to draw nothing).
+func UI/Backend/render/shadow(context: UInt64, command: ptr<UI/Command>,
+                              box: ptr<AethUI/D2D/Rect>, tone: ptr<UI/Color>) : Void {
+    if context == 0 || command == nil || box == nil || tone == nil {
+        return
+    }
+    var radius: Float32 = command\radius
+    if radius < 0.0 {
+        radius = 0.0
+    }
+    let layers: UInt32 = 4
+    var layer: UInt32 = layers
+    while layer > 0 {
+        let spread: Float32 = layer as Float32
+        var shape: AethUI/D2D/Round
+        shape\rect\left = box\left - spread
+        shape\rect\top = box\top - spread + 1.0
+        shape\rect\right = box\right + spread
+        shape\rect\bottom = box\bottom + spread + 1.0
+        shape\radius/x = radius + spread
+        shape\radius/y = radius + spread
+        var shade: UI/Color
+        shade\r = tone\r
+        shade\g = tone\g
+        shade\b = tone\b
+        // Outer layers are fainter; the innermost carries most of the shadow.
+        let fade: Float32 = 0.12 + (layers as Float32 - spread) * 0.07
+        shade\a = tone\a * fade
+        UI/Backend/render/paint/round(context, &shape, &shade)
+        layer = layer - 1
+    }
+}
+
+// Linear gradient across the box, drawn as nested rounded slices.
+//
+// ID2D1LinearGradientBrush is not usable on this stack: CreateLinearGradientBrush
+// never returns (blocks with no CPU, whether the brush-properties argument is NULL
+// or explicit, from any frame).  A gradient built from nested rounded rects -
+// widest slice first in the end colour, each next slice narrower and closer to the
+// start colour - produces the same ramp, keeps the panel's rounded silhouette, and
+// uses only the FillRoundedRectangle path that is already proven.
+//
+// The angle (degrees, 0 = left to right) and radius come from the command, so only
+// pointers and integers cross this boundary.  cos/sin are folded by hand for the
+// four quadrants instead of pulling in libm; the dominant axis picks the slice
+// direction.
+func UI/Backend/render/gradient(context: UInt64, command: ptr<UI/Command>,
+                                box: ptr<AethUI/D2D/Rect>,
+                                from: ptr<UI/Color>, to: ptr<UI/Color>) : Void {
+    if context == 0 || command == nil || box == nil || from == nil || to == nil {
+        return
+    }
+    var angle: Float32 = command\gradient/angle
+    var radius: Float32 = command\radius
+    if radius < 0.0 {
+        radius = 0.0
+    }
+    var start: AethUI/D2D/Color
+    var finish: AethUI/D2D/Color
+    AethUI/D2D/color(&start, from)
+    AethUI/D2D/color(&finish, to)
+    if start\a <= 0.0 && finish\a <= 0.0 {
+        return
+    }
+    var sweep: Float32 = angle
+    var laps: UInt32 = 0
+    while sweep >= 360.0 && laps < 4 {
+        sweep = sweep - 360.0
+        laps = laps + 1
+    }
+    var whole: UInt32 = 0
+    if sweep >= 180.0 {
+        sweep = sweep - 180.0
+        whole = 1
+    }
+    var sine: Float32 = 0.0
+    var cosine: Float32 = 1.0
+    if sweep < 45.0 {
+        let t: Float32 = sweep * 0.017453292
+        sine = t - t * t * t * 0.16666667
+        cosine = 1.0 - t * t * 0.5
+    } else if sweep < 90.0 {
+        let t: Float32 = (90.0 - sweep) * 0.017453292
+        cosine = t - t * t * t * 0.16666667
+        sine = 1.0 - t * t * 0.5
+    } else if sweep < 135.0 {
+        let t: Float32 = (sweep - 90.0) * 0.017453292
+        cosine = 0.0 - (t - t * t * t * 0.16666667)
+        sine = 1.0 - t * t * 0.5
+    } else {
+        let t: Float32 = (180.0 - sweep) * 0.017453292
+        cosine = 0.0 - (1.0 - t * t * 0.5)
+        sine = t - t * t * t * 0.16666667
+    }
+    if whole != 0 {
+        cosine = 0.0 - cosine
+        sine = 0.0 - sine
+    }
+    // Horizontal slices unless the angle is closer to vertical.
+    var horizontal: Bool = true
+    if sine < 0.0 {
+        sine = 0.0 - sine
+    }
+    if cosine < 0.0 {
+        cosine = 0.0 - cosine
+    }
+    if sine > cosine {
+        horizontal = false
+    }
+    let slices: UInt32 = 48
+    let width: Float32 = box\right - box\left
+    let height: Float32 = box\bottom - box\top
+    var index: UInt32 = 0
+    while index < slices {
+        let step: Float32 = index as Float32
+        let total: Float32 = (slices - 1) as Float32
+        let frac: Float32 = step 梅 total
+        var shade: UI/Color
+        shade\r = finish\r + (start\r - finish\r) * frac
+        shade\g = finish\g + (start\g - finish\g) * frac
+        shade\b = finish\b + (start\b - finish\b) * frac
+        shade\a = finish\a + (start\a - finish\a) * frac
+        var shape: AethUI/D2D/Round
+        shape\rect\left = box\left
+        shape\rect\top = box\top
+        shape\rect\right = box\right
+        shape\rect\bottom = box\bottom
+        if horizontal {
+            shape\rect\right = box\left + width * (1.0 - frac)
+        } else {
+            shape\rect\bottom = box\top + height * (1.0 - frac)
+        }
+        shape\radius/x = radius
+        shape\radius/y = radius
+        if shape\rect\right - shape\rect\left > 0.5 {
+            if shape\rect\bottom - shape\rect\top > 0.5 {
+                UI/Backend/render/paint/round(context, &shape, &shade)
+            }
+        }
+        index = index + 1
+    }
+}
+
+func UI/Backend/render/text(context: UInt64, command: ptr<UI/Command>,
+                            tone: ptr<UI/Color>) : Void {
+    if !UI/Backend/Text/On {
+        return
+    }
+    let typesetter: UInt64 = UI/Backend/Render/Writer
+    if typesetter == 0 || command\text == nil || command\text/length == 0 {
+        return
+    }
+    let style: ptr<UI/TextStyle> = &command\style
+    // DWrite owns the 64-slot format cache; a miss creates the format now.
+    let format: UInt64 = AethUI/DWrite/format/use(typesetter, style)
+    if format == 0 {
+        return
+    }
+
+    let wide/buffer: ptr<UInt16> = cast<ptr<UInt16>>(
+        AethUI/Abi/block/at(AethUI/Abi/Wide/Offset))
+    if wide/buffer == nil {
+        return
+    }
+    let units: UInt64 = AethUI/DWrite/wide(command\text, command\text/length,
+                                           wide/buffer, 1024)
+    if units == Nt/Text/Failed || units == 0 {
+        return
+    }
+    // DrawText takes the layout box directly (all pointers/integers), so the
+    // box is the command rect expanded right/down by its width/height.
+    var box: AethUI/D2D/Rect
+    box\left = command\rect\x
+    box\top = command\rect\y
+    box\right = command\rect\x + command\rect\w
+    box\bottom = command\rect\y + command\rect\h
+    if box\right <= box\left {
+        box\right = box\left + 100000.0
+    }
+    if box\bottom <= box\top {
+        box\bottom = box\top + 100000.0
+    }
+    var ink: AethUI/D2D/Color
+    AethUI/D2D/color(&ink, tone)
+    var brush: UInt64 = 0
+    if AethUI/D2D/brush/solid(context, &ink, &brush) {
+        AethUI/D2D/text(context, wide/buffer, units as UInt32, format, &box, brush,
+                        AethUI/D2D/Draw/Text/None, AethUI/D2D/Measuring/Natural)
+        AethUI/D2D/release(brush)
+    }
+}
+func UI/Backend/render/transform/current() : ptr<AethUI/D2D/Matrix> {
+    return UI/Backend/render/matrix(UI/Backend/Render/Depth/Transform)
+}
+
+func UI/Backend/render/transform/push(command: ptr<UI/Command>) : Void {
+    let depth: UInt32 = UI/Backend/Render/Depth/Transform
+    if depth + 1 >= AethUI/Abi/Layout/Depth {
+        return
+    }
+    let current: ptr<AethUI/D2D/Matrix> = UI/Backend/render/matrix(depth)
+    let next: ptr<AethUI/D2D/Matrix> = UI/Backend/render/matrix(depth + 1)
+    if current == nil || next == nil {
+        return
+    }
+    var sx: Float32 = command\rect\w
+    var sy: Float32 = command\rect\h
+    if sx == 0.0 {
+        sx = 1.0
+    }
+    if sy == 0.0 {
+        sy = 1.0
+    }
+    let x: Float32 = command\rect\x
+    let y: Float32 = command\rect\y
+    let a: Float32 = current\m11
+    let b: Float32 = current\m12
+    let c: Float32 = current\m21
+    let d: Float32 = current\m22
+    next\m11 = a * sx
+    next\m12 = b * sy
+    next\m21 = c * sx
+    next\m22 = d * sy
+    next\dx = a * x + c * y + current\dx
+    next\dy = b * x + d * y + current\dy
+    UI/Backend/Render/Depth/Transform = depth + 1
+    let context: UInt64 = UI/Backend/Render/Context/2d
+    AethUI/D2D/transform(context, next)
+}
+
+func UI/Backend/render/transform/pop() : Void {
+    let depth: UInt32 = UI/Backend/Render/Depth/Transform
+    if depth == 0 {
+        return
+    }
+    UI/Backend/Render/Depth/Transform = depth - 1
+    let current: ptr<AethUI/D2D/Matrix> = UI/Backend/render/matrix(depth - 1)
+    let context: UInt64 = UI/Backend/Render/Context/2d
+    if current != nil {
+        AethUI/D2D/transform(context, current)
+    }
+}
+
+// UI/Command is read through its stable byte offsets: member reads/writes
+// reached through a pointer parameter are not reliable in this toolchain.
+// Layout: kind 0, rect 8, radius 24, width 28, color 32, color2 48, text 64,
+// textLength 72, angle 76, style 80.  Color components are Float32.
+//
+// Two separate two-argument readers instead of one function with a `second: Bool`
+// selector: a three-argument call whose middle parameter is a Bool mis-passed the
+// `out` pointer when it was made from the command dispatcher, which left every
+// Fill/Round colour holding stale stack words and drew nothing.
+func UI/Backend/render/ink/one(command: ptr<UI/Command>, out: ptr<UI/Color>) : Void {
+    if command == nil || out == nil {
+        return
+    }
+    let f: ptr<Float32> = cast<ptr<Float32>>(command)
+    out\r = f[8]
+    out\g = f[9]
+    out\b = f[10]
+    out\a = f[11]
+}
+
+func UI/Backend/render/ink/two(command: ptr<UI/Command>, out: ptr<UI/Color>) : Void {
+    if command == nil || out == nil {
+        return
+    }
+    let f: ptr<Float32> = cast<ptr<Float32>>(command)
+    out\r = f[12]
+    out\g = f[13]
+    out\b = f[14]
+    out\a = f[15]
+}
+
+// Fill one rectangle with one colour.  Deliberately free of inline Floats: a
+// helper whose parameters include several Floats loses trailing arguments on
+// this toolchain, which made every card silently draw nothing.
+func UI/Backend/render/paint(context: UInt64, box: ptr<AethUI/D2D/Rect>,
+                             tone: ptr<UI/Color>) : Void {
+    if context == 0 || box == nil || tone == nil {
+        return
+    }
+    if tone\a <= 0.0 {
+        return
+    }
+    var ink: AethUI/D2D/Color
+    AethUI/D2D/color(&ink, tone)
+    var brush: UInt64 = 0
+    if !AethUI/D2D/brush/solid(context, &ink, &brush) {
+        return
+    }
+    AethUI/D2D/fill/rect(context, box, brush)
+    AethUI/D2D/release(brush)
+}
+
+// Rounded variant of paint(), same shape: no inline Floats, one brush, one fill.
+func UI/Backend/render/paint/round(context: UInt64, shape: ptr<AethUI/D2D/Round>,
+                                   tone: ptr<UI/Color>) : Void {
+    if context == 0 || shape == nil || tone == nil {
+        return
+    }
+    if tone\a <= 0.0 {
+        return
+    }
+    var ink: AethUI/D2D/Color
+    AethUI/D2D/color(&ink, tone)
+    var brush: UInt64 = 0
+    if !AethUI/D2D/brush/solid(context, &ink, &brush) {
+        return
+    }
+    AethUI/D2D/fill/round(context, shape, brush)
+    AethUI/D2D/release(brush)
+}
+func UI/Backend/render/command(context: UInt64, command: ptr<UI/Command>) : Void {
+    let kind: UInt32 = command\kind
+    if UI/Backend/Trace {
+        print("kind", kind as UInt64)
+    }
+    var tone: UI/Color
+    var other: UI/Color
+    var box: AethUI/D2D/Rect
+
+    if kind == UI/Cmd/Clear {
+        var wash: AethUI/D2D/Color
+        UI/Backend/render/ink/one(command, &tone)
+        AethUI/D2D/color(&wash, &tone)
+        AethUI/D2D/clear(context, &wash)
+        return
+    }
+    if kind == UI/Cmd/Fill || kind == UI/Cmd/Round || kind == UI/Cmd/Stroke || kind == UI/Cmd/Border {
+        UI/Backend/render/ink/one(command, &tone)
+        if kind == UI/Cmd/Stroke || kind == UI/Cmd/Border {
+            // Strokes still fail closed: the stroke width is an inline Float32 in
+            // the D2D Draw* call, the one argument shape this toolchain has not
+            // proven, and a garbage width rasterises the whole frame.  Borders
+            // are drawn as fills by Core; an unverifiable stroke draws nothing.
+            return
+        }
+        // One helper hop, no inline Floats: building the brush inline here made
+        // ID2D1DeviceContext::CreateSolidColorBrush block on the frame's first
+        // command (D2D waited with no CPU), while the same call from the module's
+        // own paint() helper returns immediately.  paint() is the proven shape.
+        if kind == UI/Cmd/Round {
+            var shape: AethUI/D2D/Round
+            UI/Backend/render/round(command, &shape)
+            UI/Backend/render/paint/round(context, &shape, &tone)
+            return
+        }
+        UI/Backend/render/box(command, &box)
+        UI/Backend/render/paint(context, &box, &tone)
+        return
+    }
+    if kind == UI/Cmd/Line {
+        // A line is a filled bar.  The geometry is built inline from the command
+        // rect: routing it through AethUI/D2D/line would carry five inline
+        // Floats through one helper call, and this toolchain drops trailing
+        // arguments in that shape - a garbage rect then makes D2D rasterise an
+        // enormous area and the frame looks hung.
+        var bar: AethUI/D2D/Rect
+        bar\left = command\rect\x
+        bar\top = command\rect\y
+        bar\right = command\rect\x + command\rect\w
+        bar\bottom = command\rect\y + command\rect\h
+        if bar\right <= bar\left {
+            bar\right = bar\left + 1.0
+        }
+        if bar\bottom <= bar\top {
+            bar\bottom = bar\top + 1.0
+        }
+        UI/Backend/render/ink/one(command, &tone)
+        UI/Backend/render/paint(context, &bar, &tone)
+        return
+    }
+    if kind == UI/Cmd/Shadow {
+        UI/Backend/render/box(command, &box)
+        UI/Backend/render/ink/one(command, &tone)
+        UI/Backend/render/shadow(context, command, &box, &tone)
+        return
+    }
+    if kind == UI/Cmd/Gradient {
+        UI/Backend/render/box(command, &box)
+        UI/Backend/render/ink/one(command, &tone)
+        UI/Backend/render/ink/two(command, &other)
+        UI/Backend/render/gradient(context, command, &box, &tone, &other)
+        return
+    }
+    if kind == UI/Cmd/Text {
+        UI/Backend/render/ink/one(command, &tone)
+        UI/Backend/render/text(context, command, &tone)
+        return
+    }
+    if kind == UI/Cmd/Clip/Push {
+        UI/Backend/render/box(command, &box)
+        if AethUI/D2D/clip/push(context, &box) {
+            UI/Backend/Render/Depth/Clip = UI/Backend/Render/Depth/Clip + 1
+        }
+        return
+    }
+    if kind == UI/Cmd/Clip/Pop {
+        if UI/Backend/Render/Depth/Clip > 0 {
+            AethUI/D2D/clip/pop(context)
+            UI/Backend/Render/Depth/Clip = UI/Backend/Render/Depth/Clip - 1
+        }
+        return
+    }
+    if kind == UI/Cmd/Transform/Push {
+        UI/Backend/render/transform/push(command)
+        return
+    }
+    if kind == UI/Cmd/Transform/Pop {
+        UI/Backend/render/transform/pop()
+        return
+    }
+    // Image and Blur have no backend yet: fail closed (draw nothing).
+}
+// ---------------------------------------------------------------------------
+// Frame entry points.
+// ---------------------------------------------------------------------------
+
+func UI/Backend/begin(clear: ptr<UI/Color>, translucent: Bool) : Bool {
+    if !AethUI/Abi/live() || clear == nil {
+        return false
+    }
+    AethUI/Abi/Session/Translucent = translucent
+    AethUI/Abi/Session/Clear/R = clear\r
+    AethUI/Abi/Session/Clear/G = clear\g
+    AethUI/Abi/Session/Clear/B = clear\b
+    AethUI/Abi/Session/Clear/A = clear\a
+
+    if !UI/Backend/render/start() {
+        return false
+    }
+    if !UI/Backend/render/resize() {
+        UI/Backend/Render/Status = 1
+        return false
+    }
+    if !UI/Backend/render/acquire() {
+        UI/Backend/Render/Status = 5
+        return false
+    }
+    let context: UInt64 = UI/Backend/Render/Context/2d
+    if context == 0 {
+        return false
+    }
+    // One BeginDraw per frame on the context whose target is the swap-chain back
+    // buffer.  Unlike an IDCompositionSurface update, an open D2D frame here does
+    // not block internal D2D flushes, so any number of draws is safe.
+    if !AethUI/D2D/begin(context) {
+        return UI/Backend/render/fail(6, 0)
+    }
+    UI/Backend/Render/Frame/Open = true
+    UI/Backend/Render/Depth/Transform = 0
+    UI/Backend/Render/Depth/Clip = 0
+    UI/Backend/render/identity()
+    AethUI/D2D/transform(context, UI/Backend/render/matrix(0))
+
+    // A translucent frame keeps the Mica backdrop: clear to fully transparent.
+    var wash: AethUI/D2D/Color
+    if translucent {
+        wash\r = 0.0
+        wash\g = 0.0
+        wash\b = 0.0
+        wash\a = 0.0
+    } else {
+        AethUI/D2D/color(&wash, clear)
+    }
+    AethUI/D2D/clear(context, &wash)
+    return true
+}
+
+func UI/Backend/submit(commands: ptr<UI/Command>, count: UInt32) : Bool {
+    if commands == nil || count == 0 {
+        return true
+    }
+    if !UI/Backend/Render/Frame/Open {
+        return false
+    }
+    let context: UInt64 = UI/Backend/Render/Context/2d
+    if context == 0 {
+        return false
+    }
+    var index: UInt32 = 0
+    while index < count {
+        // `&commands[var]` does not produce the element address on this
+        // toolchain (constant indices happen to work).  UI/Command is a
+        // packed 108-byte record, so walk it with an explicit byte offset.
+        let base: UInt64 = cast<UInt64>(commands)
+        let at: UInt64 = base + (index as UInt64) * 108
+        let command: ptr<UI/Command> = cast<ptr<UI/Command>>(at)
+        // Text is dispatched from here, not through render/command: DWrite's
+        // CreateTextFormat blocks in a font-cache LPC reply when the call is
+        // made from inside that dispatcher frame (same arguments, same frame
+        // open, works from every shallower caller), so text keeps one hop less.
+        if command\kind == UI/Cmd/Text {
+            var tone: UI/Color
+            UI/Backend/render/ink/one(command, &tone)
+            UI/Backend/render/text(context, command, &tone)
+        } else {
+            UI/Backend/render/command(context, command)
+        }
+        index = index + 1
+    }
+    return true
+}
+
+func UI/Backend/end() : Bool {
+    if !UI/Backend/Render/Frame/Open {
+        return false
+    }
+    UI/Backend/Render/Frame/Open = false
+    let context: UInt64 = UI/Backend/Render/Context/2d
+    if context == 0 {
+        return false
+    }
+
+    // Unwind any clip Core left open, or EndDraw rejects the frame.
+    var clip: UInt32 = UI/Backend/Render/Depth/Clip
+    while clip > 0 {
+        AethUI/D2D/clip/pop(context)
+        clip = clip - 1
+    }
+    UI/Backend/Render/Depth/Clip = 0
+
+    // The backend owns the caption, so it paints it after Core's content.
+    let title: ptr<UInt8> = AethUI/Abi/block/at(AethUI/Abi/Title/Offset)
+    let writer: UInt64 = UI/Backend/Render/Writer
+    AethUI/Chrome/draw(context, writer, title)
+
+    // Close the frame, hand the back buffer to DXGI, then publish the visual.
+    let compositor: UInt64 = UI/Backend/Render/Compositor
+    AethUI/D2D/end(context)
+    let present: UInt64 = AethUI/DXGI/swap/present/status(UI/Backend/Render/Swap, 1)
+    if !AethUI/Abi/hresult/ok(present) {
+        // Report once; a persistent failure would otherwise flood the console.
+        if UI/Backend/Render/Status != 40 {
+            UI/Backend/render/fail(40, present)
+        }
+        return false
+    }
+    if compositor != 0 {
+        AethUI/DComp/commit(compositor)
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Text measurement: an IDWriteTextLayout measured with DWRITE_TEXT_METRICS,
+// i.e. exactly the box submit() paints into.  Falls back to GDI when DWrite is
+// unavailable so Core still gets a usable number.
+// ---------------------------------------------------------------------------
+
+func UI/Backend/measure/gdi(text: ptr<UInt8>, length: UInt32, style: ptr<UI/TextStyle>,
+                            width: ptr<Float32>, height: ptr<Float32>) : Bool {
+    var narrow: [1024]UInt8
+    var wanted: UInt32 = length
+    if wanted > UI/Backend/Text/Limit {
+        wanted = UI/Backend/Text/Limit
+    }
+    AethUI/Abi/text/copy(&narrow[0], 1024, text, wanted)
+    var wide: [1024]UInt16
+    if Nt/Text/utf8/to/utf16(&narrow[0], &wide[0], 1024) == Nt/Text/Failed {
+        return false
+    }
+    let units: Int32 = Win32/Gdi/text/length(&wide[0])
+    if units <= 0 {
+        return false
+    }
+    let display: Float32 = AethUI/Abi/scale()
+    let points: Float32 = style\size
+    let scaled: Float32 = points * display
+    var px: Int32 = scaled as Int32
+    if px < 1 {
+        px = 1
+    }
+    let dc: UInt64 = Win32/Gdi/create/compatible/dc(0)
+    if dc == 0 {
+        return false
+    }
+    var face: ptr<UInt8> = style\family
+    if face == nil {
+        face = cast<ptr<UInt8>>("Segoe UI")
+    }
+    let weight: Int32 = style\weight as Int32
+    let font: UInt64 = Win32/Gdi/font/create(0 - px, weight, style\italic, style\underline,
+                                            Win32/Gdi/QUALITY/CLEARTYPE, face)
+    if font == 0 {
+        Win32/Gdi/delete/dc(dc)
+        return false
+    }
+    let previous: UInt64 = Win32/Gdi/select(dc, font)
+    var extent: Win32/Gdi/Size
+    extent\cx = 0
+    extent\cy = 0
+    let measured: Bool = Win32/Gdi/GetTextExtentPoint32W(dc, &wide[0], units, &extent) != 0
+    Win32/Gdi/select(dc, previous)
+    Win32/Gdi/delete(font)
+    Win32/Gdi/delete/dc(dc)
+    if !measured {
+        return false
+    }
+    let extent/w: Float32 = extent\cx as Float32
+    let extent/h: Float32 = extent\cy as Float32
+    width[0] = extent/w 梅 display
+    height[0] = extent/h 梅 display
+    return true
+}
+
+func UI/Backend/measure(text: ptr<UInt8>, length: UInt32, style: ptr<UI/TextStyle>,
+                        width: ptr<Float32>, height: ptr<Float32>) : Bool {
+    if width == nil || height == nil || text == nil || length == 0 || style == nil {
+        return false
+    }
+    width[0] = 0.0
+    height[0] = 0.0
+
+    let writer: UInt64 = UI/Backend/Render/Writer
+    if writer != 0 {
+        var family: [128]UInt16
+        let face: ptr<UInt8> = style\family
+        var usable: Bool = false
+        if face == nil {
+            usable = Nt/Text/utf8/to/utf16(cast<ptr<UInt8>>("Segoe UI"),
+                                           &family[0], 128) != Nt/Text/Failed
+        } else {
+            usable = Nt/Text/utf8/to/utf16(face, &family[0], 128) != Nt/Text/Failed
+        }
+        if usable {
+            var format: UInt64 = 0
+            if AethUI/DWrite/format/create(writer, &family[0], style\weight as UInt32,
+                                            style\italic, style\size, &format) {
+                AethUI/DWrite/format/align(format, style\align, style\wrap)
+                let wide/buffer: ptr<UInt16> = cast<ptr<UInt16>>(
+                    AethUI/Abi/block/at(AethUI/Abi/Wide/Offset))
+                if wide/buffer != nil {
+                    let units: UInt64 = AethUI/DWrite/wide(text, length, wide/buffer, 1024)
+                    if units != Nt/Text/Failed && units > 0 {
+                        var layout: UInt64 = 0
+                        if AethUI/DWrite/layout/create(writer, wide/buffer,
+                                                        units as UInt32, format,
+                                                        100000.0, 100000.0, &layout) {
+                            var metrics: AethUI/DWrite/Metrics
+                            if AethUI/DWrite/layout/measure(layout, &metrics) &&
+                               metrics\width > 0.0 && metrics\height > 0.0 {
+                                width[0] = metrics\width
+                                height[0] = metrics\height
+                                AethUI/D2D/release(layout)
+                                AethUI/D2D/release(format)
+                                return true
+                            }
+                            AethUI/D2D/release(layout)
+                        }
+                    }
+                }
+                AethUI/D2D/release(format)
+            }
+        }
+    }
+    return UI/Backend/measure/gdi(text, length, style, width, height)
+}
+
+// ---------------------------------------------------------------------------
+// IME.
+// ---------------------------------------------------------------------------
+
+func UI/Backend/set/ime(active: Bool, caret: ptr<UI/Rect>) : Void {
+    if !AethUI/Abi/live() {
+        return
+    }
+    AethUI/Abi/Session/Ime = active
+    if caret != nil {
+        AethUI/Abi/Session/Caret/X = caret\x
+        AethUI/Abi/Session/Caret/Y = caret\y
+        AethUI/Abi/Session/Caret/W = caret\w
+        AethUI/Abi/Session/Caret/H = caret\h
+    }
+    if !active {
+        AethUI/Ime/cancel(AethUI/Abi/Session/Hwnd)
+        return
+    }
+    AethUI/Ime/place()
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot probe.  A swap-chain back buffer is not CPU-readable without a
+// staging copy, so this path is not implemented yet and fails closed.
+// ---------------------------------------------------------------------------
+
+func UI/Backend/capture(path: ptr<UInt8>) : Bool {
+    if path == nil {
+        return false
+    }
+    return false
+}

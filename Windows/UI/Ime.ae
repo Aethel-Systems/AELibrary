@@ -1,0 +1,136 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/UI/Ime - IMM32 composition for the AethUI backend.
+//
+// Windows owns the IME; this module only moves data across:
+//
+//   WM_IME_STARTCOMPOSITION            UI/Event/Ime/Start     (empty text)
+//   WM_IME_COMPOSITION + GCS_COMPSTR   UI/Event/Ime/Update    (UTF-8 + caret)
+//   WM_IME_COMPOSITION + GCS_RESULTSTR UI/Event/Ime/End       (UTF-8 commit)
+//   WM_IME_ENDCOMPOSITION              UI/Event/Ime/End       (empty text)
+//
+// The composition window is parked on the caret rect Core hands over in
+// UI/Backend/set/ime, converted from DIP to device pixels, so the candidate
+// list appears next to the real caret instead of the top-left corner.
+// -----------------------------------------------------------------------------
+
+import CORE\NT\Text
+import CORE\UI\Types
+import CORE\UI\Backend\Abi
+import CORE\UI\Backend\Event
+
+let AethUI/Ime/Unit/Limit: UInt32 = 511
+
+func AethUI/Ime/context(hwnd: UInt64) : UInt64 {
+    if hwnd == 0 {
+        return 0
+    }
+    return AethUI/Abi/ImmGetContext(hwnd)
+}
+
+// Read one composition string (GCS_*) into UTF-8 and hand it to the queue.
+// `source` selects GCS_COMPSTR or GCS_RESULTSTR.
+func AethUI/Ime/deliver(context: UInt64, source: UInt32, kind: UInt32) : Void {
+    var wide: [512]UInt16
+    var units: Int32 = 0
+    let amount: Int32 = AethUI/Abi/ImmGetCompositionStringW(context, source, &wide[0], 1024)
+    if amount > 0 {
+        units = amount ÷ 2
+        if units > AethUI/Ime/Unit/Limit as Int32 {
+            units = AethUI/Ime/Unit/Limit as Int32
+        }
+        wide[units as UInt64] = 0
+    }
+    var cursor: Int32 = -1
+    if kind == UI/Event/Ime/Update {
+        cursor = AethUI/Abi/ImmGetCompositionStringW(context, AethUI/Abi/GCS/CURSORPOS, nil, 0)
+    }
+    if units <= 0 {
+        AethUI/Event/ime(kind, nil, 0, cursor, cursor)
+        return
+    }
+    var utf8: [1536]UInt8
+    let converted: UInt64 = Nt/Text/utf16/to/utf8(&wide[0], &utf8[0], 1536)
+    if converted == Nt/Text/Failed {
+        AethUI/Event/ime(kind, nil, 0, cursor, cursor)
+        return
+    }
+    AethUI/Event/ime(kind, &utf8[0], converted as UInt32, cursor, cursor)
+}
+
+func AethUI/Ime/start(hwnd: UInt64) : Void {
+    if AethUI/Abi/Session/Ime {
+        AethUI/Event/ime(UI/Event/Ime/Start, nil, 0, -1, -1)
+    }
+}
+
+// WM_IME_COMPOSITION: a result string finishes the composition, a composition
+// string updates it.  Both may be present; the result wins.
+func AethUI/Ime/composition(hwnd: UInt64, flags: UInt32) : Void {
+    let context: UInt64 = AethUI/Ime/context(hwnd)
+    if context == 0 {
+        return
+    }
+    if (flags & AethUI/Abi/GCS/RESULTSTR) != 0 {
+        AethUI/Ime/deliver(context, AethUI/Abi/GCS/RESULTSTR, UI/Event/Ime/End)
+    } else if (flags & AethUI/Abi/GCS/COMPSTR) != 0 {
+        AethUI/Ime/deliver(context, AethUI/Abi/GCS/COMPSTR, UI/Event/Ime/Update)
+    }
+    AethUI/Abi/ImmReleaseContext(hwnd, context)
+}
+
+func AethUI/Ime/end(hwnd: UInt64) : Void {
+    let context: UInt64 = AethUI/Ime/context(hwnd)
+    if context == 0 {
+        return
+    }
+    AethUI/Abi/ImmReleaseContext(hwnd, context)
+    AethUI/Event/ime(UI/Event/Ime/End, nil, 0, -1, -1)
+}
+
+// Park the IME composition window on the caret.  Called by
+// UI/Backend/set/ime whenever Core reports a new caret rectangle.
+func AethUI/Ime/place() : Void {
+    let hwnd: UInt64 = AethUI/Abi/Session/Hwnd
+    if hwnd == 0 {
+        return
+    }
+    let context: UInt64 = AethUI/Abi/ImmGetContext(hwnd)
+    if context == 0 {
+        return
+    }
+    var form: AethUI/Abi/CompositionForm
+    form\style = AethUI/Abi/CFS/POINT
+    form\pad = 0
+    form\x = AethUI/Abi/pixels/of(AethUI/Abi/Session/Caret/X)
+    form\y = AethUI/Abi/pixels/of(AethUI/Abi/Session/Caret/Y + AethUI/Abi/Session/Caret/H)
+    form\left = 0
+    form\top = 0
+    form\right = 0
+    form\bottom = 0
+    AethUI/Abi/ImmSetCompositionWindow(context, &form)
+
+    var candidate: AethUI/Abi/CandidateForm
+    candidate\index = 0
+    candidate\style = AethUI/Abi/CFS/CANDIDATEPOS
+    candidate\x = form\x
+    candidate\y = form\y
+    candidate\left = 0
+    candidate\top = 0
+    candidate\right = 0
+    candidate\bottom = 0
+    AethUI/Abi/ImmSetCandidateWindow(context, &candidate)
+    AethUI/Abi/ImmReleaseContext(hwnd, context)
+}
+
+// Drop an in-flight composition (Core moved focus or closed the field).
+func AethUI/Ime/cancel(hwnd: UInt64) : Void {
+    if hwnd == 0 {
+        return
+    }
+    let context: UInt64 = AethUI/Abi/ImmGetContext(hwnd)
+    if context == 0 {
+        return
+    }
+    AethUI/Abi/ImmNotifyIME(context, AethUI/Abi/NI/COMPOSITIONSTR, AethUI/Abi/CPS/CANCEL, 0)
+    AethUI/Abi/ImmReleaseContext(hwnd, context)
+}

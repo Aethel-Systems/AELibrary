@@ -1,0 +1,78 @@
+// AELibrary/Core/UI/Widgets/Scroll - scroll viewport constructors and helpers.
+
+import CORE\UI\Types
+import CORE\UI\Node
+import CORE\UI\Event
+
+func UI/Widgets/Scroll/add(tree: ptr<UI/Tree>, parent: Int32) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/ScrollView)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Node/set/measured(n, 240.0, 160.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    n\grow = 1.0
+    n\direction = UI/Node/Dir/Column
+    return index
+}
+
+func UI/Widgets/Scroll/add/row(tree: ptr<UI/Tree>, parent: Int32) : Int32 {
+    let index: Int32 = UI/Widgets/Scroll/add(tree, parent)
+    if index != UI/Node/None {
+        tree\nodes[index]\direction = UI/Node/Dir/Row
+    }
+    return index
+}
+
+func UI/Widgets/Scroll/set/content(tree: ptr<UI/Tree>, index: Int32, w: Float32, h: Float32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if w > n\rect\w {
+        n\scroll/range\w = w - n\rect\w
+    } else {
+        n\scroll/range\w = 0.0
+    }
+    if h > n\rect\h {
+        n\scroll/range\h = h - n\rect\h
+    } else {
+        n\scroll/range\h = 0.0
+    }
+    UI/Node/scroll/limit(n)
+    return true
+}
+
+func UI/Widgets/Scroll/to(tree: ptr<UI/Tree>, index: Int32, x: Float32, y: Float32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    n\scroll\x = x
+    n\scroll\y = y
+    UI/Node/scroll/limit(n)
+    n\scroll/target\x = n\scroll\x
+    n\scroll/target\y = n\scroll\y
+    return true
+}
+
+func UI/Widgets/Scroll/by(tree: ptr<UI/Tree>, index: Int32, dx: Float32, dy: Float32) : Bool {
+    return UI/Event/scroll/by(tree, index, dx, dy)
+}
+
+func UI/Widgets/Scroll/range(tree: ptr<UI/Tree>, index: Int32) : Float32 {
+    if !UI/Node/valid(tree, index) {
+        return 0.0
+    }
+    return tree\nodes[index]\scroll/range\h
+}
+
+func UI/Widgets/Scroll/set/background(tree: ptr<UI/Tree>, index: Int32, r: Float32, g: Float32,
+                                      b: Float32, a: Float32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Node/set/background(&tree\nodes[index], r, g, b, a)
+    return true
+}

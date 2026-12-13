@@ -1,0 +1,81 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Linux/UI/Backend - fail-closed AethUI backend stub.
+//
+// Linux keeps the same contract as Windows and macOS so that Core/UI compiles
+// everywhere.  Every entry point refuses to create a window and reports
+// failure instead of pretending to work; a real X11/Wayland backend can replace
+// this file without touching Core/UI.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+
+let Linux/UI/Backend/Unsupported: Bool = false
+
+func UI/Backend/create(title: ptr<UInt8>, width: Int32, height: Int32, dark: Bool) : Bool {
+    return false
+}
+
+func UI/Backend/destroy() : Void {
+}
+
+func UI/Backend/poll(event: ptr<UI/Event>) : Bool {
+    return false
+}
+
+func UI/Backend/wait(millis: UInt32) : Void {
+}
+
+func UI/Backend/scale() : Float32 {
+    return 1.0
+}
+
+func UI/Backend/dark() : Bool {
+    return false
+}
+
+func UI/Backend/accent(out: ptr<UI/Color>) : Bool {
+    out\r = 0.0
+    out\g = 0.47
+    out\b = 0.84
+    out\a = 1.0
+    return false
+}
+
+func UI/Backend/client/size(w: ptr<Float32>, h: ptr<Float32>) : Void {
+    w[0] = 0.0
+    h[0] = 0.0
+}
+
+func UI/Backend/set/title(title: ptr<UInt8>) : Void {
+}
+
+func UI/Backend/set/cursor(kind: UInt32) : Void {
+}
+
+func UI/Backend/begin(clear: ptr<UI/Color>, translucent: Bool) : Bool {
+    return false
+}
+
+func UI/Backend/submit(commands: ptr<UI/Command>, count: UInt32) : Bool {
+    return false
+}
+
+func UI/Backend/end() : Bool {
+    return false
+}
+
+func UI/Backend/measure(text: ptr<UInt8>, length: UInt32, style: ptr<UI/TextStyle>, width: ptr<Float32>, height: ptr<Float32>) : Bool {
+    width[0] = 0.0
+    height[0] = 0.0
+    return false
+}
+
+func UI/Backend/set/ime(active: Bool, caret: ptr<UI/Rect>) : Void {
+}
+
+func UI/Backend/request/redraw() : Void {
+}
+
+func UI/Backend/capture(path: ptr<UInt8>) : Bool {
+    return false
+}

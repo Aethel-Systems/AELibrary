@@ -1,0 +1,181 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/Theme - Mica/Acrylic palettes for AethUI.
+//
+// Everything is a plain value written through an out pointer (aggregates are
+// never returned by value: the compiler only copies the first 8 bytes of a
+// returned struct).  Palettes are neutral surfaces with one accent, matching
+// the Windows 11 Mica recipe while remaining platform-neutral.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+
+let UI/Theme/Align/Start: UInt8 = 0
+let UI/Theme/Align/Center: UInt8 = 1
+let UI/Theme/Align/End: UInt8 = 2
+let UI/Theme/Align/Stretch: UInt8 = 3
+
+let UI/Theme/Text/Body: UInt32 = 0
+let UI/Theme/Text/Title: UInt32 = 1
+let UI/Theme/Text/Caption: UInt32 = 2
+let UI/Theme/Text/Code: UInt32 = 3
+let UI/Theme/Text/Button: UInt32 = 4
+
+func UI/Theme/font/family() : ptr<UInt8> {
+    return cast<ptr<UInt8>>("Segoe UI")
+}
+
+func UI/Theme/font/mono() : ptr<UInt8> {
+    return cast<ptr<UInt8>>("Consolas")
+}
+
+// Fill the shared metrics (radius / spacing / titlebar) and the two structural
+// flags.  Colours are supplied by the caller so light/dark share one skeleton.
+func UI/Theme/metrics(out: ptr<UI/Theme>, dark: Bool, translucent: Bool) : Void {
+    out\dark = dark
+    out\translucent = translucent
+    out\radius = 8.0
+    out\spacing = 8.0
+    out\titlebar = 40.0
+}
+
+func UI/Theme/light(out: ptr<UI/Theme>) : Void {
+    UI/Theme/metrics(out, false, true)
+    UI/Color/rgb(&out\background, 0.960, 0.965, 0.972)
+    UI/Color/rgb(&out\surface, 0.992, 0.994, 1.000)
+    UI/Color/rgb(&out\surface/alt, 0.928, 0.936, 0.948)
+    UI/Color/rgb(&out\surface/hover, 0.900, 0.912, 0.928)
+    UI/Color/rgb(&out\outline, 0.812, 0.824, 0.845)
+    UI/Color/rgb(&out\text, 0.108, 0.118, 0.138)
+    UI/Color/rgb(&out\text/muted, 0.408, 0.428, 0.462)
+    UI/Color/rgb(&out\accent, 0.000, 0.404, 0.753)
+    UI/Color/rgb(&out\accent/text, 1.000, 1.000, 1.000)
+    UI/Color/rgb(&out\danger, 0.769, 0.169, 0.110)
+    UI/Color/rgb(&out\success, 0.059, 0.482, 0.059)
+}
+
+func UI/Theme/dark(out: ptr<UI/Theme>) : Void {
+    UI/Theme/metrics(out, true, true)
+    UI/Color/rgb(&out\background, 0.118, 0.122, 0.133)
+    UI/Color/rgb(&out\surface, 0.157, 0.163, 0.180)
+    UI/Color/rgb(&out\surface/alt, 0.208, 0.216, 0.238)
+    UI/Color/rgb(&out\surface/hover, 0.256, 0.266, 0.294)
+    UI/Color/rgb(&out\outline, 0.310, 0.322, 0.350)
+    UI/Color/rgb(&out\text, 0.952, 0.958, 0.968)
+    UI/Color/rgb(&out\text/muted, 0.660, 0.674, 0.706)
+    UI/Color/rgb(&out\accent, 0.376, 0.804, 1.000)
+    UI/Color/rgb(&out\accent/text, 0.043, 0.051, 0.063)
+    UI/Color/rgb(&out\danger, 1.000, 0.420, 0.360)
+    UI/Color/rgb(&out\success, 0.376, 0.850, 0.376)
+}
+
+// Relative luminance in linear-ish terms; only used to pick the on-accent ink.
+func UI/Theme/luminance(c: ptr<UI/Color>) : Float32 {
+    return 0.2126 * c\r + 0.7152 * c\g + 0.0722 * c\b
+}
+
+func UI/Theme/apply/accent(theme: ptr<UI/Theme>, accent: ptr<UI/Color>) : Void {
+    UI/Color/copy(&theme\accent, accent)
+    if UI/Theme/luminance(&theme\accent) > 0.560 {
+        UI/Color/rgb(&theme\accent/text, 0.043, 0.051, 0.063)
+    } else {
+        UI/Color/rgb(&theme\accent/text, 1.000, 1.000, 1.000)
+    }
+}
+
+func UI/Theme/from/system(dark: Bool, accent: ptr<UI/Color>, out: ptr<UI/Theme>) : Void {
+    if dark {
+        UI/Theme/dark(out)
+    } else {
+        UI/Theme/light(out)
+    }
+    UI/Theme/apply/accent(out, accent)
+}
+
+// --- text style presets ------------------------------------------------------
+// Widgets call this instead of carrying their own font policy.
+
+func UI/Theme/style(preset: UInt32, out: ptr<UI/TextStyle>) : Void {
+    if preset == UI/Theme/Text/Title {
+        UI/TextStyle/init(out, UI/Theme/font/family(), 20.0, 600 as UInt16)
+        out\align = UI/Text/Align/Left
+        return
+    }
+    if preset == UI/Theme/Text/Caption {
+        UI/TextStyle/init(out, UI/Theme/font/family(), 12.0, 400 as UInt16)
+        out\align = UI/Text/Align/Left
+        return
+    }
+    if preset == UI/Theme/Text/Code {
+        UI/TextStyle/init(out, UI/Theme/font/mono(), 13.0, 400 as UInt16)
+        out\align = UI/Text/Align/Left
+        return
+    }
+    if preset == UI/Theme/Text/Button {
+        UI/TextStyle/init(out, UI/Theme/font/family(), 14.0, 500 as UInt16)
+        out\align = UI/Text/Align/Center
+        return
+    }
+    UI/TextStyle/init(out, UI/Theme/font/family(), 14.0, 400 as UInt16)
+    out\align = UI/Text/Align/Left
+}
+
+// Resolve a themed colour role for paint.  Roles are string-free small ids.
+let UI/Theme/Role/Background: UInt32 = 0
+let UI/Theme/Role/Surface: UInt32 = 1
+let UI/Theme/Role/Surface/Alt: UInt32 = 2
+let UI/Theme/Role/Surface/Hover: UInt32 = 3
+let UI/Theme/Role/Outline: UInt32 = 4
+let UI/Theme/Role/Text: UInt32 = 5
+let UI/Theme/Role/Muted: UInt32 = 6
+let UI/Theme/Role/Accent: UInt32 = 7
+let UI/Theme/Role/Accent/Text: UInt32 = 8
+let UI/Theme/Role/Danger: UInt32 = 9
+let UI/Theme/Role/Success: UInt32 = 10
+
+func UI/Theme/color(theme: ptr<UI/Theme>, role: UInt32, out: ptr<UI/Color>) : Void {
+    if role == UI/Theme/Role/Background {
+        UI/Color/copy(out, &theme\background)
+        return
+    }
+    if role == UI/Theme/Role/Surface {
+        UI/Color/copy(out, &theme\surface)
+        return
+    }
+    if role == UI/Theme/Role/Surface/Alt {
+        UI/Color/copy(out, &theme\surface/alt)
+        return
+    }
+    if role == UI/Theme/Role/Surface/Hover {
+        UI/Color/copy(out, &theme\surface/hover)
+        return
+    }
+    if role == UI/Theme/Role/Outline {
+        UI/Color/copy(out, &theme\outline)
+        return
+    }
+    if role == UI/Theme/Role/Text {
+        UI/Color/copy(out, &theme\text)
+        return
+    }
+    if role == UI/Theme/Role/Muted {
+        UI/Color/copy(out, &theme\text/muted)
+        return
+    }
+    if role == UI/Theme/Role/Accent {
+        UI/Color/copy(out, &theme\accent)
+        return
+    }
+    if role == UI/Theme/Role/Accent/Text {
+        UI/Color/copy(out, &theme\accent/text)
+        return
+    }
+    if role == UI/Theme/Role/Danger {
+        UI/Color/copy(out, &theme\danger)
+        return
+    }
+    if role == UI/Theme/Role/Success {
+        UI/Color/copy(out, &theme\success)
+        return
+    }
+    UI/Color/copy(out, &theme\text)
+}

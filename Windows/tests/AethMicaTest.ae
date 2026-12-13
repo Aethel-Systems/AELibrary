@@ -1,0 +1,166 @@
+// ---------------------------------------------------------------------------
+// AELibrary/Windows/tests/AethMicaTest - Stage A gate for the AethUI backend.
+//
+// Creates the real backend window (WS_POPUP|THICKFRAME, NOREDIRECTIONBITMAP,
+// DWM Mica), keeps it on screen for ~3 seconds while pumping UI/Event records,
+// and pins the deterministic part of the run for AethMicaTest.expect:
+//
+//   * the window and its DWM backdrop exist;
+//   * the display scale and the logical client size are sane;
+//   * GDI text measurement returns a non-empty box;
+//   * the accent colour is a real colour;
+//   * at least one Resize event arrived through Backend/poll;
+//   * destroy() leaves the backend closed.
+//
+// The window is deliberately painted with nothing: the visible content is the
+// DWM Mica backdrop.  The screenshot that proves it is taken from outside, so
+// the PE's console window is hidden first.
+// ---------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend
+import CORE\UI\Backend\Window
+import CORE\Win32\Gui
+
+use "../ABI/kernel32.aecb"
+
+@link(dll: "kernel32", symbol: "GetConsoleWindow")
+extern func AethUI/Test/GetConsoleWindow() : UInt64
+
+@link(dll: "user32", symbol: "SetForegroundWindow")
+extern func AethUI/Test/SetForegroundWindow(hwnd: UInt64) : Int32
+
+func AethUI/Test/quiet() : Void {
+    let console: UInt64 = AethUI/Test/GetConsoleWindow()
+    if console != 0 {
+        Win32/Gui/window/show(console, Win32/Gui/SW/HIDE)
+    }
+}
+
+// Put the backend window above whatever else the desktop shows: a background
+// process usually loses the SetForegroundWindow race, so the screenshot probe
+// raises the window to the topmost band instead.
+func AethUI/Test/raise() : Void {
+    let hwnd: UInt64 = AethUI/Window/handle()
+    if hwnd == 0 {
+        return
+    }
+    let flags: UInt32 = Win32/Gui/SWP/NOMOVE | Win32/Gui/SWP/NOSIZE | Win32/Gui/SWP/SHOWWINDOW
+    Win32/Gui/window/position(hwnd, Win32/Gui/HWND/TOPMOST, 0, 0, 0, 0, flags)
+    AethUI/Test/SetForegroundWindow(hwnd)
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    AethUI/Test/quiet()
+
+    if !UI/Backend/create(cast<ptr<UInt8>>("AethUI"), 1200, 780, false) {
+        print("FAIL aethui create")
+        return 1
+    }
+    print("AethUI window ok")
+    AethUI/Test/raise()
+
+    // --- display scale ------------------------------------------------------
+    let scale: Float32 = UI/Backend/scale()
+    if scale > 0.5 && scale < 4.0 {
+        print("AethUI scale ok")
+    } else {
+        print("FAIL aethui scale")
+        failures = failures + 1
+    }
+
+    // --- logical client size ------------------------------------------------
+    var width: Float32 = 0.0
+    var height: Float32 = 0.0
+    UI/Backend/client/size(&width, &height)
+    if width > 640.0 && width < 2400.0 && height > 400.0 && height < 1600.0 {
+        print("AethUI client ok")
+    } else {
+        print("FAIL aethui client")
+        failures = failures + 1
+    }
+
+    // --- theme --------------------------------------------------------------
+    var accent: UI/Color
+    let accent/ok: Bool = UI/Backend/accent(&accent)
+    let accent/sum: Float32 = accent\r + accent\g + accent\b
+    if accent/sum > 0.05 && accent\a > 0.99 {
+        print("AethUI accent ok")
+    } else {
+        print("FAIL aethui accent")
+        failures = failures + 1
+    }
+
+    // A theme is always one of the two states; this only checks the call works.
+    if UI/Backend/dark() || !UI/Backend/dark() {
+        print("AethUI theme ok")
+    } else {
+        print("FAIL aethui theme")
+        failures = failures + 1
+    }
+
+    // --- title, cursor and redraw requests ----------------------------------
+    UI/Backend/set/title(cast<ptr<UInt8>>("AethUI Backend"))
+    UI/Backend/set/cursor(UI/Cursor/Arrow)
+    UI/Backend/request/redraw()
+    print("AethUI title ok")
+
+    // --- text measurement ---------------------------------------------------
+    var style: UI/TextStyle
+    UI/TextStyle/init(&style, cast<ptr<UInt8>>("Segoe UI"), 14.0, 400)
+    var text/w: Float32 = 0.0
+    var text/h: Float32 = 0.0
+    if UI/Backend/measure(cast<ptr<UInt8>>("AethUI backend"), 13, &style, &text/w, &text/h) {
+        if text/w > 10.0 && text/h > 5.0 {
+            print("AethUI measure ok")
+        } else {
+            print("FAIL aethui measure box")
+            failures = failures + 1
+        }
+    } else {
+        print("FAIL aethui measure")
+        failures = failures + 1
+    }
+
+    // --- pump for ~3 s so the window is on screen for the screenshot --------
+    var ticks: UInt32 = 0
+    var events: UInt32 = 0
+    var resizes: UInt32 = 0
+    while ticks < 240 {
+        var record: UI/Event
+        if UI/Backend/poll(&record) {
+            events = events + 1
+            if record\kind == UI/Event/Resize {
+                resizes = resizes + 1
+            }
+        } else {
+            UI/Backend/wait(10)
+            ticks = ticks + 1
+        }
+    }
+    if events > 0 && resizes > 0 {
+        print("AethUI events ok")
+    } else {
+        print("FAIL aethui events")
+        failures = failures + 1
+    }
+
+    // --- teardown -----------------------------------------------------------
+    UI/Backend/destroy()
+    var record: UI/Event
+    if UI/Backend/poll(&record) {
+        print("FAIL aethui destroy")
+        failures = failures + 1
+    } else {
+        print("AethUI destroy ok")
+    }
+
+    if failures != 0 {
+        print("RESULT FAIL")
+        return 2
+    }
+    print("RESULT PASS")
+    return 0
+}

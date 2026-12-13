@@ -1,0 +1,64 @@
+// AELibrary/Core/UI/Widgets/Tooltip - anchored popup hint.
+
+import CORE\String
+import CORE\UI\Types
+import CORE\UI\Node
+import CORE\UI\Theme
+import CORE\UI\Widgets\Text
+
+func UI/Widgets/Tooltip/add(tree: ptr<UI/Tree>, parent: Int32, text: ptr<UInt8>) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/Tooltip)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    let length: UInt32 = Str/Len(text) as UInt32
+    UI/Node/set/text(n, text, length)
+    UI/Theme/style(UI/Theme/Text/Caption, &n\style)
+    var w: Float32 = (length as Float32) * n\style\size * 0.55 + 20.0
+    if w < 80.0 {
+        w = 80.0
+    }
+    UI/Node/set/measured(n, w, 30.0)
+    UI/Node/set/absolute(n, 0.0, 0.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Hidden, true)
+    n\z = 300
+    n\radius = 6.0
+    n\border = 1.0
+    return index
+}
+
+func UI/Widgets/Tooltip/set/text(tree: ptr<UI/Tree>, index: Int32, text: ptr<UInt8>) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    let length: UInt32 = Str/Len(text) as UInt32
+    UI/Node/set/text(n, text, length)
+    var w: Float32 = (length as Float32) * n\style\size * 0.55 + 20.0
+    if w < 80.0 {
+        w = 80.0
+    }
+    UI/Node/set/measured(n, w, 30.0)
+    return true
+}
+
+func UI/Widgets/Tooltip/show(tree: ptr<UI/Tree>, index: Int32, x: Float32, y: Float32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Point/init(&n\at, x, y)
+    UI/Node/set/flag(n, UI/Node/Flag/Hidden, false)
+    UI/Node/set/state(n, UI/Node/State/Open, true)
+    return true
+}
+
+func UI/Widgets/Tooltip/hide(tree: ptr<UI/Tree>, index: Int32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Node/set/flag(&tree\nodes[index], UI/Node/Flag/Hidden, true)
+    UI/Node/set/state(&tree\nodes[index], UI/Node/State/Open, false)
+    return true
+}

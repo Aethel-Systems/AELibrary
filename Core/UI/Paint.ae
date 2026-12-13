@@ -1,0 +1,1139 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/Paint - turn a laid-out tree into UI/Command records.
+//
+// The caller owns both the command storage and the node pool.  `UI/List` is a
+// bounded command writer: when the storage is full it stops, sets `overflow`,
+// and every emit returns false so the caller can present a truncated frame
+// honestly instead of silently drawing half a widget.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Node
+import CORE\UI\Theme
+
+@packed
+struct UI/List {
+    commands: ptr<UI/Command>
+    capacity: UInt32
+    count: UInt32
+    overflow: UInt32
+    pad: UInt32
+}
+
+func UI/List/init(list: ptr<UI/List>, storage: ptr<UI/Command>, capacity: UInt32) : Void {
+    list\commands = storage
+    list\capacity = capacity
+    list\count = 0
+    list\overflow = 0
+    list\pad = 0
+}
+
+func UI/List/reset(list: ptr<UI/List>) : Void {
+    list\count = 0
+    list\overflow = 0
+}
+
+func UI/List/remaining(list: ptr<UI/List>) : UInt32 {
+    if list\count >= list\capacity {
+        return 0
+    }
+    return list\capacity - list\count
+}
+
+// Reserve the next command slot.  Returns nil (and marks overflow) when full.
+func UI/List/next(list: ptr<UI/List>) : ptr<UI/Command> {
+    if list == nil || list\commands == nil {
+        return nil
+    }
+    if list\count >= list\capacity {
+        list\overflow = 1
+        return nil
+    }
+    let cmd: ptr<UI/Command> = &list\commands[list\count]
+    list\count = list\count + 1
+    UI/Command/reset(cmd)
+    return cmd
+}
+
+func UI/List/append(list: ptr<UI/List>, src: ptr<UI/Command>) : Bool {
+    let cmd: ptr<UI/Command> = UI/List/next(list)
+    if cmd == nil {
+        return false
+    }
+    UI/Command/copy(cmd, src)
+    return true
+}
+
+// Public custom-command hook for applications and Canvas hosts.
+func UI/Paint/push(list: ptr<UI/List>, command: ptr<UI/Command>) : Bool {
+    return UI/List/append(list, command)
+}
+
+// Insert a command at an arbitrary position, preserving order.  Combined with
+// the Canvas marker emitted for `UI/Node/Kind/Canvas`, this lets the host place
+// custom drawing exactly between two tree segments.
+func UI/Paint/insert(list: ptr<UI/List>, at: UInt32, command: ptr<UI/Command>) : Bool {
+    if list == nil || list\commands == nil || command == nil {
+        return false
+    }
+    if list\count >= list\capacity {
+        list\overflow = 1
+        return false
+    }
+    var position: UInt32 = at
+    if position > list\count {
+        position = list\count
+    }
+    var i: UInt32 = list\count
+    while i > position {
+        UI/Command/copy(&list\commands[i], &list\commands[i - 1])
+        i = i - 1
+    }
+    UI/Command/copy(&list\commands[position], command)
+    list\count = list\count + 1
+    return true
+}
+
+// Find the Canvas marker for a node id (-1 when absent).  A marker is an Image
+// command with UI/Widgets/Canvas/Flag/Marker set and the node id in `index`.
+func UI/Paint/find/marker(list: ptr<UI/List>, id: UInt32) : Int32 {
+    if list == nil || list\commands == nil {
+        return UI/Node/None
+    }
+    var i: UInt32 = 0
+    while i < list\count {
+        if list\commands[i]\kind == UI/Cmd/Image && (list\commands[i]\flags & 0x8000) != 0 &&
+           list\commands[i]\index == id {
+            return i as Int32
+        }
+        i = i + 1
+    }
+    return UI/Node/None
+}
+
+// --- command emitters --------------------------------------------------------
+
+// Write the command box straight through Float32 offsets.  `&cmd\rect` and
+// `&cmd\color` are addresses of members reached through a pointer parameter,
+// which this toolchain does not always materialise correctly; the packed
+// command layout (kind 0, rect 8, radius 24, width 28, color 32) is stable and
+// the byte-offset form is exact on both targets.
+func UI/Paint/put/box(cmd: ptr<UI/Command>, r: ptr<UI/Rect>, radius: Float32, width: Float32, c: ptr<UI/Color>) : Void {
+    let f: ptr<Float32> = cast<ptr<Float32>>(cmd)
+    f[2] = r\x
+    f[3] = r\y
+    f[4] = r\w
+    f[5] = r\h
+    f[6] = radius
+    f[7] = width
+    f[8] = c\r
+    f[9] = c\g
+    f[10] = c\b
+    f[11] = c\a
+}
+
+func UI/Paint/emit/rect(list: ptr<UI/List>, kind: UInt32, r: ptr<UI/Rect>, radius: Float32, c: ptr<UI/Color>) : Bool {
+    let cmd: ptr<UI/Command> = UI/List/next(list)
+    if cmd == nil {
+        return false
+    }
+    cmd\kind = kind
+    UI/Paint/put/box(cmd, r, radius, 0.0, c)
+    return true
+}
+
+func UI/Paint/emit/fill(list: ptr<UI/List>, r: ptr<UI/Rect>, c: ptr<UI/Color>) : Bool {
+    return UI/Paint/emit/rect(list, UI/Cmd/Fill, r, 0.0, c)
+}
+
+func UI/Paint/emit/round(list: ptr<UI/List>, r: ptr<UI/Rect>, radius: Float32, c: ptr<UI/Color>) : Bool {
+    return UI/Paint/emit/rect(list, UI/Cmd/Round, r, radius, c)
+}
+
+func UI/Paint/emit/border(list: ptr<UI/List>, r: ptr<UI/Rect>, radius: Float32, width: Float32, c: ptr<UI/Color>) : Bool {
+    let cmd: ptr<UI/Command> = UI/List/next(list)
+    if cmd == nil {
+        return false
+    }
+    cmd\kind = UI/Cmd/Border
+    UI/Paint/put/box(cmd, r, radius, width, c)
+    return true
+}
+
+func UI/Paint/emit/shadow(list: ptr<UI/List>, r: ptr<UI/Rect>, radius: Float32, c: ptr<UI/Color>) : Bool {
+    let cmd: ptr<UI/Command> = UI/List/next(list)
+    if cmd == nil {
+        return false
+    }
+    cmd\kind = UI/Cmd/Shadow
+    UI/Paint/put/box(cmd, r, radius, 0.0, c)
+    let f: ptr<Float32> = cast<ptr<Float32>>(cmd)
+    f[3] = r\y + 4.0
+    return true
+}
+
+func UI/Paint/emit/text(list: ptr<UI/List>, r: ptr<UI/Rect>, text: ptr<UInt8>, length: UInt32,
+                        style: ptr<UI/TextStyle>, c: ptr<UI/Color>) : Bool {
+    let cmd: ptr<UI/Command> = UI/List/next(list)
+    if cmd == nil {
+        return false
+    }
+    cmd\kind = UI/Cmd/Text
+    UI/Paint/put/box(cmd, r, 0.0, 0.0, c)
+    cmd\text = text
+    cmd\text/length = length
+    UI/TextStyle/copy(&cmd\style, style)
+    return true
+}
+
+func UI/Paint/emit/line(list: ptr<UI/List>, x1: Float32, y1: Float32, x2: Float32, y2: Float32,
+                        width: Float32, c: ptr<UI/Color>) : Bool {
+    let cmd: ptr<UI/Command> = UI/List/next(list)
+    if cmd == nil {
+        return false
+    }
+    cmd\kind = UI/Cmd/Line
+    let f: ptr<Float32> = cast<ptr<Float32>>(cmd)
+    f[2] = x1
+    f[3] = y1
+    f[4] = x2
+    f[5] = y2
+    f[6] = 0.0
+    f[7] = width
+    f[8] = c\r
+    f[9] = c\g
+    f[10] = c\b
+    f[11] = c\a
+    return true
+}
+
+func UI/Paint/emit/clip(list: ptr<UI/List>, r: ptr<UI/Rect>, radius: Float32, scroll: Bool) : Bool {
+    let cmd: ptr<UI/Command> = UI/List/next(list)
+    if cmd == nil {
+        return false
+    }
+    cmd\kind = UI/Cmd/Clip/Push
+    cmd\rect\x = r\x
+    cmd\rect\y = r\y
+    cmd\rect\w = r\w
+    cmd\rect\h = r\h
+    cmd\radius = radius
+    if scroll {
+        cmd\flags = UI/Cmd/Flag/Scroll
+    }
+    return true
+}
+
+func UI/Paint/emit/pop(list: ptr<UI/List>) : Bool {
+    let cmd: ptr<UI/Command> = UI/List/next(list)
+    if cmd == nil {
+        return false
+    }
+    cmd\kind = UI/Cmd/Clip/Pop
+    return true
+}
+
+// --- geometry helpers --------------------------------------------------------
+
+func UI/Paint/intersect(a: ptr<UI/Rect>, b: ptr<UI/Rect>, out: ptr<UI/Rect>) : Bool {
+    var x1: Float32 = a\x
+    if b\x > x1 {
+        x1 = b\x
+    }
+    var y1: Float32 = a\y
+    if b\y > y1 {
+        y1 = b\y
+    }
+    var x2: Float32 = a\x + a\w
+    if b\x + b\w < x2 {
+        x2 = b\x + b\w
+    }
+    var y2: Float32 = a\y + a\h
+    if b\y + b\h < y2 {
+        y2 = b\y + b\h
+    }
+    if x2 <= x1 || y2 <= y1 {
+        UI/Rect/init(out, 0.0, 0.0, 0.0, 0.0)
+        return false
+    }
+    UI/Rect/init(out, x1, y1, x2 - x1, y2 - y1)
+    return true
+}
+
+func UI/Paint/inset(r: ptr<UI/Rect>, left: Float32, top: Float32, right: Float32, bottom: Float32, out: ptr<UI/Rect>) : Void {
+    out\x = r\x + left
+    out\y = r\y + top
+    out\w = r\w - left - right
+    out\h = r\h - top - bottom
+    if out\w < 0.0 {
+        out\w = 0.0
+    }
+    if out\h < 0.0 {
+        out\h = 0.0
+    }
+}
+
+func UI/Paint/color(node: ptr<UI/Node>, theme: ptr<UI/Theme>, role: UInt32, out: ptr<UI/Color>) : Void {
+    if node\foreground\a > 0.0 {
+        UI/Color/copy(out, &node\foreground)
+        return
+    }
+    UI/Theme/color(theme, role, out)
+}
+
+func UI/Paint/background(node: ptr<UI/Node>, theme: ptr<UI/Theme>, role: UInt32, out: ptr<UI/Color>) : Void {
+    if node\background\a > 0.0 {
+        UI/Color/copy(out, &node\background)
+        return
+    }
+    UI/Theme/color(theme, role, out)
+}
+
+func UI/Paint/radius(node: ptr<UI/Node>, theme: ptr<UI/Theme>) : Float32 {
+    if node\radius > 0.0 {
+        return node\radius
+    }
+    return theme\radius
+}
+
+func UI/Paint/is/disabled(node: ptr<UI/Node>) : Bool {
+    return (node\flags & UI/Node/Flag/Disabled) != 0
+}
+
+func UI/Paint/is/hover(node: ptr<UI/Node>) : Bool {
+    return (node\state & UI/Node/State/Hover) != 0
+}
+
+func UI/Paint/is/press(node: ptr<UI/Node>) : Bool {
+    return (node\state & UI/Node/State/Press) != 0
+}
+
+func UI/Paint/is/focus(node: ptr<UI/Node>) : Bool {
+    return (node\state & UI/Node/State/Focus) != 0
+}
+
+// Generic surface + border used by cards, stacks and buttons.
+func UI/Paint/chrome(node: ptr<UI/Node>, theme: ptr<UI/Theme>, list: ptr<UI/List>) : Bool {
+    var c: UI/Color
+    let rad: Float32 = UI/Paint/radius(node, theme)
+    if node\background\a > 0.0 {
+        UI/Color/copy(&c, &node\background)
+        if node\gradient/on != 0 {
+            let cmd: ptr<UI/Command> = UI/List/next(list)
+            if cmd == nil {
+                return false
+            }
+            cmd\kind = UI/Cmd/Gradient
+            cmd\rect\x = node\rect\x
+            cmd\rect\y = node\rect\y
+            cmd\rect\w = node\rect\w
+            cmd\rect\h = node\rect\h
+            cmd\radius = rad
+            cmd\gradient/angle = node\gradient/angle
+            UI/Color/copy(&cmd\color, &node\background)
+            UI/Color/copy(&cmd\color2, &node\background2)
+        } else {
+            if !UI/Paint/emit/round(list, &node\rect, rad, &c) {
+                return false
+            }
+        }
+    }
+    if node\border > 0.0 {
+        UI/Theme/color(theme, UI/Theme/Role/Outline, &c)
+        if UI/Paint/is/focus(node) {
+            UI/Theme/color(theme, UI/Theme/Role/Accent, &c)
+        }
+        if !UI/Paint/emit/border(list, &node\rect, rad, node\border, &c) {
+            return false
+        }
+    }
+    return true
+}
+
+func UI/Paint/focus/ring(node: ptr<UI/Node>, theme: ptr<UI/Theme>, list: ptr<UI/List>) : Bool {
+    if !UI/Paint/is/focus(node) {
+        return true
+    }
+    var c: UI/Color
+    UI/Theme/color(theme, UI/Theme/Role/Accent, &c)
+    return UI/Paint/emit/border(list, &node\rect, UI/Paint/radius(node, theme), 1.5, &c)
+}
+
+// --- child walk --------------------------------------------------------------
+
+func UI/Paint/children(tree: ptr<UI/Tree>, index: Int32, theme: ptr<UI/Theme>,
+                       list: ptr<UI/List>, clip: ptr<UI/Rect>) : Bool {
+    let parent: ptr<UI/Node> = &tree\nodes[index]
+    var child: Int32 = parent\first/child
+    while child != UI/Node/None {
+        let c: ptr<UI/Node> = &tree\nodes[child]
+        if UI/Node/visible(c) && (c\flags & UI/Node/Flag/Absolute) == 0 {
+            if !UI/Paint/node(tree, child, theme, list, clip) {
+                return false
+            }
+        }
+        child = c\next/sibling
+    }
+    // Absolute overlays, ordered by z then insertion order.
+    var count: UInt32 = 0
+    child = parent\first/child
+    while child != UI/Node/None {
+        if UI/Node/visible(&tree\nodes[child]) && (tree\nodes[child]\flags & UI/Node/Flag/Absolute) != 0 {
+            count = count + 1
+        }
+        child = tree\nodes[child]\next/sibling
+    }
+    var done: UInt32 = 0
+    var last/index: Int32 = -1
+    var last/z: Int32 = -2147483648
+    while done < count {
+        var best: Int32 = UI/Node/None
+        var best/z: Int32 = 2147483647
+        child = parent\first/child
+        while child != UI/Node/None {
+            let c: ptr<UI/Node> = &tree\nodes[child]
+            if UI/Node/visible(c) && (c\flags & UI/Node/Flag/Absolute) != 0 {
+                let after: Bool = c\z > last/z || (c\z == last/z && child > last/index)
+                if after {
+                    if best == UI/Node/None || c\z < best/z || (c\z == best/z && child > best) {
+                        best = child
+                        best/z = c\z
+                    }
+                }
+            }
+            child = c\next/sibling
+        }
+        if best == UI/Node/None {
+            break
+        }
+        if !UI/Paint/node(tree, best, theme, list, clip) {
+            return false
+        }
+        last/index = best
+        last/z = best/z
+        done = done + 1
+    }
+    return true
+}
+
+// --- per-widget painting -----------------------------------------------------
+
+func UI/Paint/scrollbar(node: ptr<UI/Node>, theme: ptr<UI/Theme>, list: ptr<UI/List>) : Bool {
+    var track: UI/Rect
+    var thumb: UI/Rect
+    var c: UI/Color
+    if node\scroll/range\h > 0.0 {
+        UI/Rect/init(&track, node\rect\x + node\rect\w - 8.0, node\rect\y + 4.0, 6.0, node\rect\h - 8.0)
+        if track\h > 0.0 {
+            UI/Theme/color(theme, UI/Theme/Role/Surface/Alt, &c)
+            if !UI/Paint/emit/round(list, &track, 3.0, &c) {
+                return false
+            }
+            var ratio: Float32 = node\rect\h ÷ (node\rect\h + node\scroll/range\h)
+            if ratio > 1.0 {
+                ratio = 1.0
+            }
+            var thumb/h: Float32 = track\h * ratio
+            if thumb/h < 24.0 {
+                thumb/h = 24.0
+            }
+            if thumb/h > track\h {
+                thumb/h = track\h
+            }
+            var travel: Float32 = track\h - thumb/h
+            if travel < 0.0 {
+                travel = 0.0
+            }
+            var offset: Float32 = 0.0
+            if node\scroll/range\h > 0.0 {
+                offset = travel * (node\scroll\y ÷ node\scroll/range\h)
+            }
+            UI/Rect/init(&thumb, track\x, track\y + offset, track\w, thumb/h)
+            UI/Theme/color(theme, UI/Theme/Role/Muted, &c)
+            if !UI/Paint/emit/round(list, &thumb, 3.0, &c) {
+                return false
+            }
+        }
+    }
+    if node\scroll/range\w > 0.0 {
+        UI/Rect/init(&track, node\rect\x + 4.0, node\rect\y + node\rect\h - 8.0, node\rect\w - 8.0, 6.0)
+        if track\w > 0.0 {
+            UI/Theme/color(theme, UI/Theme/Role/Surface/Alt, &c)
+            if !UI/Paint/emit/round(list, &track, 3.0, &c) {
+                return false
+            }
+            var ratio: Float32 = node\rect\w ÷ (node\rect\w + node\scroll/range\w)
+            if ratio > 1.0 {
+                ratio = 1.0
+            }
+            var thumb/w: Float32 = track\w * ratio
+            if thumb/w < 24.0 {
+                thumb/w = 24.0
+            }
+            if thumb/w > track\w {
+                thumb/w = track\w
+            }
+            var travel: Float32 = track\w - thumb/w
+            if travel < 0.0 {
+                travel = 0.0
+            }
+            var offset: Float32 = 0.0
+            if node\scroll/range\w > 0.0 {
+                offset = travel * (node\scroll\x ÷ node\scroll/range\w)
+            }
+            UI/Rect/init(&thumb, track\x + offset, track\y, thumb/w, track\h)
+            UI/Theme/color(theme, UI/Theme/Role/Muted, &c)
+            if !UI/Paint/emit/round(list, &thumb, 3.0, &c) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func UI/Paint/label(node: ptr<UI/Node>, theme: ptr<UI/Theme>, list: ptr<UI/List>,
+                    align: UInt8, role: UInt32) : Bool {
+    if node\text == nil || node\text/length == 0 {
+        return true
+    }
+    var c: UI/Color
+    var style: UI/TextStyle
+    UI/Paint/color(node, theme, role, &c)
+    UI/TextStyle/copy(&style, &node\style)
+    style\align = align
+    return UI/Paint/emit/text(list, &node\rect, node\text, node\text/length, &style, &c)
+}
+
+func UI/Paint/checkbox/mark(node: ptr<UI/Node>, theme: ptr<UI/Theme>, list: ptr<UI/List>,
+                            box: ptr<UI/Rect>) : Bool {
+    var c: UI/Color
+    UI/Theme/color(theme, UI/Theme/Role/Accent/Text, &c)
+    let x1: Float32 = box\x + box\w * 0.22
+    let y1: Float32 = box\y + box\h * 0.52
+    let x2: Float32 = box\x + box\w * 0.42
+    let y2: Float32 = box\y + box\h * 0.72
+    let x3: Float32 = box\x + box\w * 0.80
+    let y3: Float32 = box\y + box\h * 0.28
+    if !UI/Paint/emit/line(list, x1, y1, x2, y2, 2.0, &c) {
+        return false
+    }
+    return UI/Paint/emit/line(list, x2, y2, x3, y3, 2.0, &c)
+}
+
+func UI/Paint/cos8(index: Int32) : Float32 {
+    if index == 0 {
+        return 1.0
+    }
+    if index == 1 || index == 7 {
+        return 0.7071
+    }
+    if index == 2 || index == 6 {
+        return 0.0
+    }
+    if index == 3 || index == 5 {
+        return -0.7071
+    }
+    return -1.0
+}
+
+func UI/Paint/sin8(index: Int32) : Float32 {
+    if index == 0 || index == 4 {
+        return 0.0
+    }
+    if index == 1 || index == 3 {
+        return 0.7071
+    }
+    if index == 2 {
+        return 1.0
+    }
+    if index == 5 || index == 7 {
+        return -0.7071
+    }
+    return -1.0
+}
+
+func UI/Paint/chart(node: ptr<UI/Node>, theme: ptr<UI/Theme>, list: ptr<UI/List>) : Bool {
+    var axis: UI/Color
+    var accent: UI/Color
+    UI/Theme/color(theme, UI/Theme/Role/Outline, &axis)
+    UI/Theme/color(theme, UI/Theme/Role/Accent, &accent)
+    var plot: UI/Rect
+    UI/Paint/inset(&node\rect, 8.0, 8.0, 8.0, 20.0, &plot)
+    if plot\w <= 0.0 || plot\h <= 0.0 {
+        return true
+    }
+    var back: UI/Color
+    UI/Theme/color(theme, UI/Theme/Role/Background, &back)
+    if !UI/Paint/emit/fill(list, &node\rect, &back) {
+        return false
+    }
+    var background: UI/Color
+    UI/Theme/color(theme, UI/Theme/Role/Surface, &background)
+    if !UI/Paint/emit/fill(list, &plot, &background) {
+        return false
+    }
+    if node\series == nil || node\series/count == 0 {
+        return UI/Paint/emit/line(list, plot\x, plot\y + plot\h, plot\x + plot\w, plot\y + plot\h, 1.0, &axis)
+    }
+    if node\series/count == 1 {
+        var dot: UI/Rect
+        let norm: Float32 = 0.5
+        UI/Rect/init(&dot, plot\x + plot\w * 0.5 - 3.0,
+                     plot\y + plot\h - plot\h * norm - 3.0, 6.0, 6.0)
+        if !UI/Paint/emit/round(list, &dot, 3.0, &accent) {
+            return false
+        }
+        return UI/Paint/emit/line(list, plot\x, plot\y + plot\h, plot\x + plot\w, plot\y + plot\h, 1.0, &axis)
+    }
+    var high: Float32 = node\series[0]
+    var low: Float32 = node\series[0]
+    var i: UInt32 = 1
+    while i < node\series/count {
+        if node\series[i] > high {
+            high = node\series[i]
+        }
+        if node\series[i] < low {
+            low = node\series[i]
+        }
+        i = i + 1
+    }
+    var span: Float32 = high - low
+    if span <= 0.0 {
+        span = 1.0
+    }
+    if node\series/kind == 1 {
+        let step: Float32 = plot\w ÷ (node\series/count as Float32)
+        i = 0
+        while i < node\series/count {
+            var norm: Float32 = (node\series[i] - low) ÷ span
+            if norm < 0.0 {
+                norm = 0.0
+            }
+            var bar: UI/Rect
+            let bar/h: Float32 = plot\h * norm
+            UI/Rect/init(&bar, plot\x + step * (i as Float32) + step * 0.15,
+                         plot\y + plot\h - bar/h, step * 0.70, bar/h)
+            if !UI/Paint/emit/round(list, &bar, 2.0, &accent) {
+                return false
+            }
+            i = i + 1
+        }
+    } else {
+        let step: Float32 = plot\w ÷ ((node\series/count - 1) as Float32)
+        var px: Float32 = plot\x
+        var py: Float32 = plot\y + plot\h - plot\h * ((node\series[0] - low) ÷ span)
+        i = 1
+        while i < node\series/count {
+            let nx: Float32 = plot\x + step * (i as Float32)
+            let ny: Float32 = plot\y + plot\h - plot\h * ((node\series[i] - low) ÷ span)
+            if !UI/Paint/emit/line(list, px, py, nx, ny, 2.0, &accent) {
+                return false
+            }
+            px = nx
+            py = ny
+            i = i + 1
+        }
+    }
+    return UI/Paint/emit/line(list, plot\x, plot\y + plot\h, plot\x + plot\w, plot\y + plot\h, 1.0, &axis)
+}
+
+func UI/Paint/node(tree: ptr<UI/Tree>, index: Int32, theme: ptr<UI/Theme>,
+                   list: ptr<UI/List>, clip: ptr<UI/Rect>) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return true
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if !UI/Node/visible(n) {
+        return true
+    }
+    var visible: UI/Rect
+    if !UI/Paint/intersect(&n\rect, clip, &visible) {
+        return true
+    }
+    var c: UI/Color
+    var c2: UI/Color
+    let rad: Float32 = UI/Paint/radius(n, theme)
+    let kind: UInt32 = n\kind
+
+    if kind == UI/Node/Kind/Stack || kind == UI/Node/Kind/Row || kind == UI/Node/Kind/Column {
+        if !UI/Paint/chrome(n, theme, list) {
+            return false
+        }
+        return UI/Paint/children(tree, index, theme, list, clip)
+    }
+
+    if kind == UI/Node/Kind/Text || kind == UI/Node/Kind/RichText {
+        if !UI/Paint/chrome(n, theme, list) {
+            return false
+        }
+        return UI/Paint/label(n, theme, list, n\style\align, UI/Theme/Role/Text)
+    }
+
+    if kind == UI/Node/Kind/Button || kind == UI/Node/Kind/IconButton {
+        var role: UInt32 = UI/Theme/Role/Surface/Alt
+        var ink: UInt32 = UI/Theme/Role/Text
+        if UI/Paint/is/disabled(n) {
+            role = UI/Theme/Role/Surface/Alt
+            ink = UI/Theme/Role/Muted
+        } else if UI/Paint/is/press(n) {
+            role = UI/Theme/Role/Accent
+            ink = UI/Theme/Role/Accent/Text
+        } else if UI/Paint/is/hover(n) {
+            role = UI/Theme/Role/Surface/Hover
+        }
+        UI/Paint/background(n, theme, role, &c)
+        if !UI/Paint/emit/round(list, &n\rect, rad, &c) {
+            return false
+        }
+        if !UI/Paint/is/press(n) {
+            UI/Theme/color(theme, UI/Theme/Role/Outline, &c)
+            if !UI/Paint/emit/border(list, &n\rect, rad, 1.0, &c) {
+                return false
+            }
+        }
+        if !UI/Paint/focus/ring(n, theme, list) {
+            return false
+        }
+        return UI/Paint/label(n, theme, list, UI/Text/Align/Center, ink)
+    }
+
+    if kind == UI/Node/Kind/Toggle || kind == UI/Node/Kind/Checkbox || kind == UI/Node/Kind/Radio {
+        var box: UI/Rect
+        var track/w: Float32 = 40.0
+        var track/h: Float32 = 20.0
+        if kind == UI/Node/Kind/Checkbox || kind == UI/Node/Kind/Radio {
+            track/w = 18.0
+            track/h = 18.0
+        }
+        UI/Rect/init(&box, n\rect\x, n\rect\y + (n\rect\h - track/h) * 0.5, track/w, track/h)
+        let checked: Bool = (n\flags & UI/Node/Flag/Checked) != 0
+        if kind == UI/Node/Kind/Toggle {
+            if checked {
+                UI/Theme/color(theme, UI/Theme/Role/Accent, &c)
+            } else if UI/Paint/is/hover(n) {
+                UI/Theme/color(theme, UI/Theme/Role/Surface/Hover, &c)
+            } else {
+                UI/Theme/color(theme, UI/Theme/Role/Surface/Alt, &c)
+            }
+            if !UI/Paint/emit/round(list, &box, track/h * 0.5, &c) {
+                return false
+            }
+            var knob: UI/Rect
+            let knob/r: Float32 = track/h * 0.5 - 2.0
+            var knob/x: Float32 = box\x + 2.0
+            if checked {
+                knob/x = box\x + box\w - knob/r - 2.0 - (knob/r - 2.0)
+            }
+            UI/Rect/init(&knob, knob/x, box\y + 2.0, knob/r + 2.0, knob/r + 2.0)
+            UI/Theme/color(theme, UI/Theme/Role/Surface, &c)
+            if !UI/Paint/emit/round(list, &knob, (knob/r + 2.0) * 0.5, &c) {
+                return false
+            }
+        } else {
+            UI/Theme/color(theme, UI/Theme/Role/Surface/Alt, &c)
+            if checked {
+                UI/Theme/color(theme, UI/Theme/Role/Accent, &c)
+            }
+            var radius: Float32 = 4.0
+            if kind == UI/Node/Kind/Radio {
+                radius = track/h * 0.5
+            }
+            if !UI/Paint/emit/round(list, &box, radius, &c) {
+                return false
+            }
+            UI/Theme/color(theme, UI/Theme/Role/Outline, &c)
+            if !UI/Paint/emit/border(list, &box, radius, 1.0, &c) {
+                return false
+            }
+            if kind == UI/Node/Kind/Checkbox && checked {
+                if !UI/Paint/checkbox/mark(n, theme, list, &box) {
+                    return false
+                }
+            }
+            if kind == UI/Node/Kind/Radio && checked {
+                var dot: UI/Rect
+                UI/Rect/init(&dot, box\x + 4.0, box\y + 4.0, box\w - 8.0, box\h - 8.0)
+                UI/Theme/color(theme, UI/Theme/Role/Accent/Text, &c)
+                if !UI/Paint/emit/round(list, &dot, dot\w * 0.5, &c) {
+                    return false
+                }
+            }
+        }
+        if !UI/Paint/focus/ring(n, theme, list) {
+            return false
+        }
+        if n\text != nil && n\text/length > 0 {
+            var label/rect: UI/Rect
+            UI/Rect/init(&label/rect, n\rect\x + track/w + 8.0, n\rect\y, n\rect\w - track/w - 8.0, n\rect\h)
+            var style: UI/TextStyle
+            UI/TextStyle/copy(&style, &n\style)
+            style\align = UI/Text/Align/Left
+            UI/Paint/color(n, theme, UI/Theme/Role/Text, &c)
+            return UI/Paint/emit/text(list, &label/rect, n\text, n\text/length, &style, &c)
+        }
+        return true
+    }
+
+    if kind == UI/Node/Kind/Slider {
+        var track: UI/Rect
+        UI/Rect/init(&track, n\rect\x, n\rect\y + n\rect\h * 0.5 - 2.0, n\rect\w, 4.0)
+        UI/Theme/color(theme, UI/Theme/Role/Surface/Alt, &c)
+        if !UI/Paint/emit/round(list, &track, 2.0, &c) {
+            return false
+        }
+        var span: Float32 = n\value/max - n\value/min
+        var norm: Float32 = 0.0
+        if span > 0.0 {
+            norm = (n\value - n\value/min) ÷ span
+        }
+        if norm < 0.0 {
+            norm = 0.0
+        }
+        if norm > 1.0 {
+            norm = 1.0
+        }
+        var fill: UI/Rect
+        UI/Rect/init(&fill, track\x, track\y, track\w * norm, track\h)
+        UI/Theme/color(theme, UI/Theme/Role/Accent, &c)
+        if !UI/Paint/emit/round(list, &fill, 2.0, &c) {
+            return false
+        }
+        var knob: UI/Rect
+        let knob/r: Float32 = 7.0
+        UI/Rect/init(&knob, track\x + track\w * norm - knob/r, track\y + track\h * 0.5 - knob/r,
+                     knob/r * 2.0, knob/r * 2.0)
+        UI/Theme/color(theme, UI/Theme/Role/Surface, &c2)
+        if !UI/Paint/emit/round(list, &knob, knob/r, &c2) {
+            return false
+        }
+        UI/Theme/color(theme, UI/Theme/Role/Accent, &c2)
+        if !UI/Paint/emit/border(list, &knob, knob/r, 1.5, &c2) {
+            return false
+        }
+        return UI/Paint/focus/ring(n, theme, list)
+    }
+
+    if kind == UI/Node/Kind/TextField {
+        UI/Theme/color(theme, UI/Theme/Role/Surface, &c)
+        if !UI/Paint/emit/round(list, &n\rect, rad, &c) {
+            return false
+        }
+        if UI/Paint/is/focus(n) {
+            UI/Theme/color(theme, UI/Theme/Role/Accent, &c)
+        } else {
+            UI/Theme/color(theme, UI/Theme/Role/Outline, &c)
+        }
+        if !UI/Paint/emit/border(list, &n\rect, rad, 1.0, &c) {
+            return false
+        }
+        var inner: UI/Rect
+        UI/Paint/inset(&n\rect, 10.0, 0.0, 10.0, 0.0, &inner)
+        var style: UI/TextStyle
+        UI/TextStyle/copy(&style, &n\style)
+        style\align = UI/Text/Align/Left
+        let char/w: Float32 = style\size * 0.55
+        if UI/Node/has/state(n, UI/Node/State/Editing) {
+            var sel/start: Int32 = n\caret
+            var sel/end: Int32 = n\anchor
+            if sel/start > sel/end {
+                sel/start = n\anchor
+                sel/end = n\caret
+            }
+            if sel/start != sel/end {
+                var sel: UI/Rect
+                UI/Rect/init(&sel, inner\x + char/w * (sel/start as Float32), inner\y + 4.0,
+                             char/w * ((sel/end - sel/start) as Float32), inner\h - 8.0)
+                UI/Theme/color(theme, UI/Theme/Role/Accent, &c)
+                c\a = 0.28
+                if !UI/Paint/emit/round(list, &sel, 2.0, &c) {
+                    return false
+                }
+            }
+        }
+        if n\text/length > 0 {
+            UI/Paint/color(n, theme, UI/Theme/Role/Text, &c)
+            if !UI/Paint/emit/text(list, &inner, n\text, n\text/length, &style, &c) {
+                return false
+            }
+        } else if n\placeholder != nil && n\placeholder/length > 0 {
+            UI/Theme/color(theme, UI/Theme/Role/Muted, &c)
+            if !UI/Paint/emit/text(list, &inner, n\placeholder, n\placeholder/length, &style, &c) {
+                return false
+            }
+        }
+        if UI/Node/has/state(n, UI/Node/State/Editing) {
+            var caret: UI/Rect
+            UI/Rect/init(&caret, inner\x + char/w * (n\caret as Float32), inner\y + 4.0, 1.5, inner\h - 8.0)
+            UI/Theme/color(theme, UI/Theme/Role/Accent, &c)
+            if !UI/Paint/emit/fill(list, &caret, &c) {
+                return false
+            }
+        }
+        return true
+    }
+
+    if kind == UI/Node/Kind/ScrollView || kind == UI/Node/Kind/ListView {
+        if n\background\a > 0.0 {
+            UI/Color/copy(&c, &n\background)
+            if !UI/Paint/emit/round(list, &n\rect, rad, &c) {
+                return false
+            }
+        }
+        var content: UI/Rect
+        UI/Paint/inset(&n\rect, n\padding\left, n\padding\top, n\padding\right, n\padding\bottom, &content)
+        var clipped: UI/Rect
+        if !UI/Paint/intersect(&content, clip, &clipped) {
+            return true
+        }
+        if !UI/Paint/emit/clip(list, &content, rad, true) {
+            return false
+        }
+        if !UI/Paint/children(tree, index, theme, list, &clipped) {
+            return false
+        }
+        if !UI/Paint/emit/pop(list) {
+            return false
+        }
+        return UI/Paint/scrollbar(n, theme, list)
+    }
+
+    if kind == UI/Node/Kind/TabBar || kind == UI/Node/Kind/Sidebar || kind == UI/Node/Kind/Navigation {
+        var role: UInt32 = UI/Theme/Role/Surface/Alt
+        if kind == UI/Node/Kind/Sidebar {
+            role = UI/Theme/Role/Surface
+        }
+        UI/Paint/background(n, theme, role, &c)
+        if !UI/Paint/emit/round(list, &n\rect, rad, &c) {
+            return false
+        }
+        if n\border > 0.0 {
+            UI/Theme/color(theme, UI/Theme/Role/Outline, &c)
+            if !UI/Paint/emit/border(list, &n\rect, rad, n\border, &c) {
+                return false
+            }
+        }
+        // Selected pill behind the selected child.
+        var child: Int32 = n\first/child
+        var at: UInt32 = 0
+        while child != UI/Node/None {
+            let cc: ptr<UI/Node> = &tree\nodes[child]
+            if UI/Node/visible(cc) {
+                var selected: Bool = (cc\state & UI/Node/State/Selected) != 0
+                if at == n\select {
+                    selected = true
+                }
+                if selected {
+                    var pill: UI/Rect
+                    UI/Rect/init(&pill, cc\rect\x, cc\rect\y, cc\rect\w, cc\rect\h)
+                    UI/Theme/color(theme, UI/Theme/Role/Accent, &c)
+                    c\a = 0.18
+                    if !UI/Paint/emit/round(list, &pill, 6.0, &c) {
+                        return false
+                    }
+                    if kind == UI/Node/Kind/Sidebar {
+                        var bar: UI/Rect
+                        UI/Rect/init(&bar, pill\x, pill\y + 4.0, 3.0, pill\h - 8.0)
+                        UI/Theme/color(theme, UI/Theme/Role/Accent, &c)
+                        if !UI/Paint/emit/round(list, &bar, 1.5, &c) {
+                            return false
+                        }
+                    }
+                }
+                at = at + 1
+            }
+            child = cc\next/sibling
+        }
+        return UI/Paint/children(tree, index, theme, list, clip)
+    }
+
+    if kind == UI/Node/Kind/Dialog {
+        // Dim the whole clip, then the card.
+        UI/Theme/color(theme, UI/Theme/Role/Background, &c)
+        c\a = 0.55
+        if !UI/Paint/emit/fill(list, clip, &c) {
+            return false
+        }
+        UI/Theme/color(theme, UI/Theme/Role/Background, &c2)
+        if !UI/Paint/emit/shadow(list, &n\rect, 12.0, &c2) {
+            return false
+        }
+        UI/Theme/color(theme, UI/Theme/Role/Surface, &c)
+        if !UI/Paint/emit/round(list, &n\rect, 12.0, &c) {
+            return false
+        }
+        UI/Theme/color(theme, UI/Theme/Role/Outline, &c)
+        if !UI/Paint/emit/border(list, &n\rect, 12.0, 1.0, &c) {
+            return false
+        }
+        if n\text != nil && n\text/length > 0 {
+            var title: UI/Rect
+            UI/Rect/init(&title, n\rect\x + 20.0, n\rect\y + 14.0, n\rect\w - 40.0, n\style\size * 1.5)
+            var style: UI/TextStyle
+            UI/Theme/style(UI/Theme/Text/Title, &style)
+            UI/Paint/color(n, theme, UI/Theme/Role/Text, &c)
+            if !UI/Paint/emit/text(list, &title, n\text, n\text/length, &style, &c) {
+                return false
+            }
+        }
+        var card: UI/Rect
+        UI/Rect/init(&card, n\rect\x, n\rect\y, n\rect\w, n\rect\h)
+        var clipped: UI/Rect
+        if !UI/Paint/intersect(&card, clip, &clipped) {
+            return true
+        }
+        if !UI/Paint/emit/clip(list, &card, 12.0, false) {
+            return false
+        }
+        if !UI/Paint/children(tree, index, theme, list, &clipped) {
+            return false
+        }
+        return UI/Paint/emit/pop(list)
+    }
+
+    if kind == UI/Node/Kind/Tooltip || kind == UI/Node/Kind/Menu {
+        UI/Theme/color(theme, UI/Theme/Role/Background, &c2)
+        c2\a = 0.35
+        if !UI/Paint/emit/shadow(list, &n\rect, 8.0, &c2) {
+            return false
+        }
+        UI/Paint/background(n, theme, UI/Theme/Role/Surface, &c)
+        if !UI/Paint/emit/round(list, &n\rect, 8.0, &c) {
+            return false
+        }
+        UI/Theme/color(theme, UI/Theme/Role/Outline, &c)
+        if !UI/Paint/emit/border(list, &n\rect, 8.0, 1.0, &c) {
+            return false
+        }
+        if kind == UI/Node/Kind/Tooltip {
+            return UI/Paint/label(n, theme, list, UI/Text/Align/Left, UI/Theme/Role/Text)
+        }
+        // Menu items: a hover wash behind each row, then the rows themselves.
+        var child: Int32 = n\first/child
+        while child != UI/Node/None {
+            let cc: ptr<UI/Node> = &tree\nodes[child]
+            if UI/Node/visible(cc) && UI/Paint/is/hover(cc) {
+                var wash: UI/Rect
+                UI/Rect/init(&wash, cc\rect\x + 4.0, cc\rect\y, cc\rect\w - 8.0, cc\rect\h)
+                UI/Theme/color(theme, UI/Theme/Role/Surface/Hover, &c)
+                if !UI/Paint/emit/round(list, &wash, 5.0, &c) {
+                    return false
+                }
+            }
+            child = cc\next/sibling
+        }
+        return UI/Paint/children(tree, index, theme, list, clip)
+    }
+
+    if kind == UI/Node/Kind/Progress {
+        UI/Theme/color(theme, UI/Theme/Role/Surface/Alt, &c)
+        if !UI/Paint/emit/round(list, &n\rect, n\rect\h * 0.5, &c) {
+            return false
+        }
+        var norm: Float32 = n\value
+        if norm < 0.0 {
+            norm = 0.0
+        }
+        if norm > 1.0 {
+            norm = 1.0
+        }
+        var fill: UI/Rect
+        UI/Rect/init(&fill, n\rect\x, n\rect\y, n\rect\w * norm, n\rect\h)
+        UI/Theme/color(theme, UI/Theme/Role/Accent, &c)
+        if !UI/Paint/emit/round(list, &fill, n\rect\h * 0.5, &c) {
+            return false
+        }
+        return UI/Paint/label(n, theme, list, UI/Text/Align/Center, UI/Theme/Role/Text)
+    }
+
+    if kind == UI/Node/Kind/Spinner {
+        var track: UI/Rect
+        var size: Float32 = n\rect\w
+        if n\rect\h < size {
+            size = n\rect\h
+        }
+        UI/Rect/init(&track, n\rect\x, n\rect\y, size, size)
+        UI/Theme/color(theme, UI/Theme/Role/Surface/Alt, &c)
+        if !UI/Paint/emit/round(list, &track, size * 0.5, &c) {
+            return false
+        }
+        UI/Theme/color(theme, UI/Theme/Role/Accent, &c)
+        let cx: Float32 = track\x + size * 0.5
+        let cy: Float32 = track\y + size * 0.5
+        let rr: Float32 = size * 0.5 - 3.0
+        var phase: Int32 = (n\value * 8.0) as Int32
+        phase = phase & 7
+        var i: Int32 = 0
+        while i < 3 {
+            let a: Int32 = (phase + i) & 7
+            let b: Int32 = (phase + i + 1) & 7
+            let ax: Float32 = cx + rr * UI/Paint/cos8(a)
+            let ay: Float32 = cy + rr * UI/Paint/sin8(a)
+            let bx: Float32 = cx + rr * UI/Paint/cos8(b)
+            let by: Float32 = cy + rr * UI/Paint/sin8(b)
+            if !UI/Paint/emit/line(list, ax, ay, bx, by, 2.0, &c) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    if kind == UI/Node/Kind/Canvas {
+        let cmd: ptr<UI/Command> = UI/List/next(list)
+        if cmd == nil {
+            return false
+        }
+        cmd\kind = UI/Cmd/Image
+        cmd\flags = 0x8000
+        cmd\rect\x = n\rect\x
+        cmd\rect\y = n\rect\y
+        cmd\rect\w = n\rect\w
+        cmd\rect\h = n\rect\h
+        cmd\index = n\id
+        return true
+    }
+
+    if kind == UI/Node/Kind/Chart {
+        return UI/Paint/chart(n, theme, list)
+    }
+
+    if kind == UI/Node/Kind/Image {
+        UI/Theme/color(theme, UI/Theme/Role/Surface/Alt, &c)
+        if !UI/Paint/emit/round(list, &n\rect, rad, &c) {
+            return false
+        }
+        let cmd: ptr<UI/Command> = UI/List/next(list)
+        if cmd == nil {
+            return false
+        }
+        cmd\kind = UI/Cmd/Image
+        cmd\rect\x = n\rect\x
+        cmd\rect\y = n\rect\y
+        cmd\rect\w = n\rect\w
+        cmd\rect\h = n\rect\h
+        cmd\index = n\id
+        return true
+    }
+
+    // Unknown kind: a plain surface is still better than dropping the subtree.
+    if !UI/Paint/chrome(n, theme, list) {
+        return false
+    }
+    return UI/Paint/children(tree, index, theme, list, clip)
+}
+
+func UI/Paint/build(tree: ptr<UI/Tree>, theme: ptr<UI/Theme>, list: ptr<UI/List>) : Bool {
+    if tree == nil || tree\nodes == nil || theme == nil || list == nil {
+        return false
+    }
+    if tree\top == UI/Node/None || !UI/Node/valid(tree, tree\top) {
+        return true
+    }
+    var clip: UI/Rect
+    UI/Rect/init(&clip, tree\nodes[tree\top]\rect\x, tree\nodes[tree\top]\rect\y,
+                 tree\nodes[tree\top]\rect\w, tree\nodes[tree\top]\rect\h)
+    if !UI/Paint/node(tree, tree\top, theme, list, &clip) {
+        return false
+    }
+    return list\overflow == 0
+}

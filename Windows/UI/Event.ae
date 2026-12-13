@@ -1,0 +1,332 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/UI/Event - the backend's UI/Event producer.
+//
+// The WNDPROC never calls into Core.  It converts each Win32 message into a
+// UI/Event and pushes it into a fixed ring; UI/Backend/poll drains the queue and
+// copies one record to the caller.  Lifecycle:
+//
+//   push  - drop-oldest when full, so a flood of WM_MOUSEMOVE can never lose the
+//           latest click;
+//   text  - copied into a per-slot arena, so an event's `text` pointer stays
+//           valid until its slot is reused (well past Core's next poll);
+//   units - logical pixels (DIP); the backend divides by the display scale.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Backend\Abi
+
+// ---------------------------------------------------------------------------
+// Record helpers.  Structs are never returned by value.
+// ---------------------------------------------------------------------------
+
+func AethUI/Event/reset(ev: ptr<UI/Event>) : Void {
+    ev\kind = 0
+    ev\flags = 0
+    ev\x = 0.0
+    ev\y = 0.0
+    ev\dx = 0.0
+    ev\dy = 0.0
+    ev\button = 0
+    ev\key = 0
+    ev\mods = 0
+    ev\codepoint = 0
+    ev\text = nil
+    ev\text/length = 0
+    ev\selection/start = 0
+    ev\selection/end = 0
+}
+
+func AethUI/Event/copy(dst: ptr<UI/Event>, src: ptr<UI/Event>) : Void {
+    dst\kind = src\kind
+    dst\flags = src\flags
+    dst\x = src\x
+    dst\y = src\y
+    dst\dx = src\dx
+    dst\dy = src\dy
+    dst\button = src\button
+    dst\key = src\key
+    dst\mods = src\mods
+    dst\codepoint = src\codepoint
+    dst\text = src\text
+    dst\text/length = src\text/length
+    dst\selection/start = src\selection/start
+    dst\selection/end = src\selection/end
+}
+
+// ---------------------------------------------------------------------------
+// Ring queue.
+// ---------------------------------------------------------------------------
+
+func AethUI/Event/push(ev: ptr<UI/Event>, text: ptr<UInt8>, length: UInt32) : Void {
+    // Pointer globals must be copied into locals before indexing (see Abi.ae).
+    let queue: ptr<UI/Event> = AethUI/Abi/Queue/Slots
+    let arena: ptr<UInt8> = AethUI/Abi/Queue/Text
+    if queue == nil || arena == nil {
+        return
+    }
+    var head: UInt32 = AethUI/Abi/Session/Queue/Head
+    var tail: UInt32 = AethUI/Abi/Session/Queue/Tail
+    var count: UInt32 = AethUI/Abi/Session/Queue/Count
+    if count >= AethUI/Abi/Queue/Capacity {
+        head = head + 1
+        if head >= AethUI/Abi/Queue/Capacity {
+            head = 0
+        }
+        count = count - 1
+    }
+    let slot: UInt32 = tail
+    let destination: ptr<UI/Event> = &queue[slot as UInt64]
+    AethUI/Event/copy(destination, ev)
+    if text != nil && length > 0 {
+        var n: UInt32 = length
+        if n >= AethUI/Abi/Text/Stride {
+            n = AethUI/Abi/Text/Stride - 1
+        }
+        let offset: UInt64 = (slot as UInt64) * (AethUI/Abi/Text/Stride as UInt64)
+        let base: ptr<UInt8> = &arena[offset]
+        AethUI/Abi/text/copy(base, AethUI/Abi/Text/Stride, text, n)
+        destination\text = base
+        destination\text/length = n
+    } else {
+        destination\text = nil
+        destination\text/length = 0
+    }
+    tail = tail + 1
+    if tail >= AethUI/Abi/Queue/Capacity {
+        tail = 0
+    }
+    AethUI/Abi/Session/Queue/Head = head
+    AethUI/Abi/Session/Queue/Tail = tail
+    AethUI/Abi/Session/Queue/Count = count + 1
+}
+
+func AethUI/Event/pop(ev: ptr<UI/Event>) : Bool {
+    let queue: ptr<UI/Event> = AethUI/Abi/Queue/Slots
+    if queue == nil || ev == nil {
+        return false
+    }
+    if AethUI/Abi/Session/Queue/Count == 0 {
+        return false
+    }
+    let head: UInt32 = AethUI/Abi/Session/Queue/Head
+    AethUI/Event/copy(ev, &queue[head as UInt64])
+    var next: UInt32 = head + 1
+    if next >= AethUI/Abi/Queue/Capacity {
+        next = 0
+    }
+    AethUI/Abi/Session/Queue/Head = next
+    AethUI/Abi/Session/Queue/Count = AethUI/Abi/Session/Queue/Count - 1
+    return true
+}
+
+func AethUI/Event/drain() : Void {
+    AethUI/Abi/Session/Queue/Head = 0
+    AethUI/Abi/Session/Queue/Tail = 0
+    AethUI/Abi/Session/Queue/Count = 0
+}
+
+func AethUI/Event/pending() : UInt32 {
+    return AethUI/Abi/Session/Queue/Count
+}
+
+// ---------------------------------------------------------------------------
+// Modifier mask and virtual-key mapping.
+// ---------------------------------------------------------------------------
+
+func AethUI/Event/mods() : UInt32 {
+    var mask: UInt32 = 0
+    let shift: Int32 = AethUI/Abi/GetKeyState(0x10)
+    if (shift & 0x8000) != 0 {
+        mask = mask | UI/Mod/Shift
+    }
+    let control: Int32 = AethUI/Abi/GetKeyState(0x11)
+    if (control & 0x8000) != 0 {
+        mask = mask | UI/Mod/Control
+    }
+    let alt: Int32 = AethUI/Abi/GetKeyState(0x12)
+    if (alt & 0x8000) != 0 {
+        mask = mask | UI/Mod/Alt
+    }
+    let meta: Int32 = AethUI/Abi/GetKeyState(0x5B)
+    if (meta & 0x8000) != 0 {
+        mask = mask | UI/Mod/Meta
+    }
+    return mask
+}
+
+// Virtual key -> UI/Key.  Unmapped keys keep their virtual-key code so a text
+// field can still tell them apart.
+func AethUI/Event/key/of(vk: UInt32) : UInt32 {
+    if vk == 8 {
+        return UI/Key/Backspace
+    }
+    if vk == 9 {
+        return UI/Key/Tab
+    }
+    if vk == 13 {
+        return UI/Key/Enter
+    }
+    if vk == 27 {
+        return UI/Key/Escape
+    }
+    if vk == 32 {
+        return UI/Key/Space
+    }
+    if vk == 37 {
+        return UI/Key/Left
+    }
+    if vk == 39 {
+        return UI/Key/Right
+    }
+    if vk == 38 {
+        return UI/Key/Up
+    }
+    if vk == 40 {
+        return UI/Key/Down
+    }
+    if vk == 36 {
+        return UI/Key/Home
+    }
+    if vk == 35 {
+        return UI/Key/End
+    }
+    if vk == 46 {
+        return UI/Key/Delete
+    }
+    if vk == 33 {
+        return UI/Key/Page/Up
+    }
+    if vk == 34 {
+        return UI/Key/Page/Down
+    }
+    if vk >= 0x70 && vk <= 0x7B {
+        return UI/Key/F1 + (vk - 0x70)
+    }
+    return vk
+}
+
+// ---------------------------------------------------------------------------
+// Emitters.  Every one of them is a no-op until the window exists, which keeps
+// the messages CreateWindowEx sends during construction out of the queue.
+// ---------------------------------------------------------------------------
+
+func AethUI/Event/mouse(kind: UInt32, raw/x: Int32, raw/y: Int32, button: Int32) : Void {
+    if !AethUI/Abi/Session/Created {
+        return
+    }
+    var ev: UI/Event
+    AethUI/Event/reset(&ev)
+    ev\kind = kind
+    ev\button = button
+    ev\mods = AethUI/Event/mods()
+    ev\x = AethUI/Abi/dip(raw/x)
+    ev\y = AethUI/Abi/dip(raw/y)
+    AethUI/Event/push(&ev, nil, 0)
+}
+
+func AethUI/Event/mouse/wheel(raw/x: Int32, raw/y: Int32, delta: Int32) : Void {
+    if !AethUI/Abi/Session/Created {
+        return
+    }
+    var ev: UI/Event
+    AethUI/Event/reset(&ev)
+    ev\kind = UI/Event/Mouse/Wheel
+    ev\mods = AethUI/Event/mods()
+    ev\x = AethUI/Abi/dip(raw/x)
+    ev\y = AethUI/Abi/dip(raw/y)
+    ev\dy = delta as Float32
+    AethUI/Event/push(&ev, nil, 0)
+}
+
+func AethUI/Event/key(kind: UInt32, vk: UInt32) : Void {
+    if !AethUI/Abi/Session/Created {
+        return
+    }
+    var ev: UI/Event
+    AethUI/Event/reset(&ev)
+    ev\kind = kind
+    ev\key = AethUI/Event/key/of(vk)
+    ev\codepoint = vk
+    ev\mods = AethUI/Event/mods()
+    AethUI/Event/push(&ev, nil, 0)
+}
+
+// WM_CHAR arrives one UTF-16 code unit at a time; surrogate pairs are joined
+// here so Core only ever sees whole scalars.
+func AethUI/Event/char(unit: UInt32) : Void {
+    if !AethUI/Abi/Session/Created {
+        return
+    }
+    var cp: UInt32 = unit
+    if unit >= 55296 && unit <= 56319 {
+        AethUI/Abi/Session/High = unit
+        return
+    }
+    if unit >= 56320 && unit <= 57343 {
+        let high: UInt32 = AethUI/Abi/Session/High
+        AethUI/Abi/Session/High = 0
+        if high != 0 {
+            cp = 65536 + ((high - 55296) << 10) + (unit - 56320)
+        } else {
+            cp = 65533
+        }
+    } else {
+        AethUI/Abi/Session/High = 0
+    }
+    var utf8: [8]UInt8
+    let length: UInt32 = AethUI/Abi/utf8/put(&utf8[0], cp)
+    var ev: UI/Event
+    AethUI/Event/reset(&ev)
+    ev\kind = UI/Event/Char
+    ev\codepoint = cp
+    ev\mods = AethUI/Event/mods()
+    AethUI/Event/push(&ev, &utf8[0], length)
+}
+
+func AethUI/Event/resize() : Void {
+    if !AethUI/Abi/Session/Created {
+        return
+    }
+    var ev: UI/Event
+    AethUI/Event/reset(&ev)
+    ev\kind = UI/Event/Resize
+    ev\dx = AethUI/Abi/dip(AethUI/Abi/window/width())
+    ev\dy = AethUI/Abi/dip(AethUI/Abi/window/height())
+    AethUI/Event/push(&ev, nil, 0)
+}
+
+func AethUI/Event/simple(kind: UInt32) : Void {
+    if !AethUI/Abi/Session/Created {
+        return
+    }
+    var ev: UI/Event
+    AethUI/Event/reset(&ev)
+    ev\kind = kind
+    AethUI/Event/push(&ev, nil, 0)
+}
+
+func AethUI/Event/dpi() : Void {
+    if !AethUI/Abi/Session/Created {
+        return
+    }
+    var ev: UI/Event
+    AethUI/Event/reset(&ev)
+    ev\kind = UI/Event/Dpi
+    ev\dx = AethUI/Abi/scale()
+    AethUI/Event/push(&ev, nil, 0)
+}
+
+func AethUI/Event/ime(kind: UInt32, text: ptr<UInt8>, length: UInt32, start: Int32,
+                     finish: Int32) : Void {
+    if !AethUI/Abi/Session/Created {
+        return
+    }
+    var ev: UI/Event
+    AethUI/Event/reset(&ev)
+    ev\kind = kind
+    ev\x = AethUI/Abi/Session/Caret/X
+    ev\y = AethUI/Abi/Session/Caret/Y
+    ev\selection/start = start
+    ev\selection/end = finish
+    AethUI/Event/push(&ev, text, length)
+}

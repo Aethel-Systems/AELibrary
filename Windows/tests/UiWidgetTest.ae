@@ -1,0 +1,380 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/tests/UiWidgetTest - every widget and theme path.
+//
+// Each scene is a fresh tree; the test asserts that the expected command kinds
+// appear (and that no widget silently paints nothing).  No Backend.
+// -----------------------------------------------------------------------------
+
+import CORE\UI
+
+var W/arena: [8192]UInt64 = [0]
+var W/tree/mem: [64]UInt64 = [0]
+var W/theme/mem: [64]UInt64 = [0]
+var W/list/mem: [16]UInt64 = [0]
+var W/cmd/mem: [8192]UInt64 = [0]
+var W/text: [64]UInt8 = [0]
+var W/values: [32]Float32 = [0.0]
+
+func W/near(a: Float32, b: Float32) : Bool {
+    var d: Float32 = a - b
+    if d < 0.0 {
+        d = -d
+    }
+    return d < 0.01
+}
+
+func W/check(name: ptr<UInt8>, cond: Bool, failures: ptr<UInt32>) : Void {
+    if cond {
+        print("ok", name)
+    } else {
+        print("FAIL", name)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func W/scene(tree: ptr<UI/Tree>, nodes: ptr<UI/Node>, list: ptr<UI/List>, cmds: ptr<UI/Command>) : Int32 {
+    UI/Tree/init(tree, nodes, 128)
+    UI/List/init(list, cmds, 128)
+    let top: Int32 = UI/Tree/add(tree, UI/Node/None, UI/Node/Kind/Column)
+    UI/Node/set/pad(&tree\nodes[top], 8.0, 8.0, 8.0, 8.0)
+    UI/Node/set/gap(&tree\nodes[top], 6.0)
+    return top
+}
+
+func W/paint(tree: ptr<UI/Tree>, theme: ptr<UI/Theme>, list: ptr<UI/List>,
+             w: Float32, h: Float32) : Bool {
+    UI/Layout/run(tree, w, h)
+    UI/List/reset(list)
+    return UI/Paint/build(tree, theme, list)
+}
+
+func W/count/kind(cmds: ptr<UI/Command>, count: UInt32, kind: UInt32) : UInt32 {
+    var n: UInt32 = 0
+    var i: UInt32 = 0
+    while i < count {
+        if cmds[i]\kind == kind {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+func W/find/kind(cmds: ptr<UI/Command>, count: UInt32, kind: UInt32) : Int32 {
+    var i: UInt32 = 0
+    while i < count {
+        if cmds[i]\kind == kind {
+            return i as Int32
+        }
+        i = i + 1
+    }
+    return UI/Node/None
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    let tree: ptr<UI/Tree> = cast<ptr<UI/Tree>>(&W/tree/mem[0])
+    let nodes: ptr<UI/Node> = cast<ptr<UI/Node>>(&W/arena[0])
+    let theme: ptr<UI/Theme> = cast<ptr<UI/Theme>>(&W/theme/mem[0])
+    let list: ptr<UI/List> = cast<ptr<UI/List>>(&W/list/mem[0])
+    let cmds: ptr<UI/Command> = cast<ptr<UI/Command>>(&W/cmd/mem[0])
+
+    // --- theme --------------------------------------------------------------
+    UI/Theme/light(theme)
+    let light/contrast: Float32 = theme\text\r - theme\background\r
+    print("theme/light", theme\dark, theme\radius, theme\spacing, theme\titlebar, light/contrast)
+    W/check(cast<ptr<UInt8>>("theme/light"), theme\dark == false, &failures)
+    W/check(cast<ptr<UInt8>>("theme/light/metrics"), W/near(theme\radius, 8.0) &&
+            W/near(theme\spacing, 8.0) && W/near(theme\titlebar, 40.0), &failures)
+    W/check(cast<ptr<UInt8>>("theme/light/contrast"), light/contrast < -0.70, &failures)
+    UI/Theme/dark(theme)
+    print("theme/dark", theme\dark, theme\background\r, theme\text\r)
+    W/check(cast<ptr<UInt8>>("theme/dark"), theme\dark == true, &failures)
+    W/check(cast<ptr<UInt8>>("theme/dark/contrast"), theme\text\r - theme\background\r > 0.75, &failures)
+    var accent: UI/Color
+    UI/Color/rgba(&accent, 1.0, 0.2, 0.1, 1.0)
+    UI/Theme/apply/accent(theme, &accent)
+    W/check(cast<ptr<UInt8>>("theme/accent"), W/near(theme\accent\r, 1.0) &&
+            W/near(theme\accent/text\r, 1.0), &failures)
+    UI/Theme/from/system(true, &accent, theme)
+    W/check(cast<ptr<UInt8>>("theme/from/system"), theme\dark == true &&
+            W/near(theme\accent\g, 0.2), &failures)
+    var title/style: UI/TextStyle
+    UI/Theme/style(UI/Theme/Text/Title, &title/style)
+    W/check(cast<ptr<UInt8>>("theme/style/title"), W/near(title/style\size, 20.0) &&
+            title/style\weight == 600, &failures)
+    UI/Theme/style(UI/Theme/Text/Code, &title/style)
+    W/check(cast<ptr<UInt8>>("theme/style/code"), W/near(title/style\size, 13.0), &failures)
+
+    // --- anim ---------------------------------------------------------------
+    let ease: Float32 = UI/Anim/ease/out/cubic(0.5)
+    let smooth: Float32 = UI/Anim/ease/in/out(0.5)
+    let mixed: Float32 = UI/Anim/lerp(10.0, 20.0, 0.25)
+    print("anim", ease, smooth, mixed)
+    W/check(cast<ptr<UInt8>>("anim/ease/out"), W/near(ease, 0.875), &failures)
+    W/check(cast<ptr<UInt8>>("anim/ease/in/out"), W/near(smooth, 0.5), &failures)
+    W/check(cast<ptr<UInt8>>("anim/lerp"), W/near(mixed, 12.5), &failures)
+    var spring: UI/Anim
+    UI/Anim/init(&spring, 0.0, 100.0)
+    var frames: UInt32 = 0
+    while frames < 120 {
+        UI/Anim/advance(&spring, 0.016)
+        frames = frames + 1
+    }
+    print("anim/spring", spring\current, spring\velocity)
+    W/check(cast<ptr<UInt8>>("anim/spring"), W/near(spring\current, 100.0) && UI/Anim/at/target(&spring), &failures)
+
+    // --- text / rich text ---------------------------------------------------
+    var top: Int32 = W/scene(tree, nodes, list, cmds)
+    let text: Int32 = UI/Widgets/Text/add(tree, top, cast<ptr<UInt8>>("Hello"), UI/Theme/Text/Title)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("text/command"), W/count/kind(cmds, list\count, UI/Cmd/Text) == 1, &failures)
+    W/check(cast<ptr<UInt8>>("text/measure"), tree\nodes[text]\measured\w > 0.0, &failures)
+
+    top = W/scene(tree, nodes, list, cmds)
+    let rich: Int32 = UI/Tree/add(tree, top, UI/Node/Kind/RichText)
+    UI/Node/set/text(&tree\nodes[rich], cast<ptr<UInt8>>("Rich"), 4)
+    UI/Node/set/measured(&tree\nodes[rich], 60.0, 20.0)
+    UI/Theme/style(UI/Theme/Text/Body, &tree\nodes[rich]\style)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("rich/text"), W/count/kind(cmds, list\count, UI/Cmd/Text) == 1, &failures)
+
+    // --- button / icon button ----------------------------------------------
+    top = W/scene(tree, nodes, list, cmds)
+    let button: Int32 = UI/Widgets/Button/add(tree, top, cast<ptr<UInt8>>("Save"))
+    UI/Node/set/state(&tree\nodes[button], UI/Node/State/Press, true)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    print("button/cmds", list\count)
+    W/check(cast<ptr<UInt8>>("button/press"), W/count/kind(cmds, list\count, UI/Cmd/Round) == 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Text) == 1, &failures)
+    let press/round: Int32 = W/find/kind(cmds, list\count, UI/Cmd/Round)
+    W/check(cast<ptr<UInt8>>("button/accent"), W/near(cmds[press/round]\color\r, theme\accent\r), &failures)
+
+    top = W/scene(tree, nodes, list, cmds)
+    let icon: Int32 = UI/Widgets/Button/add/icon(tree, top, cast<ptr<UInt8>>("+"))
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("icon/button"), W/count/kind(cmds, list\count, UI/Cmd/Round) == 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Text) == 1, &failures)
+
+    // --- toggle, checkbox, radio -------------------------------------------
+    top = W/scene(tree, nodes, list, cmds)
+    let toggle: Int32 = UI/Widgets/Toggle/add(tree, top, cast<ptr<UInt8>>("On"), true)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    print("toggle/cmds", list\count)
+    W/check(cast<ptr<UInt8>>("toggle/paint"), W/count/kind(cmds, list\count, UI/Cmd/Round) >= 2 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Text) == 1, &failures)
+
+    top = W/scene(tree, nodes, list, cmds)
+    let box: Int32 = UI/Widgets/Checkbox/add(tree, top, cast<ptr<UInt8>>("Check"), true)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("checkbox/paint"), W/count/kind(cmds, list\count, UI/Cmd/Round) >= 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Line) == 2, &failures)
+    UI/Widgets/Toggle/set/checked(tree, box, false)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("checkbox/off"), W/count/kind(cmds, list\count, UI/Cmd/Line) == 0, &failures)
+
+    top = W/scene(tree, nodes, list, cmds)
+    let radio: Int32 = UI/Widgets/Radio/add(tree, top, cast<ptr<UInt8>>("One"), true)
+    UI/Widgets/Radio/add(tree, top, cast<ptr<UInt8>>("Two"), false)
+    UI/Widgets/Radio/select(tree, radio)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("radio/paint"), W/count/kind(cmds, list\count, UI/Cmd/Round) >= 3 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Text) == 2 &&
+            (tree\nodes[radio]\flags & UI/Node/Flag/Checked) != 0, &failures)
+
+    // --- slider -------------------------------------------------------------
+    top = W/scene(tree, nodes, list, cmds)
+    let slider: Int32 = UI/Widgets/Slider/add(tree, top, 0.0, 100.0, 75.0)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    print("slider/cmds", list\count)
+    W/check(cast<ptr<UInt8>>("slider/paint"), W/count/kind(cmds, list\count, UI/Cmd/Round) == 3 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Border) == 1, &failures)
+
+    // --- text field ---------------------------------------------------------
+    W/text[0] = 97
+    W/text[1] = 98
+    W/text[2] = 99
+    W/text[3] = 100
+    top = W/scene(tree, nodes, list, cmds)
+    let field: Int32 = UI/Widgets/TextField/add/buffer(tree, top, cast<ptr<UInt8>>("Name"),
+                                                     &W/text[0], 60, 4)
+    UI/Widgets/TextField/selection/set(tree, field, 0, 2)
+    UI/Node/set/state(&tree\nodes[field], UI/Node/State/Editing, true)
+    UI/Node/set/state(&tree\nodes[field], UI/Node/State/Focus, true)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    print("field/cmds", list\count)
+    W/check(cast<ptr<UInt8>>("field/paint"), W/count/kind(cmds, list\count, UI/Cmd/Round) == 2 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Text) == 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Fill) == 1, &failures)
+    let field2: Int32 = UI/Widgets/TextField/add(tree, top, cast<ptr<UInt8>>("Placeholder"))
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("field/placeholder"), W/count/kind(cmds, list\count, UI/Cmd/Text) == 2, &failures)
+
+    // --- scroll and list ----------------------------------------------------
+    top = W/scene(tree, nodes, list, cmds)
+    let scroll: Int32 = UI/Widgets/Scroll/add(tree, top)
+    UI/Node/set/measured(&tree\nodes[scroll], 300.0, 80.0)
+    UI/Node/set/grow(&tree\nodes[scroll], 0.0)
+    UI/Node/set/align(&tree\nodes[scroll], UI/Node/Align/Start)
+    let sr0: Int32 = UI/Tree/add(tree, scroll, UI/Node/Kind/Text)
+    UI/Node/set/measured(&tree\nodes[sr0], 280.0, 60.0)
+    let sr1: Int32 = UI/Tree/add(tree, scroll, UI/Node/Kind/Text)
+    UI/Node/set/measured(&tree\nodes[sr1], 280.0, 60.0)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    print("scroll/cmds", list\count)
+    W/check(cast<ptr<UInt8>>("scroll/clip"), W/count/kind(cmds, list\count, UI/Cmd/Clip/Push) == 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Clip/Pop) == 1, &failures)
+    W/check(cast<ptr<UInt8>>("scroll/bar"), W/count/kind(cmds, list\count, UI/Cmd/Round) == 2, &failures)
+
+    top = W/scene(tree, nodes, list, cmds)
+    let listv: Int32 = UI/Widgets/ListView/add(tree, top)
+    UI/Node/set/measured(&tree\nodes[listv], 300.0, 80.0)
+    UI/Node/set/grow(&tree\nodes[listv], 0.0)
+    UI/Node/set/align(&tree\nodes[listv], UI/Node/Align/Start)
+    UI/Widgets/ListView/add/item(tree, listv, cast<ptr<UInt8>>("One"))
+    UI/Widgets/ListView/add/item(tree, listv, cast<ptr<UInt8>>("Two"))
+    UI/Widgets/ListView/select(tree, listv, tree\nodes[listv]\first/child)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("list/paint"), W/count/kind(cmds, list\count, UI/Cmd/Clip/Push) == 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Text) == 2, &failures)
+
+    // --- navigation ---------------------------------------------------------
+    top = W/scene(tree, nodes, list, cmds)
+    let tabs: Int32 = UI/Widgets/Navigation/add/tab(tree, top)
+    UI/Widgets/Navigation/add/tab/item(tree, tabs, cast<ptr<UInt8>>("Home"))
+    UI/Widgets/Navigation/add/tab/item(tree, tabs, cast<ptr<UInt8>>("Files"))
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("tabbar/paint"), W/count/kind(cmds, list\count, UI/Cmd/Round) >= 2 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Text) == 2, &failures)
+
+    top = W/scene(tree, nodes, list, cmds)
+    let side: Int32 = UI/Widgets/Navigation/add/sidebar(tree, top)
+    UI/Widgets/Navigation/add/sidebar/item(tree, side, cast<ptr<UInt8>>("Inbox"))
+    UI/Widgets/Navigation/add/sidebar/item(tree, side, cast<ptr<UInt8>>("Sent"))
+    W/paint(tree, theme, list, 400.0, 300.0)
+    W/check(cast<ptr<UInt8>>("sidebar/paint"), W/count/kind(cmds, list\count, UI/Cmd/Round) >= 3 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Text) == 2, &failures)
+
+    top = W/scene(tree, nodes, list, cmds)
+    let nav: Int32 = UI/Widgets/Navigation/add(tree, top)
+    UI/Widgets/Navigation/add/item(tree, nav, cast<ptr<UInt8>>("Main"))
+    W/paint(tree, theme, list, 400.0, 300.0)
+    W/check(cast<ptr<UInt8>>("navigation/paint"), W/count/kind(cmds, list\count, UI/Cmd/Text) == 1, &failures)
+
+    // --- dialog -------------------------------------------------------------
+    top = W/scene(tree, nodes, list, cmds)
+    let dialog: Int32 = UI/Widgets/Dialog/add(tree, top, cast<ptr<UInt8>>("Confirm"), 300.0, 160.0)
+    UI/Widgets/Dialog/show(tree, dialog)
+    UI/Widgets/Dialog/center(tree, dialog, 400.0, 300.0)
+    W/paint(tree, theme, list, 400.0, 300.0)
+    print("dialog/cmds", list\count)
+    W/check(cast<ptr<UInt8>>("dialog/paint"), W/count/kind(cmds, list\count, UI/Cmd/Shadow) == 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Fill) == 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Text) == 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Clip/Push) == 1, &failures)
+    W/check(cast<ptr<UInt8>>("dialog/center"), W/near(tree\nodes[dialog]\rect\x, 50.0) &&
+            W/near(tree\nodes[dialog]\rect\y, 70.0), &failures)
+
+    // --- tooltip ------------------------------------------------------------
+    top = W/scene(tree, nodes, list, cmds)
+    let tip: Int32 = UI/Widgets/Tooltip/add(tree, top, cast<ptr<UInt8>>("Hint"))
+    UI/Widgets/Tooltip/show(tree, tip, 10.0, 10.0)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("tooltip/paint"), W/count/kind(cmds, list\count, UI/Cmd/Shadow) == 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Text) == 1, &failures)
+
+    // --- menu ---------------------------------------------------------------
+    top = W/scene(tree, nodes, list, cmds)
+    let menu: Int32 = UI/Widgets/Menu/add(tree, top, 160.0)
+    UI/Widgets/Menu/add/item(tree, menu, cast<ptr<UInt8>>("Cut"))
+    let item: Int32 = UI/Widgets/Menu/add/item(tree, menu, cast<ptr<UInt8>>("Paste"))
+    UI/Widgets/Menu/show(tree, menu, 20.0, 20.0)
+    UI/Node/set/state(&tree\nodes[item], UI/Node/State/Hover, true)
+    W/paint(tree, theme, list, 400.0, 300.0)
+    W/check(cast<ptr<UInt8>>("menu/paint"), W/count/kind(cmds, list\count, UI/Cmd/Shadow) == 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Text) == 2 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Round) >= 2, &failures)
+    UI/Widgets/Menu/select(tree, menu, 1)
+    W/check(cast<ptr<UInt8>>("menu/select"), tree\nodes[menu]\select == 1, &failures)
+
+    // --- progress and spinner ----------------------------------------------
+    top = W/scene(tree, nodes, list, cmds)
+    let progress: Int32 = UI/Tree/add(tree, top, UI/Node/Kind/Progress)
+    UI/Node/set/measured(&tree\nodes[progress], 200.0, 8.0)
+    UI/Node/set/value(&tree\nodes[progress], 0.5)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("progress/paint"), W/count/kind(cmds, list\count, UI/Cmd/Round) == 2, &failures)
+
+    top = W/scene(tree, nodes, list, cmds)
+    let spin: Int32 = UI/Tree/add(tree, top, UI/Node/Kind/Spinner)
+    UI/Node/set/measured(&tree\nodes[spin], 32.0, 32.0)
+    UI/Node/set/value(&tree\nodes[spin], 0.25)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("spinner/paint"), W/count/kind(cmds, list\count, UI/Cmd/Round) == 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Line) == 3, &failures)
+
+    // --- canvas and image ---------------------------------------------------
+    top = W/scene(tree, nodes, list, cmds)
+    let canvas: Int32 = UI/Widgets/Canvas/add(tree, top, 120.0, 60.0)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("canvas/marker"), W/count/kind(cmds, list\count, UI/Cmd/Image) == 1 &&
+            (cmds[0]\flags & 0x8000) != 0, &failures)
+
+    top = W/scene(tree, nodes, list, cmds)
+    let image: Int32 = UI/Tree/add(tree, top, UI/Node/Kind/Image)
+    UI/Node/set/measured(&tree\nodes[image], 64.0, 64.0)
+    W/paint(tree, theme, list, 400.0, 200.0)
+    W/check(cast<ptr<UInt8>>("image/paint"), W/count/kind(cmds, list\count, UI/Cmd/Image) == 1 &&
+            W/count/kind(cmds, list\count, UI/Cmd/Round) == 1, &failures)
+
+    // --- chart --------------------------------------------------------------
+    W/values[0] = 1.0
+    W/values[1] = 3.0
+    W/values[2] = 2.0
+    top = W/scene(tree, nodes, list, cmds)
+    let chart: Int32 = UI/Widgets/Chart/add(tree, top, &W/values[0], 3, UI/Widgets/Chart/Line)
+    W/paint(tree, theme, list, 400.0, 300.0)
+    print("chart/cmds", list\count)
+    W/check(cast<ptr<UInt8>>("chart/line"), W/count/kind(cmds, list\count, UI/Cmd/Line) >= 3, &failures)
+    UI/Widgets/Chart/set/kind(tree, chart, UI/Widgets/Chart/Bar)
+    W/paint(tree, theme, list, 400.0, 300.0)
+    W/check(cast<ptr<UInt8>>("chart/bar"), W/count/kind(cmds, list\count, UI/Cmd/Round) == 3, &failures)
+
+    let parsed: UInt32 = UI/Widgets/Chart/values/from/text(cast<ptr<UInt8>>("1, 3.5, -2"), 10,
+                                                            &W/values[0], 32)
+    print("chart/parse", parsed, W/values[0], W/values[1], W/values[2])
+    W/check(cast<ptr<UInt8>>("chart/parse"), parsed == 3 && W/near(W/values[0], 1.0) &&
+            W/near(W/values[1], 3.5) && W/near(W/values[2], -2.0), &failures)
+
+    // --- tree remove and text update ---------------------------------------
+    W/scene(tree, nodes, list, cmds)
+    let n0: Int32 = UI/Tree/add(tree, tree\top, UI/Node/Kind/Text)
+    let n1: Int32 = UI/Tree/add(tree, tree\top, UI/Node/Kind/Text)
+    let n2: Int32 = UI/Tree/add(tree, tree\top, UI/Node/Kind/Text)
+    let before: UInt32 = tree\count
+    UI/Tree/set/text(tree, n1, cast<ptr<UInt8>>("changed"), 7)
+    let removed: Bool = UI/Tree/remove(tree, n1)
+    let reused: Int32 = UI/Tree/add(tree, tree\top, UI/Node/Kind/Text)
+    print("tree/remove", before, tree\count, removed, reused)
+    W/check(cast<ptr<UInt8>>("tree/remove"), removed && tree\count == before - 1 + 1, &failures)
+    W/check(cast<ptr<UInt8>>("tree/reuse"), reused == n1, &failures)
+    W/check(cast<ptr<UInt8>>("tree/text"), UI/Node/valid(tree, n2), &failures)
+
+    top = W/scene(tree, nodes, list, cmds)
+    let branch: Int32 = UI/Tree/add(tree, top, UI/Node/Kind/Stack)
+    UI/Tree/add(tree, branch, UI/Node/Kind/Text)
+    UI/Tree/add(tree, branch, UI/Node/Kind/Text)
+    let subtree/before: UInt32 = tree\count
+    let pruned: Bool = UI/Tree/remove(tree, branch)
+    print("tree/subtree", subtree/before, tree\count, pruned)
+    W/check(cast<ptr<UInt8>>("tree/subtree"), pruned && tree\count == subtree/before - 3 &&
+            tree\nodes[top]\first/child == UI/Node/None, &failures)
+
+    if failures == 0 {
+        print("RESULT PASS")
+        return 0
+    }
+    print("RESULT FAIL", failures)
+    return 1
+}

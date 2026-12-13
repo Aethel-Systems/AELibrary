@@ -1,0 +1,176 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/tests/UiPaintTest - headless command-stream gate.
+//
+// Asserts the exact UI/Command order for a card + button + list + gradient +
+// canvas tree, the scroll clip pair, and that a full command list fails closed.
+// -----------------------------------------------------------------------------
+
+import CORE\UI
+
+var P/arena: [8192]UInt64 = [0]
+var P/tree/mem: [64]UInt64 = [0]
+var P/theme/mem: [64]UInt64 = [0]
+var P/list/mem: [16]UInt64 = [0]
+var P/cmd/mem: [8192]UInt64 = [0]
+
+func P/near(a: Float32, b: Float32) : Bool {
+    var d: Float32 = a - b
+    if d < 0.0 {
+        d = -d
+    }
+    return d < 0.001
+}
+
+func P/check(name: ptr<UInt8>, cond: Bool, failures: ptr<UInt32>) : Void {
+    if cond {
+        print("ok", name)
+    } else {
+        print("FAIL", name)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func P/rect(name: ptr<UInt8>, c: ptr<UI/Command>, x: Float32, y: Float32,
+            w: Float32, h: Float32, failures: ptr<UInt32>) : Void {
+    let same: Bool = P/near(c\rect\x, x) && P/near(c\rect\y, y) &&
+                     P/near(c\rect\w, w) && P/near(c\rect\h, h)
+    if !same {
+        print("bad rect", name, c\rect\x, c\rect\y, c\rect\w, c\rect\h)
+    }
+    P/check(name, same, failures)
+}
+
+func P/build(tree: ptr<UI/Tree>, theme: ptr<UI/Theme>, list: ptr<UI/List>, w: Float32, h: Float32) : Bool {
+    UI/Layout/run(tree, w, h)
+    UI/List/reset(list)
+    return UI/Paint/build(tree, theme, list)
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    let tree: ptr<UI/Tree> = cast<ptr<UI/Tree>>(&P/tree/mem[0])
+    let nodes: ptr<UI/Node> = cast<ptr<UI/Node>>(&P/arena[0])
+    let theme: ptr<UI/Theme> = cast<ptr<UI/Theme>>(&P/theme/mem[0])
+    let list: ptr<UI/List> = cast<ptr<UI/List>>(&P/list/mem[0])
+    let cmds: ptr<UI/Command> = cast<ptr<UI/Command>>(&P/cmd/mem[0])
+    UI/Theme/light(theme)
+    UI/Tree/init(tree, nodes, 128)
+    UI/List/init(list, cmds, 128)
+
+    let top: Int32 = UI/Tree/add(tree, UI/Node/None, UI/Node/Kind/Column)
+    UI/Node/set/pad(&tree\nodes[top], 16.0, 16.0, 16.0, 16.0)
+    UI/Node/set/gap(&tree\nodes[top], 12.0)
+    UI/Node/set/background(&tree\nodes[top], 0.90, 0.92, 0.95, 1.0)
+
+    let card: Int32 = UI/Tree/add(tree, top, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[card], 400.0, 120.0)
+    UI/Node/set/align(&tree\nodes[card], UI/Node/Align/Start)
+    UI/Node/set/background(&tree\nodes[card], 1.0, 1.0, 1.0, 1.0)
+    UI/Node/set/radius(&tree\nodes[card], 12.0)
+    UI/Node/set/border(&tree\nodes[card], 1.0)
+    let button: Int32 = UI/Widgets/Button/add(tree, card, cast<ptr<UInt8>>("OK"))
+    UI/Node/set/measured(&tree\nodes[button], 120.0, 32.0)
+    UI/Node/set/align(&tree\nodes[button], UI/Node/Align/Center)
+
+    let list/node: Int32 = UI/Widgets/ListView/add(tree, top)
+    UI/Node/set/measured(&tree\nodes[list/node], 300.0, 80.0)
+    UI/Node/set/align(&tree\nodes[list/node], UI/Node/Align/Start)
+    UI/Node/set/grow(&tree\nodes[list/node], 0.0)
+    UI/Widgets/ListView/add/item(tree, list/node, cast<ptr<UInt8>>("Alpha"))
+    UI/Widgets/ListView/add/item(tree, list/node, cast<ptr<UInt8>>("Beta"))
+    UI/Widgets/ListView/add/item(tree, list/node, cast<ptr<UInt8>>("Gamma"))
+
+    let banner: Int32 = UI/Tree/add(tree, top, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[banner], 300.0, 40.0)
+    UI/Node/set/align(&tree\nodes[banner], UI/Node/Align/Start)
+    UI/Node/set/background(&tree\nodes[banner], 0.10, 0.30, 0.70, 1.0)
+    UI/Node/set/gradient(&tree\nodes[banner], 0.60, 0.20, 0.80, 1.0, 45.0)
+
+    let canvas: Int32 = UI/Widgets/Canvas/add(tree, top, 100.0, 50.0)
+    UI/Node/set/align(&tree\nodes[canvas], UI/Node/Align/Start)
+
+    let built: Bool = P/build(tree, theme, list, 800.0, 600.0)
+    P/check(cast<ptr<UInt8>>("build"), built, &failures)
+    print("commands", list\count, list\overflow)
+    P/check(cast<ptr<UInt8>>("count/15"), list\count == 15, &failures)
+
+    let c0: ptr<UI/Command> = &cmds[0]
+    let c1: ptr<UI/Command> = &cmds[1]
+    let c2: ptr<UI/Command> = &cmds[2]
+    let c3: ptr<UI/Command> = &cmds[3]
+    let c4: ptr<UI/Command> = &cmds[4]
+    let c5: ptr<UI/Command> = &cmds[5]
+    let c6: ptr<UI/Command> = &cmds[6]
+    let c7: ptr<UI/Command> = &cmds[7]
+    let c8: ptr<UI/Command> = &cmds[8]
+    let c9: ptr<UI/Command> = &cmds[9]
+    let c10: ptr<UI/Command> = &cmds[10]
+    let c11: ptr<UI/Command> = &cmds[11]
+    let c12: ptr<UI/Command> = &cmds[12]
+    let c13: ptr<UI/Command> = &cmds[13]
+    let c14: ptr<UI/Command> = &cmds[14]
+
+    P/check(cast<ptr<UInt8>>("root/fill"), c0\kind == UI/Cmd/Round, &failures)
+    P/rect(cast<ptr<UInt8>>("root/rect"), c0, 0.0, 0.0, 800.0, 600.0, &failures)
+    P/check(cast<ptr<UInt8>>("card/fill"), c1\kind == UI/Cmd/Round && P/near(c1\radius, 12.0), &failures)
+    P/rect(cast<ptr<UInt8>>("card/rect"), c1, 16.0, 16.0, 400.0, 120.0, &failures)
+    P/check(cast<ptr<UInt8>>("card/border"), c2\kind == UI/Cmd/Border && P/near(c2\width, 1.0), &failures)
+    P/rect(cast<ptr<UInt8>>("card/border/rect"), c2, 16.0, 16.0, 400.0, 120.0, &failures)
+    P/check(cast<ptr<UInt8>>("button/fill"), c3\kind == UI/Cmd/Round && P/near(c3\radius, 6.0), &failures)
+    P/rect(cast<ptr<UInt8>>("button/rect"), c3, 156.0, 16.0, 120.0, 32.0, &failures)
+    P/check(cast<ptr<UInt8>>("button/border"), c4\kind == UI/Cmd/Border, &failures)
+    P/check(cast<ptr<UInt8>>("button/text"), c5\kind == UI/Cmd/Text && c5\text/length == 2, &failures)
+
+    P/check(cast<ptr<UInt8>>("list/clip"), c6\kind == UI/Cmd/Clip/Push && (c6\flags & UI/Cmd/Flag/Scroll) != 0, &failures)
+    P/rect(cast<ptr<UInt8>>("list/clip/rect"), c6, 16.0, 148.0, 292.0, 80.0, &failures)
+    P/check(cast<ptr<UInt8>>("row0/text"), c7\kind == UI/Cmd/Text && c7\text/length == 5, &failures)
+    P/rect(cast<ptr<UInt8>>("row0/rect"), c7, 16.0, 148.0, 292.0, 36.0, &failures)
+    P/rect(cast<ptr<UInt8>>("row1/rect"), c8, 16.0, 184.0, 292.0, 36.0, &failures)
+    P/rect(cast<ptr<UInt8>>("row2/rect"), c9, 16.0, 220.0, 292.0, 36.0, &failures)
+    P/check(cast<ptr<UInt8>>("list/pop"), c10\kind == UI/Cmd/Clip/Pop, &failures)
+    P/check(cast<ptr<UInt8>>("scroll/track"), c11\kind == UI/Cmd/Round && P/near(c11\rect\w, 6.0), &failures)
+    P/check(cast<ptr<UInt8>>("scroll/thumb"), c12\kind == UI/Cmd/Round && c12\rect\y >= c11\rect\y, &failures)
+    P/check(cast<ptr<UInt8>>("banner/gradient"), c13\kind == UI/Cmd/Gradient, &failures)
+    P/rect(cast<ptr<UInt8>>("banner/rect"), c13, 16.0, 240.0, 300.0, 40.0, &failures)
+    P/check(cast<ptr<UInt8>>("gradient/color2"), P/near(c13\color2\r, 0.60) && P/near(c13\gradient/angle, 45.0), &failures)
+    P/check(cast<ptr<UInt8>>("canvas/marker"), c14\kind == UI/Cmd/Image && (c14\flags & 0x8000) != 0, &failures)
+    P/rect(cast<ptr<UInt8>>("canvas/rect"), c14, 16.0, 292.0, 100.0, 50.0, &failures)
+
+    // --- canvas marker insertion -------------------------------------------
+    let marker: Int32 = UI/Paint/find/marker(list, tree\nodes[canvas]\id)
+    var inserted/command: UI/Command
+    UI/Command/reset(&inserted/command)
+    inserted/command\kind = UI/Cmd/Fill
+    let inserted: Bool = UI/Paint/insert(list, (marker as UInt32) + 1, &inserted/command)
+    print("marker", marker, inserted, list\count)
+    P/check(cast<ptr<UInt8>>("marker/found"), marker == 14, &failures)
+    P/check(cast<ptr<UInt8>>("marker/insert"), inserted && list\count == 16 &&
+            cmds[15]\kind == UI/Cmd/Fill, &failures)
+
+    // --- overflow fails closed ---------------------------------------------
+    UI/List/init(list, cmds, 5)
+    let truncated: Bool = P/build(tree, theme, list, 800.0, 600.0)
+    print("overflow", truncated, list\count, list\overflow)
+    P/check(cast<ptr<UInt8>>("overflow/false"), !truncated, &failures)
+    P/check(cast<ptr<UInt8>>("overflow/count"), list\count == 5, &failures)
+    P/check(cast<ptr<UInt8>>("overflow/flag"), list\overflow == 1, &failures)
+    P/check(cast<ptr<UInt8>>("overflow/tail"), cmds[4]\kind == UI/Cmd/Border, &failures)
+
+    // --- custom command hook ------------------------------------------------
+    UI/List/init(list, cmds, 8)
+    var custom: UI/Command
+    UI/Command/reset(&custom)
+    custom\kind = UI/Cmd/Line
+    custom\rect\w = 11.0
+    let pushed: Bool = UI/Paint/push(list, &custom)
+    P/check(cast<ptr<UInt8>>("push/true"), pushed && list\count == 1, &failures)
+    P/check(cast<ptr<UInt8>>("push/line"), cmds[0]\kind == UI/Cmd/Line && P/near(cmds[0]\rect\w, 11.0), &failures)
+
+    if failures == 0 {
+        print("RESULT PASS")
+        return 0
+    }
+    print("RESULT FAIL", failures)
+    return 1
+}

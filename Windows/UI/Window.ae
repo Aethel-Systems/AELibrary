@@ -1,0 +1,587 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/UI/Window - the native window, its chrome and its message
+// procedure for the AethUI backend.
+//
+// Shape: WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
+// with WS_EX_NOREDIRECTIONBITMAP.  WM_NCCALCSIZE returns 0, so the client area
+// covers the whole window and every pixel is ours; the visible edge is the DWM
+// border colour.  The window therefore has *no* redirection surface at all,
+// which is exactly what makes the system backdrop show through an otherwise
+// unpainted client area:
+//
+//   DwmSetWindowAttribute(38, DWMSBT_MAINWINDOW)      Mica
+//   DwmSetWindowAttribute(38, DWMSBT_TRANSIENTWINDOW) Acrylic
+//   SetWindowCompositionAttribute(WCA_ACCENT_POLICY)  last-resort acrylic
+//
+// and DwmExtendFrameIntoClientArea(-1,-1,-1,-1) so the frame is the client.
+//
+// Input becomes UI/Event through the Event module; IME goes to the Ime module;
+// theme colours come from the Theme module.  The WNDPROC itself never calls
+// into Core - it only fills the backend queue.
+// -----------------------------------------------------------------------------
+
+import CORE\NT\Text
+import CORE\UI\Types
+import CORE\UI\Backend\Abi
+import CORE\UI\Backend\Event
+import CORE\UI\Backend\Ime
+import CORE\UI\Backend\Theme
+import CORE\UI\Backend\Chrome
+import CORE\Win32\Gui
+import CORE\Win32\Dwm
+
+// ---------------------------------------------------------------------------
+// Class registration.
+// ---------------------------------------------------------------------------
+
+func AethUI/Window/class/name() : ptr<UInt8> {
+    return cast<ptr<UInt8>>("AethUI/Backend/Window")
+}
+
+// Windows keeps the class-name pointer of a WNDCLASSEXW registration, so the
+// UTF-16 form lives in the process-lifetime block selected by AethUI/Abi/boot.
+func AethUI/Window/class/wide() : ptr<UInt16> {
+    let base: ptr<UInt16> = AethUI/Abi/Class/Name
+    if base == nil {
+        return nil
+    }
+    if base[0] == 0 {
+        if Nt/Text/utf8/to/utf16(AethUI/Window/class/name(), &base[0], 64) == Nt/Text/Failed {
+            return nil
+        }
+    }
+    return base
+}
+
+func AethUI/Window/class/register() : Bool {
+    if AethUI/Abi/Session/Instance != 0 {
+        return true
+    }
+    let class/wide: ptr<UInt16> = AethUI/Window/class/wide()
+    if class/wide == nil {
+        return false
+    }
+    let cursor: UInt64 = Win32/Gui/cursor/load(Win32/Gui/CURSOR/ARROW)
+    var desc: Win32/Gui/WndClassEx
+    Win32/Gui/class/init/full(&desc, class/wide, cast<UInt64>(&AethUI/Window/wndproc), cursor, 0)
+    desc\style = Win32/Gui/CS/DBLCLKS
+    if Win32/Gui/RegisterClassExW(&desc) == 0 {
+        // ERROR_CLASS_ALREADY_EXISTS (1410) means an earlier backing registered
+        // the same class in this process; every other failure is real.
+        if Win32/Gui/last/error() != 1410 {
+            return false
+        }
+    }
+    AethUI/Abi/Session/Instance = Win32/Gui/module/handle()
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers.
+// ---------------------------------------------------------------------------
+
+func AethUI/Window/point/x(lp: Int64) : Int32 {
+    return AethUI/Abi/sign/16(lp as UInt32)
+}
+
+func AethUI/Window/point/y(lp: Int64) : Int32 {
+    let shifted: UInt32 = ((lp as UInt64) >> 16) as UInt32
+    return AethUI/Abi/sign/16(shifted)
+}
+
+func AethUI/Window/measure/client(hwnd: UInt64) : Void {
+    var rect: Win32/Gui/Rect
+    if Win32/Gui/window/client/rect(hwnd, &rect) {
+        let width: Int32 = rect\right - rect\left
+        let height: Int32 = rect\bottom - rect\top
+        if width >= 0 {
+            AethUI/Abi/Session/Width = width as UInt32
+        }
+        if height >= 0 {
+            AethUI/Abi/Session/Height = height as UInt32
+        }
+    }
+}
+
+func AethUI/Window/caption/pixels() : Int32 {
+    return AethUI/Abi/pixels/of(AethUI/Abi/Titlebar/Dip)
+}
+
+func AethUI/Window/border/pixels() : Int32 {
+    var border: Int32 = AethUI/Abi/pixels(AethUI/Abi/Resize/Dip)
+    if border < 4 {
+        border = 4
+    }
+    return border
+}
+
+// ---------------------------------------------------------------------------
+// Cursor.
+// ---------------------------------------------------------------------------
+
+func AethUI/Window/cursor/id(kind: UInt32) : Int32 {
+    if kind == UI/Cursor/IBeam {
+        return Win32/Gui/CURSOR/IBEAM
+    }
+    if kind == UI/Cursor/Hand {
+        return Win32/Gui/CURSOR/HAND
+    }
+    if kind == UI/Cursor/Size/North/South {
+        return Win32/Gui/CURSOR/SIZENS
+    }
+    if kind == UI/Cursor/Size/West/East {
+        return Win32/Gui/CURSOR/SIZEWE
+    }
+    if kind == UI/Cursor/Cross {
+        return Win32/Gui/CURSOR/CROSS
+    }
+    return Win32/Gui/CURSOR/ARROW
+}
+
+func AethUI/Window/cursor/apply() : Void {
+    let slots: ptr<UInt64> = AethUI/Abi/Cursor/Slots
+    let kind: UInt32 = AethUI/Abi/Session/Cursor
+    var handle: UInt64 = 0
+    if slots != nil && kind < 8 {
+        handle = slots[kind as UInt64]
+    }
+    if handle == 0 {
+        handle = Win32/Gui/cursor/load(AethUI/Window/cursor/id(kind))
+        if slots != nil && kind < 8 {
+            slots[kind as UInt64] = handle
+        }
+    }
+    if handle != 0 {
+        AethUI/Abi/SetCursor(handle)
+    }
+}
+
+func AethUI/Window/cursor/set(kind: UInt32) : Void {
+    AethUI/Abi/Session/Cursor = kind
+    AethUI/Window/cursor/apply()
+}
+
+// ---------------------------------------------------------------------------
+// System backdrop: Mica, then Acrylic, then the composition accent policy.
+// ---------------------------------------------------------------------------
+
+func AethUI/Window/acrylic() : Bool {
+    let hwnd: UInt64 = AethUI/Abi/Session/Hwnd
+    if hwnd == 0 {
+        return false
+    }
+    var policy: AethUI/Abi/AccentPolicy
+    policy\state = AethUI/Abi/ACCENT/ACRYLIC
+    policy\flags = AethUI/Abi/ACCENT/FLAG/DRAW/BORDER
+    if AethUI/Abi/Session/Dark {
+        policy\color = 0x99202020
+    } else {
+        policy\color = 0x99F0F0F0
+    }
+    policy\animation = 0
+    return Win32/Gui/window/composition(hwnd, Win32/Gui/WCA/USE/ACCENT/POLICY,
+                                        cast<ptr<Void>>(&policy), 16)
+}
+
+func AethUI/Window/backdrop() : Bool {
+    let hwnd: UInt64 = AethUI/Abi/Session/Hwnd
+    if hwnd == 0 {
+        return false
+    }
+    Win32/Dwm/dark/mode(hwnd, AethUI/Abi/Session/Dark)
+    Win32/Dwm/corner(hwnd, Win32/Dwm/CORNER/ROUND)
+    Win32/Dwm/border/color(hwnd, AethUI/Theme/border/colorref())
+    Win32/Dwm/caption/color(hwnd, AethUI/Theme/caption/colorref())
+    Win32/Dwm/text/color(hwnd, AethUI/Theme/text/colorref())
+    Win32/Dwm/glass/frame(hwnd)
+
+    var applied: Bool = Win32/Dwm/backdrop(hwnd, Win32/Dwm/BACKDROP/MAIN/WINDOW)
+    if !applied {
+        applied = Win32/Dwm/backdrop(hwnd, Win32/Dwm/BACKDROP/TRANSIENT/WINDOW)
+    }
+    AethUI/Abi/Session/Mica = applied
+    if !applied {
+        applied = AethUI/Window/acrylic()
+        AethUI/Abi/Session/Acrylic = applied
+    }
+    return applied
+}
+
+// ---------------------------------------------------------------------------
+// Hit testing: resize band around the client, caption strip at the top.
+// ---------------------------------------------------------------------------
+
+func AethUI/Window/hit/test(hwnd: UInt64, lp: Int64) : Int64 {
+    var point: Win32/Gui/Point
+    point\x = AethUI/Window/point/x(lp)
+    point\y = AethUI/Window/point/y(lp)
+    Win32/Gui/window/screen/to/client(hwnd, &point)
+
+    if AethUI/Abi/IsZoomed(hwnd) != 0 {
+        return AethUI/Abi/HT/CAPTION
+    }
+
+    let x: Int32 = point\x
+    let y: Int32 = point\y
+    let width: Int32 = AethUI/Abi/window/width()
+    let height: Int32 = AethUI/Abi/window/height()
+    let border: Int32 = AethUI/Window/border/pixels()
+
+    if x < border && y < border {
+        return AethUI/Abi/HT/TOP/LEFT
+    }
+    if x >= width - border && y < border {
+        return AethUI/Abi/HT/TOP/RIGHT
+    }
+    if x < border && y >= height - border {
+        return AethUI/Abi/HT/BOTTOM/LEFT
+    }
+    if x >= width - border && y >= height - border {
+        return AethUI/Abi/HT/BOTTOM/RIGHT
+    }
+    if x < border {
+        return AethUI/Abi/HT/LEFT
+    }
+    if x >= width - border {
+        return AethUI/Abi/HT/RIGHT
+    }
+    if y < border {
+        return AethUI/Abi/HT/TOP
+    }
+    if y >= height - border {
+        return AethUI/Abi/HT/BOTTOM
+    }
+    if y < AethUI/Window/caption/pixels() {
+        // The min/max/close buttons live in the caption strip but must receive
+        // real client mouse messages, so they are not caption.
+        let dip/x: Float32 = AethUI/Abi/dip(x)
+        let dip/y: Float32 = AethUI/Abi/dip(y)
+        let dip/w: Float32 = AethUI/Abi/dip(width)
+        if AethUI/Chrome/button/at(dip/x, dip/y, dip/w) != AethUI/Chrome/Button/None {
+            return AethUI/Abi/HT/CLIENT
+        }
+        return AethUI/Abi/HT/CAPTION
+    }
+    return AethUI/Abi/HT/CLIENT
+}
+
+// ---------------------------------------------------------------------------
+// Window procedure.
+// ---------------------------------------------------------------------------
+
+func AethUI/Window/mouse(kind: UInt32, button: Int32, lp: Int64) : Void {
+    AethUI/Event/mouse(kind, AethUI/Window/point/x(lp), AethUI/Window/point/y(lp), button)
+}
+
+func AethUI/Window/wndproc(hwnd: UInt64, msg: UInt32, wp: UInt64, lp: Int64) : Int64 {
+    if msg == Win32/Gui/WM/NCCALCSIZE {
+        if wp != 0 {
+            AethUI/Window/measure/client(hwnd)
+            return 0
+        }
+    }
+    if msg == AethUI/Abi/WM/NCHITTEST {
+        return AethUI/Window/hit/test(hwnd, lp)
+    }
+    if msg == Win32/Gui/WM/PAINT {
+        var paint: Win32/Gui/PaintStruct
+        Win32/Gui/paint/begin(hwnd, &paint)
+        Win32/Gui/paint/end(hwnd, &paint)
+        return 0
+    }
+    if msg == Win32/Gui/WM/ERASEBKGND {
+        return 1
+    }
+    if msg == Win32/Gui/WM/SIZE {
+        AethUI/Window/measure/client(hwnd)
+        AethUI/Event/resize()
+        return 0
+    }
+    if msg == Win32/Gui/WM/MOVE {
+        AethUI/Event/simple(UI/Event/Move)
+        return 0
+    }
+    if msg == Win32/Gui/WM/CLOSE {
+        AethUI/Event/simple(UI/Event/Close)
+        return 0
+    }
+    if msg == Win32/Gui/WM/SETFOCUS {
+        AethUI/Event/simple(UI/Event/Focus)
+        return 0
+    }
+    if msg == Win32/Gui/WM/KILLFOCUS {
+        AethUI/Event/simple(UI/Event/Blur)
+        return 0
+    }
+    if msg == Win32/Gui/WM/DPICHANGED {
+        let next/dpi: UInt32 = (wp as UInt32) & 0xFFFF
+        if next/dpi != 0 {
+            AethUI/Abi/Session/Dpi = next/dpi
+            let units: Float32 = next/dpi as Float32
+            AethUI/Abi/Session/Density = units ÷ 96.0
+        }
+        if lp != 0 {
+            let suggested: ptr<Win32/Gui/Rect> = cast<ptr<Win32/Gui/Rect>>(lp)
+            let flags: UInt32 = Win32/Gui/SWP/NOZORDER | Win32/Gui/SWP/NOACTIVATE
+            Win32/Gui/window/position(hwnd, 0, suggested\left, suggested\top,
+                                      suggested\right - suggested\left,
+                                      suggested\bottom - suggested\top, flags)
+        }
+        AethUI/Window/measure/client(hwnd)
+        AethUI/Window/backdrop()
+        AethUI/Event/dpi()
+        AethUI/Event/resize()
+        return 0
+    }
+    if msg == Win32/Gui/WM/SETTINGCHANGE {
+        if AethUI/Theme/refresh() {
+            AethUI/Window/backdrop()
+        }
+        return 0
+    }
+    if msg == Win32/Gui/WM/GETMINMAXINFO {
+        let info: ptr<Win32/Gui/MinMaxInfo> = cast<ptr<Win32/Gui/MinMaxInfo>>(lp)
+        info\min/track\x = AethUI/Abi/pixels(AethUI/Abi/Min/Width/Dip)
+        info\min/track\y = AethUI/Abi/pixels(AethUI/Abi/Min/Height/Dip)
+        return 0
+    }
+    if msg == AethUI/Abi/WM/SETCURSOR {
+        let area: UInt32 = (lp as UInt64) as UInt32
+        if (area & 0xFFFF) == 1 {
+            AethUI/Window/cursor/apply()
+            return 1
+        }
+    }
+    if msg == Win32/Gui/WM/MOUSEMOVE {
+        if !AethUI/Abi/Session/Inside {
+            AethUI/Abi/Session/Inside = true
+            var track: AethUI/Abi/TrackMouse
+            track\size = 24
+            track\flags = AethUI/Abi/TME/LEAVE
+            track\hwnd = hwnd
+            track\hover = 0
+            track\pad = 0
+            AethUI/Abi/TrackMouseEvent(&track)
+        }
+        AethUI/Abi/Session/Mouse/X = AethUI/Abi/dip(AethUI/Window/point/x(lp))
+        AethUI/Abi/Session/Mouse/Y = AethUI/Abi/dip(AethUI/Window/point/y(lp))
+        AethUI/Window/mouse(UI/Event/Mouse/Move, 0, lp)
+        return 0
+    }
+    if msg == AethUI/Abi/WM/MOUSELEAVE {
+        AethUI/Abi/Session/Inside = false
+        AethUI/Event/simple(UI/Event/Mouse/Leave)
+        return 0
+    }
+    if msg == Win32/Gui/WM/LBUTTONDOWN || msg == Win32/Gui/WM/LBUTTONDBLCLK {
+        // A click on the backend's own caption buttons belongs to the backend:
+        // it must not surface as a Core mouse event.
+        let mouse/x: Float32 = AethUI/Abi/dip(AethUI/Window/point/x(lp))
+        let mouse/y: Float32 = AethUI/Abi/dip(AethUI/Window/point/y(lp))
+        if AethUI/Chrome/click(mouse/x, mouse/y) {
+            return 0
+        }
+        AethUI/Window/mouse(UI/Event/Mouse/Down, UI/Button/Left, lp)
+        return 0
+    }
+    if msg == Win32/Gui/WM/LBUTTONUP {
+        AethUI/Window/mouse(UI/Event/Mouse/Up, UI/Button/Left, lp)
+        return 0
+    }
+    if msg == Win32/Gui/WM/RBUTTONDOWN || msg == Win32/Gui/WM/RBUTTONDBLCLK {
+        AethUI/Window/mouse(UI/Event/Mouse/Down, UI/Button/Right, lp)
+        return 0
+    }
+    if msg == Win32/Gui/WM/RBUTTONUP {
+        AethUI/Window/mouse(UI/Event/Mouse/Up, UI/Button/Right, lp)
+        return 0
+    }
+    if msg == Win32/Gui/WM/MBUTTONDOWN {
+        AethUI/Window/mouse(UI/Event/Mouse/Down, UI/Button/Middle, lp)
+        return 0
+    }
+    if msg == Win32/Gui/WM/MBUTTONUP {
+        AethUI/Window/mouse(UI/Event/Mouse/Up, UI/Button/Middle, lp)
+        return 0
+    }
+    if msg == Win32/Gui/WM/MOUSEWHEEL {
+        let delta: Int32 = AethUI/Abi/sign/16(((wp as UInt64) >> 16) as UInt32)
+        var point: Win32/Gui/Point
+        point\x = AethUI/Window/point/x(lp)
+        point\y = AethUI/Window/point/y(lp)
+        Win32/Gui/window/screen/to/client(hwnd, &point)
+        AethUI/Event/mouse/wheel(point\x, point\y, delta)
+        return 0
+    }
+    if msg == Win32/Gui/WM/KEYDOWN || msg == Win32/Gui/WM/SYSKEYDOWN {
+        AethUI/Event/key(UI/Event/Key/Down, wp as UInt32)
+        return 0
+    }
+    if msg == Win32/Gui/WM/KEYUP || msg == Win32/Gui/WM/SYSKEYUP {
+        AethUI/Event/key(UI/Event/Key/Up, wp as UInt32)
+        return 0
+    }
+    if msg == Win32/Gui/WM/CHAR {
+        AethUI/Event/char(wp as UInt32)
+        return 0
+    }
+    if msg == AethUI/Abi/WM/IME/START/COMPOSITION {
+        AethUI/Ime/start(hwnd)
+        return 0
+    }
+    if msg == AethUI/Abi/WM/IME/END/COMPOSITION {
+        AethUI/Ime/end(hwnd)
+        return 0
+    }
+    if msg == AethUI/Abi/WM/IME/COMPOSITION {
+        AethUI/Ime/composition(hwnd, lp as UInt32)
+        return 0
+    }
+    if msg == AethUI/Abi/WM/IME/SETCONTEXT {
+        if wp != 0 {
+            let flags: UInt32 = (lp as UInt32) & 0x7FFFFFFF
+            return Win32/Gui/default/window/proc(hwnd, msg, wp, flags as Int64)
+        }
+        return 0
+    }
+    return Win32/Gui/default/window/proc(hwnd, msg, wp, lp)
+}
+
+// ---------------------------------------------------------------------------
+// Creation and teardown.
+// ---------------------------------------------------------------------------
+
+func AethUI/Window/create(title: ptr<UInt8>, width: Int32, height: Int32) : Bool {
+    if AethUI/Abi/Session/Hwnd != 0 {
+        return false
+    }
+    if width <= 0 || height <= 0 {
+        return false
+    }
+    Win32/Gui/dpi/set/awareness(Win32/Gui/DPI/PER/MONITOR/V2)
+    if !AethUI/Window/class/register() {
+        return false
+    }
+    let class/wide: ptr<UInt16> = AethUI/Window/class/wide()
+    if class/wide == nil {
+        return false
+    }
+    var title/pointer: ptr<UInt16> = nil
+    let scratch: ptr<UInt16> = AethUI/Abi/Text/Scratch
+    if title != nil && title[0] != 0 && scratch != nil {
+        if Nt/Text/utf8/to/utf16(title, &scratch[0], 256) == Nt/Text/Failed {
+            return false
+        }
+        title/pointer = &scratch[0]
+    }
+
+    let style: UInt32 = Win32/Gui/WS/POPUP | Win32/Gui/WS/THICKFRAME | Win32/Gui/WS/MINIMIZEBOX | Win32/Gui/WS/MAXIMIZEBOX | Win32/Gui/WS/SYSMENU
+    let hwnd: UInt64 = Win32/Gui/CreateWindowExW(Win32/Gui/WS/EX/NOREDIRECTIONBITMAP,
+                                                 class/wide,
+                                                 title/pointer, style,
+                                                 0, 0, width, height,
+                                                 0, 0, Win32/Gui/module/handle(), nil)
+    if hwnd == 0 {
+        return false
+    }
+    AethUI/Abi/Session/Hwnd = hwnd
+
+    var dpi: UInt32 = Win32/Gui/dpi/window(hwnd)
+    if dpi == 0 {
+        dpi = 96
+    }
+    AethUI/Abi/Session/Dpi = dpi
+    let units: Float32 = dpi as Float32
+    AethUI/Abi/Session/Density = units ÷ 96.0
+
+    let px: Int32 = AethUI/Abi/pixels(width)
+    let py: Int32 = AethUI/Abi/pixels(height)
+    let screen/w: Int32 = Win32/Gui/system/metric(Win32/Gui/SM/CXSCREEN)
+    let screen/h: Int32 = Win32/Gui/system/metric(Win32/Gui/SM/CYSCREEN)
+    var x: Int32 = 0
+    var y: Int32 = 0
+    if screen/w > px {
+        x = (screen/w - px) ÷ 2
+    }
+    if screen/h > py {
+        y = (screen/h - py) ÷ 2
+    }
+    Win32/Gui/window/position(hwnd, 0, x, y, px, py,
+                              Win32/Gui/SWP/NOZORDER | Win32/Gui/SWP/NOACTIVATE)
+    AethUI/Window/measure/client(hwnd)
+
+    AethUI/Theme/refresh()
+    AethUI/Window/backdrop()
+
+    AethUI/Abi/Session/Created = true
+    Win32/Gui/window/show(hwnd, Win32/Gui/SW/SHOW)
+    Win32/Gui/window/update(hwnd)
+
+    // Seed the first UI/Event/Resize: the WM_SIZE from the positioning above
+    // arrived while `Created` was still false, and ShowWindow does not re-send
+    // one, so Core would otherwise never learn the initial client size.
+    AethUI/Window/measure/client(hwnd)
+    AethUI/Event/resize()
+    return true
+}
+
+func AethUI/Window/destroy() : Void {
+    let hwnd: UInt64 = AethUI/Abi/Session/Hwnd
+    if hwnd != 0 {
+        Win32/Gui/window/destroy(hwnd)
+        AethUI/Abi/Session/Hwnd = 0
+    }
+    AethUI/Abi/Session/Created = false
+    AethUI/Abi/Session/Inside = false
+    AethUI/Abi/Session/Ime = false
+    AethUI/Abi/Session/High = 0
+    AethUI/Event/drain()
+}
+
+func AethUI/Window/redraw() : Void {
+    let hwnd: UInt64 = AethUI/Abi/Session/Hwnd
+    if hwnd != 0 {
+        Win32/Gui/window/invalidate(hwnd, false)
+    }
+}
+
+// Native handle of the backend window (0 before create / after destroy).
+// Exposed for diagnostics and for tests that need to raise or focus it.
+func AethUI/Window/handle() : UInt64 {
+    return AethUI/Abi/Session/Hwnd
+}
+
+// ---------------------------------------------------------------------------
+// Message pump steps.
+// ---------------------------------------------------------------------------
+
+// Dispatch the queued window messages until at least one UI/Event exists.
+// Never blocks.
+func AethUI/Window/pump() : Bool {
+    if AethUI/Abi/Session/Hwnd == 0 {
+        return false
+    }
+    var msg: Win32/Gui/Msg
+    var spins: UInt32 = 0
+    while spins < 512 {
+        if !Win32/Gui/message/peek(&msg, 0) {
+            break
+        }
+        Win32/Gui/message/translate(&msg)
+        Win32/Gui/message/dispatch(&msg)
+        spins = spins + 1
+        if AethUI/Abi/Session/Queue/Count != 0 {
+            return true
+        }
+    }
+    return AethUI/Abi/Session/Queue/Count != 0
+}
+
+// Wait for input (or a timeout) without spinning.
+func AethUI/Window/wait(milliseconds: UInt32) : Void {
+    if AethUI/Abi/Session/Hwnd == 0 {
+        AethUI/Abi/Sleep(milliseconds)
+        return
+    }
+    AethUI/Abi/MsgWait(0, nil, 0, milliseconds, 0x04FF)
+}

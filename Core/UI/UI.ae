@@ -1,0 +1,28 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/UI - the portable AethUI umbrella.
+//
+// Import `CORE\UI` for Types, Theme, Node, Layout, Paint, Event, Anim and every
+// widget constructor.  No platform backend and no App loop are imported here, so
+// this module builds and runs headless on Windows and macOS.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Theme
+import CORE\UI\Node
+import CORE\UI\Layout
+import CORE\UI\Paint
+import CORE\UI\Event
+import CORE\UI\Anim
+import CORE\UI\Widgets\Text
+import CORE\UI\Widgets\Button
+import CORE\UI\Widgets\Toggle
+import CORE\UI\Widgets\Slider
+import CORE\UI\Widgets\TextField
+import CORE\UI\Widgets\Scroll
+import CORE\UI\Widgets\ListView
+import CORE\UI\Widgets\Navigation
+import CORE\UI\Widgets\Dialog
+import CORE\UI\Widgets\Canvas
+import CORE\UI\Widgets\Menu
+import CORE\UI\Widgets\Tooltip
+import CORE\UI\Widgets\Chart

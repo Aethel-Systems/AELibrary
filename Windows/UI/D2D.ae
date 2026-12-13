@@ -1,0 +1,543 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/UI/D2D - Direct2D 1.1 drawing for the AethUI backend.
+//
+// The renderer owns one ID2D1DeviceContext that targets the swap-chain buffer.
+// Everything Core sends in a UI/Command is expressed with a small set of D2D
+// primitives:
+//
+//   Fill/Round/Border  -> FillRectangle / FillRoundedRectangle / DrawRoundedRectangle
+//   Line               -> DrawLine
+//   Gradient           -> CreateLinearGradientBrush
+//   Text               -> IDWriteTextLayout + DrawTextLayout
+//   Clip/Push|Pop      -> PushAxisAlignedClip / PopAxisAlignedClip
+//   Transform/Push|Pop -> SetTransform (accumulated 3x2 matrix)
+//
+// Integer-only methods go through Win32/Com's MS-x64 bridges; the handful that
+// take floats inline (SetDpi, DrawLine, DrawTextLayout) use `win/call`, where a
+// Float32 *variable* is what lands in an xmm slot.
+// -----------------------------------------------------------------------------
+
+import CORE\Win32\Com
+import CORE\UI\Types
+import CORE\UI\Backend\Abi
+
+use "../ABI/d2d1.aecb"
+
+let AethUI/D2D/Factory/Single/Threaded: UInt32 = 0
+let AethUI/D2D/Format/B8G8R8A8/Unorm: UInt32 = 87
+let AethUI/D2D/Alpha/Premultiplied: UInt32 = 1
+// D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW: the bitmap wraps
+// a swap-chain back buffer, so D2D may render into it but never sample it.
+let AethUI/D2D/Bitmap/Target: UInt32 = 3
+let AethUI/D2D/Antialias/Per/Primitive: UInt32 = 0
+let AethUI/D2D/Text/Antialias/Grayscale: UInt32 = 6
+let AethUI/D2D/Text/Antialias/ClearType: UInt32 = 1
+let AethUI/D2D/Draw/Text/None: UInt32 = 0
+let AethUI/D2D/Measuring/Natural: UInt32 = 0
+let AethUI/D2D/Extend/Clamp: UInt32 = 0
+
+// ID2D1Factory1 / ID2D1Device / ID2D1RenderTarget / ID2D1DeviceContext slots.
+let AethUI/D2D/Slot/Create/Device: UInt32 = 17
+let AethUI/D2D/Slot/Create/Context: UInt32 = 4
+let AethUI/D2D/Slot/Create/Rectangle: UInt32 = 5
+let AethUI/D2D/Slot/Create/Rounded: UInt32 = 6
+let AethUI/D2D/Slot/Create/Solid: UInt32 = 8
+let AethUI/D2D/Slot/Create/Stops: UInt32 = 9
+let AethUI/D2D/Slot/Create/Linear: UInt32 = 10
+let AethUI/D2D/Slot/Draw/Line: UInt32 = 15
+let AethUI/D2D/Slot/Draw/Rectangle: UInt32 = 16
+let AethUI/D2D/Slot/Fill/Rectangle: UInt32 = 17
+let AethUI/D2D/Slot/Draw/Rounded: UInt32 = 18
+let AethUI/D2D/Slot/Fill/Rounded: UInt32 = 19
+let AethUI/D2D/Slot/Fill/Geometry: UInt32 = 23
+let AethUI/D2D/Slot/Draw/Text: UInt32 = 27
+let AethUI/D2D/Slot/Draw/Layout: UInt32 = 28
+let AethUI/D2D/Slot/Set/Transform: UInt32 = 30
+let AethUI/D2D/Slot/Set/Antialias: UInt32 = 32
+let AethUI/D2D/Slot/Set/Text/Antialias: UInt32 = 34
+let AethUI/D2D/Slot/Push/Clip: UInt32 = 45
+let AethUI/D2D/Slot/Pop/Clip: UInt32 = 46
+let AethUI/D2D/Slot/Clear: UInt32 = 47
+let AethUI/D2D/Slot/Begin/Draw: UInt32 = 48
+let AethUI/D2D/Slot/End/Draw: UInt32 = 49
+let AethUI/D2D/Slot/Set/Dpi: UInt32 = 51
+let AethUI/D2D/Slot/Create/Bitmap/Context: UInt32 = 57
+let AethUI/D2D/Slot/Bitmap/From/Surface: UInt32 = 62
+let AethUI/D2D/Slot/Set/Target: UInt32 = 74
+
+@link(dll: "d2d1", symbol: "D2D1CreateFactory")
+extern func AethUI/D2D/CreateFactory(factory/type: UInt32, iid: ptr<Win32/Com/Guid>,
+                                     options: ptr<Void>, factory: ptr<UInt64>) : Int32
+
+// --- value types ------------------------------------------------------------
+
+@packed
+struct AethUI/D2D/Color {
+    r: Float32
+    g: Float32
+    b: Float32
+    a: Float32
+}
+
+@packed
+struct AethUI/D2D/Rect {
+    left: Float32
+    top: Float32
+    right: Float32
+    bottom: Float32
+}
+
+@packed
+struct AethUI/D2D/Round {
+    rect: AethUI/D2D/Rect
+    radius/x: Float32
+    radius/y: Float32
+}
+
+@packed
+struct AethUI/D2D/Matrix {
+    m11: Float32
+    m12: Float32
+    m21: Float32
+    m22: Float32
+    dx: Float32
+    dy: Float32
+}
+
+@packed
+struct AethUI/D2D/Stop {
+    position: Float32
+    color: AethUI/D2D/Color
+}
+
+@packed
+struct AethUI/D2D/Linear {
+    start/x: Float32
+    start/y: Float32
+    end/x: Float32
+    end/y: Float32
+}
+
+@packed
+struct AethUI/D2D/BitmapProps {
+    format: UInt32
+    alpha: UInt32
+    dpi/x: Float32
+    dpi/y: Float32
+    options: UInt32
+    pad: UInt32
+    color/context: UInt64
+}
+
+@packed
+struct AethUI/D2D/Size {
+    width: UInt32
+    height: UInt32
+}
+
+// --- conversions ------------------------------------------------------------
+
+func AethUI/D2D/color(set: ptr<AethUI/D2D/Color>, source: ptr<UI/Color>) : Void {
+    if set == nil || source == nil {
+        return
+    }
+    set\r = source\r
+    set\g = source\g
+    set\b = source\b
+    set\a = source\a
+}
+
+func AethUI/D2D/rect/set(out: ptr<AethUI/D2D/Rect>, left: Float32, top: Float32,
+                         right: Float32, bottom: Float32) : Void {
+    out\left = left
+    out\top = top
+    out\right = right
+    out\bottom = bottom
+}
+
+func AethUI/D2D/round/set(out: ptr<AethUI/D2D/Round>, left: Float32, top: Float32,
+                          right: Float32, bottom: Float32, radius: Float32) : Void {
+    out\rect\left = left
+    out\rect\top = top
+    out\rect\right = right
+    out\rect\bottom = bottom
+    out\radius/x = radius
+    out\radius/y = radius
+}
+
+func AethUI/D2D/matrix/identity(out: ptr<AethUI/D2D/Matrix>) : Void {
+    out\m11 = 1.0
+    out\m12 = 0.0
+    out\m21 = 0.0
+    out\m22 = 1.0
+    out\dx = 0.0
+    out\dy = 0.0
+}
+
+// --- factory / device / context --------------------------------------------
+
+func AethUI/D2D/iid/factory/1(guid: ptr<Win32/Com/Guid>) : Bool {
+    if guid == nil {
+        return false
+    }
+    Win32/Com/guid/init(guid, 0xBB12D362, 0xDAEE, 0x4B9A,
+                        0xAA, 0x1D, 0x14, 0xBA, 0x40, 0x1C, 0xFA, 0x1F)
+    return true
+}
+
+// IID_ID2D1DeviceContext - what IDCompositionSurface::BeginDraw hands back.
+func AethUI/D2D/iid/context/2d(guid: ptr<Win32/Com/Guid>) : Bool {
+    if guid == nil {
+        return false
+    }
+    Win32/Com/guid/init(guid, 0xE8F7FE7A, 0x191C, 0x466D,
+                        0xAD, 0x95, 0x97, 0x56, 0x78, 0xBD, 0xA9, 0x98)
+    return true
+}
+func AethUI/D2D/factory/create(out: ptr<UInt64>) : Bool {
+    if out == nil {
+        return false
+    }
+    out[0] = 0
+    var iid: Win32/Com/Guid
+    if !AethUI/D2D/iid/factory/1(&iid) {
+        return false
+    }
+    let status: Int32 = AethUI/D2D/CreateFactory(AethUI/D2D/Factory/Single/Threaded,
+                                                 &iid, nil, out)
+    return status == 0 && out[0] != 0
+}
+
+func AethUI/D2D/device/create(factory: UInt64, dxgi/device: UInt64, out: ptr<UInt64>) : Bool {
+    if factory == 0 || dxgi/device == 0 || out == nil {
+        return false
+    }
+    out[0] = 0
+    let status: UInt64 = Win32/Com/call2(factory, AethUI/D2D/Slot/Create/Device,
+                                         dxgi/device, cast<UInt64>(out))
+    if !AethUI/Abi/hresult/ok(status) {
+        return false
+    }
+    return out[0] != 0
+}
+
+func AethUI/D2D/context/create(device: UInt64, out: ptr<UInt64>) : Bool {
+    if device == 0 || out == nil {
+        return false
+    }
+    out[0] = 0
+    let status: UInt64 = Win32/Com/call2(device, AethUI/D2D/Slot/Create/Context, 0,
+                                         cast<UInt64>(out))
+    if !AethUI/Abi/hresult/ok(status) {
+        return false
+    }
+    return out[0] != 0
+}
+
+// Bind a DXGI surface (a swap-chain buffer) as the context's target bitmap.
+func AethUI/D2D/target/surface(context: UInt64, surface: UInt64, out: ptr<UInt64>) : Bool {
+    if context == 0 || surface == 0 || out == nil {
+        return false
+    }
+    out[0] = 0
+    var props: AethUI/D2D/BitmapProps
+    props\format = AethUI/D2D/Format/B8G8R8A8/Unorm
+    props\alpha = AethUI/D2D/Alpha/Premultiplied
+    props\dpi/x = 96.0
+    props\dpi/y = 96.0
+    props\options = AethUI/D2D/Bitmap/Target
+    props\pad = 0
+    props\color/context = 0
+    Win32/Com/call3(context, AethUI/D2D/Slot/Bitmap/From/Surface,
+                    surface, cast<UInt64>(&props), cast<UInt64>(out))
+    return out[0] != 0
+}
+
+func AethUI/D2D/target/set(context: UInt64, bitmap: UInt64) : Bool {
+    if context == 0 {
+        return false
+    }
+    let status: UInt64 = Win32/Com/call1(context, AethUI/D2D/Slot/Set/Target, bitmap)
+    return true
+}
+
+// CreateBitmap(size, sourceData=nil, pitch=0, props, out): a plain offscreen
+// target bitmap that does not depend on the swap chain.  Diagnostics and
+// fallbacks use it to tell "D2D is broken" from "this surface was rejected".
+func AethUI/D2D/bitmap/create(context: UInt64, width: UInt32, height: UInt32,
+                              out: ptr<UInt64>) : Bool {
+    if context == 0 || out == nil || width == 0 || height == 0 {
+        return false
+    }
+    out[0] = 0
+    var size: AethUI/D2D/Size
+    size\width = width
+    size\height = height
+    var props: AethUI/D2D/BitmapProps
+    props\format = AethUI/D2D/Format/B8G8R8A8/Unorm
+    props\alpha = AethUI/D2D/Alpha/Premultiplied
+    props\dpi/x = 96.0
+    props\dpi/y = 96.0
+    props\options = 1
+    props\pad = 0
+    props\color/context = 0
+    Win32/Com/call5(context, AethUI/D2D/Slot/Create/Bitmap/Context,
+                    cast<UInt64>(&size), 0, 0, cast<UInt64>(&props), cast<UInt64>(out))
+    return out[0] != 0
+}
+
+func AethUI/D2D/dpi/apply(context: UInt64, dpi: Float32) : Bool {
+    if context == 0 {
+        return false
+    }
+    var x: Float32 = dpi
+    var y: Float32 = dpi
+    let status: UInt64 = win/call(Win32/Com/slot(context, AethUI/D2D/Slot/Set/Dpi),
+                                  context, x, y)
+    return true
+}
+
+// --- frame ------------------------------------------------------------------
+
+func AethUI/D2D/begin(context: UInt64) : Bool {
+    if context == 0 {
+        return false
+    }
+    let status: UInt64 = Win32/Com/call0(context, AethUI/D2D/Slot/Begin/Draw)
+    return true
+}
+
+func AethUI/D2D/end(context: UInt64) : Bool {
+    if context == 0 {
+        return false
+    }
+    // EndDraw(D2D1_TAG *tag1, D2D1_TAG *tag2): both are optional out-params and
+    // must be NULL.  Omitting them leaves stale register values in rdx/r8 and D2D
+    // writes the tags through them, which is what made the first real
+    // BeginDraw/EndDraw frame block instead of returning.
+    let status: UInt64 = Win32/Com/call2(context, AethUI/D2D/Slot/End/Draw, 0, 0)
+    return true
+}
+
+func AethUI/D2D/clear(context: UInt64, color: ptr<AethUI/D2D/Color>) : Bool {
+    if context == 0 || color == nil {
+        return false
+    }
+    Win32/Com/call1(context, AethUI/D2D/Slot/Clear, cast<UInt64>(color))
+    return true
+}
+
+// --- brushes ----------------------------------------------------------------
+
+func AethUI/D2D/brush/solid(context: UInt64, color: ptr<AethUI/D2D/Color>,
+                            out: ptr<UInt64>) : Bool {
+    if context == 0 || color == nil || out == nil {
+        return false
+    }
+    out[0] = 0
+    // The HRESULT of these D2D methods is not readable through Win32/Com's
+    // bridge in this compiler (RAX holds a leftover vtable pointer), so success
+    // is judged by the object that came back.
+    Win32/Com/call3(context, AethUI/D2D/Slot/Create/Solid,
+                    cast<UInt64>(color), 0, cast<UInt64>(out))
+    return out[0] != 0
+}
+
+// --- primitives -------------------------------------------------------------
+
+func AethUI/D2D/fill/rect(context: UInt64, box: ptr<AethUI/D2D/Rect>, brush: UInt64) : Bool {
+    if context == 0 || box == nil || brush == 0 {
+        return false
+    }
+    // win/call: an integer-only MS-x64 dispatch through the vtable slot, the same
+    // mechanism the working stroke/clear paths use.
+    win/call(Win32/Com/slot(context, AethUI/D2D/Slot/Fill/Rectangle),
+             context, cast<UInt64>(box), brush)
+    return true
+}
+
+func AethUI/D2D/fill/round(context: UInt64, box: ptr<AethUI/D2D/Round>, brush: UInt64) : Bool {
+    if context == 0 || box == nil || brush == 0 {
+        return false
+    }
+    win/call(Win32/Com/slot(context, AethUI/D2D/Slot/Fill/Rounded),
+             context, cast<UInt64>(box), brush)
+    return true
+}
+
+// Outline of a rounded rectangle: DrawRoundedRectangle(roundedRect*, brush*,
+// strokeWidth (slot 2 -> xmm2), strokeStyle*).
+func AethUI/D2D/stroke/round(context: UInt64, box: ptr<AethUI/D2D/Round>, brush: UInt64,
+                             width: Float32) : Bool {
+    if context == 0 || box == nil || brush == 0 {
+        return false
+    }
+    var stroke: Float32 = width
+    win/call(Win32/Com/slot(context, AethUI/D2D/Slot/Draw/Rounded),
+             context, cast<UInt64>(box), brush, stroke, 0)
+    return true
+}
+
+func AethUI/D2D/stroke/rect(context: UInt64, box: ptr<AethUI/D2D/Rect>, brush: UInt64,
+                            width: Float32) : Bool {
+    if context == 0 || box == nil || brush == 0 {
+        return false
+    }
+    var stroke: Float32 = width
+    win/call(Win32/Com/slot(context, AethUI/D2D/Slot/Draw/Rectangle),
+             context, cast<UInt64>(box), brush, stroke, 0)
+    return true
+}
+
+// A line is a filled rectangle one stroke wide.  An axis-aligned UI line has no
+// need for the inline D2D1_POINT_2F form of DrawLine, whose two by-value points
+// would put a Float32 in a stack argument slot - a shape this compiler's
+// `win/call` does not have a verified path for.
+func AethUI/D2D/line(context: UInt64, x0: Float32, y0: Float32, x1: Float32, y1: Float32,
+                     brush: UInt64, width: Float32) : Bool {
+    if context == 0 || brush == 0 {
+        return false
+    }
+    var stroke: Float32 = width
+    if stroke < 1.0 {
+        stroke = 1.0
+    }
+    var box: AethUI/D2D/Rect
+    if y0 == y1 {
+        box\left = x0
+        box\top = y0
+        box\right = x1
+        box\bottom = y0 + stroke
+    } else if x0 == x1 {
+        box\left = x0
+        box\top = y0
+        box\right = x0 + stroke
+        box\bottom = y1
+    } else {
+        // Diagonal lines are not needed by the AethUI command set; fall back to
+        // the bounding box so the call still succeeds rather than silently
+        // drawing nothing.
+        box\left = x0
+        box\top = y0
+        box\right = x1
+        box\bottom = y1
+        if box\right <= box\left {
+            box\right = box\left + stroke
+        }
+        if box\bottom <= box\top {
+            box\bottom = box\top + stroke
+        }
+    }
+    return AethUI/D2D/fill/rect(context, &box, brush)
+}
+
+func AethUI/D2D/geometry/rect(context: UInt64, box: ptr<AethUI/D2D/Rect>,
+                             out: ptr<UInt64>) : Bool {
+    if context == 0 || box == nil || out == nil {
+        return false
+    }
+    out[0] = 0
+    let status: UInt64 = Win32/Com/call2(context, AethUI/D2D/Slot/Create/Rectangle,
+                                         cast<UInt64>(box), cast<UInt64>(out))
+    return out[0] != 0
+}
+
+func AethUI/D2D/geometry/round(context: UInt64, box: ptr<AethUI/D2D/Round>,
+                              out: ptr<UInt64>) : Bool {
+    if context == 0 || box == nil || out == nil {
+        return false
+    }
+    out[0] = 0
+    let status: UInt64 = Win32/Com/call2(context, AethUI/D2D/Slot/Create/Rounded,
+                                         cast<UInt64>(box), cast<UInt64>(out))
+    return out[0] != 0
+}
+
+func AethUI/D2D/geometry/fill(context: UInt64, geometry: UInt64, brush: UInt64) : Bool {
+    if context == 0 || geometry == 0 || brush == 0 {
+        return false
+    }
+    let status: UInt64 = Win32/Com/call3(context, AethUI/D2D/Slot/Fill/Geometry,
+                                         geometry, brush, 0)
+    return true
+}
+
+// --- state ------------------------------------------------------------------
+
+func AethUI/D2D/transform(context: UInt64, matrix: ptr<AethUI/D2D/Matrix>) : Bool {
+    if context == 0 || matrix == nil {
+        return false
+    }
+    Win32/Com/call1(context, AethUI/D2D/Slot/Set/Transform, cast<UInt64>(matrix))
+    return true
+}
+
+func AethUI/D2D/clip/push(context: UInt64, box: ptr<AethUI/D2D/Rect>) : Bool {
+    if context == 0 || box == nil {
+        return false
+    }
+    let status: UInt64 = Win32/Com/call2(context, AethUI/D2D/Slot/Push/Clip,
+                                         cast<UInt64>(box),
+                                         AethUI/D2D/Antialias/Per/Primitive as UInt64)
+    return true
+}
+
+func AethUI/D2D/clip/pop(context: UInt64) : Bool {
+    if context == 0 {
+        return false
+    }
+    let status: UInt64 = Win32/Com/call0(context, AethUI/D2D/Slot/Pop/Clip)
+    return true
+}
+
+func AethUI/D2D/antialias(context: UInt64) : Bool {
+    if context == 0 {
+        return false
+    }
+    let status: UInt64 = Win32/Com/call1(context, AethUI/D2D/Slot/Set/Antialias,
+                                         AethUI/D2D/Antialias/Per/Primitive as UInt64)
+    let text: UInt64 = Win32/Com/call1(context, AethUI/D2D/Slot/Set/Text/Antialias,
+                                       AethUI/D2D/Text/Antialias/Grayscale as UInt64)
+    return true
+}
+
+// DrawTextLayout(D2D1_POINT_2F origin by value, layout*, brush*, options).
+// NOTE: the origin is one 8-byte struct passed in a single vector register, a
+// shape this toolchain cannot express (it would pass x and y as two separate
+// arguments, shifting every later argument).  Kept only for reference; the
+// backend draws text through AethUI/D2D/text (ID2D1RenderTarget::DrawText).
+func AethUI/D2D/text/layout(context: UInt64, x: Float32, y: Float32, layout: UInt64,
+                            brush: UInt64) : Bool {
+    if context == 0 || layout == 0 || brush == 0 {
+        return false
+    }
+    var origin/x: Float32 = x
+    var origin/y: Float32 = y
+    let status: UInt64 = win/call(Win32/Com/slot(context, AethUI/D2D/Slot/Draw/Layout),
+                                  context, origin/x, origin/y, layout, brush,
+                                  AethUI/D2D/Draw/Text/None as UInt64)
+    return true
+}
+
+// DrawText(string, length, format, layoutRect*, brush, options, measuringMode):
+// every argument is an integer or a pointer.  DrawTextLayout would need its
+// D2D1_POINT_2F origin passed by value in a single xmm register, a shape this
+// toolchain cannot express (the two floats land in separate slots), so text is
+// drawn with the format and layout box instead.
+func AethUI/D2D/text(context: UInt64, text: ptr<UInt16>, length: UInt32, format: UInt64,
+                     box: ptr<AethUI/D2D/Rect>, brush: UInt64, options: UInt32,
+                     measuring: UInt32) : Bool {
+    if context == 0 || text == nil || format == 0 || box == nil || brush == 0 {
+        return false
+    }
+    win/call(Win32/Com/slot(context, AethUI/D2D/Slot/Draw/Text),
+             context, cast<UInt64>(text), length as UInt64, format,
+             cast<UInt64>(box), brush, options as UInt64, measuring as UInt64)
+    return true
+}
+
+func AethUI/D2D/release(object: UInt64) : Void {
+    if object != 0 {
+        Win32/Com/release(object)
+    }
+}

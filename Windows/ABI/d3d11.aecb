@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: d3d11.dll
+// `use "../ABI/d3d11.aecb"` + @link(dll: \d3d11, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\d3d11
+[Dll/d3d11]: [d3d11.dll]

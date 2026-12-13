@@ -1,0 +1,738 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/Node - fixed-size node pool and tree operations.
+//
+// The application owns the storage: `UI/Tree/init` binds a caller-provided
+// array of `UI/Node` (a heap block, a frame arena, or a static probe array).
+// Core never allocates.  Child links are sibling indices in that same array,
+// with -1 meaning "none"; the top is an index, not a pointer, so the pool can
+// be moved or serialised by the host.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+
+// --- node kinds --------------------------------------------------------------
+let UI/Node/None: Int32 = -1
+
+let UI/Node/Kind/Empty: UInt32 = 0
+let UI/Node/Kind/Stack: UInt32 = 1
+let UI/Node/Kind/Row: UInt32 = 2
+let UI/Node/Kind/Column: UInt32 = 3
+let UI/Node/Kind/Text: UInt32 = 4
+let UI/Node/Kind/RichText: UInt32 = 5
+let UI/Node/Kind/Button: UInt32 = 6
+let UI/Node/Kind/IconButton: UInt32 = 7
+let UI/Node/Kind/Toggle: UInt32 = 8
+let UI/Node/Kind/Checkbox: UInt32 = 9
+let UI/Node/Kind/Radio: UInt32 = 10
+let UI/Node/Kind/Slider: UInt32 = 11
+let UI/Node/Kind/TextField: UInt32 = 12
+let UI/Node/Kind/ScrollView: UInt32 = 13
+let UI/Node/Kind/ListView: UInt32 = 14
+let UI/Node/Kind/TabBar: UInt32 = 15
+let UI/Node/Kind/Sidebar: UInt32 = 16
+let UI/Node/Kind/Navigation: UInt32 = 17
+let UI/Node/Kind/Dialog: UInt32 = 18
+let UI/Node/Kind/Tooltip: UInt32 = 19
+let UI/Node/Kind/Menu: UInt32 = 20
+let UI/Node/Kind/Progress: UInt32 = 21
+let UI/Node/Kind/Spinner: UInt32 = 22
+let UI/Node/Kind/Canvas: UInt32 = 23
+let UI/Node/Kind/Chart: UInt32 = 24
+let UI/Node/Kind/Image: UInt32 = 25
+
+// --- flags -------------------------------------------------------------------
+let UI/Node/Flag/Hidden: UInt32 = 1
+let UI/Node/Flag/Disabled: UInt32 = 2
+let UI/Node/Flag/Absolute: UInt32 = 4
+let UI/Node/Flag/Focusable: UInt32 = 8
+let UI/Node/Flag/Checked: UInt32 = 16
+let UI/Node/Flag/Multiline: UInt32 = 32
+let UI/Node/Flag/Selected: UInt32 = 64
+
+// --- transient state ---------------------------------------------------------
+let UI/Node/State/Hover: UInt32 = 1
+let UI/Node/State/Press: UInt32 = 2
+let UI/Node/State/Focus: UInt32 = 4
+let UI/Node/State/Selected: UInt32 = 8
+let UI/Node/State/Open: UInt32 = 16
+let UI/Node/State/Dragging: UInt32 = 32
+let UI/Node/State/Editing: UInt32 = 64
+let UI/Node/State/Overflow: UInt32 = 128
+
+// --- layout axes -------------------------------------------------------------
+let UI/Node/Dir/Column: UInt8 = 0
+let UI/Node/Dir/Row: UInt8 = 1
+
+let UI/Node/Align/Start: UInt8 = 0
+let UI/Node/Align/Center: UInt8 = 1
+let UI/Node/Align/End: UInt8 = 2
+let UI/Node/Align/Stretch: UInt8 = 3
+
+let UI/Node/Justify/Start: UInt8 = 0
+let UI/Node/Justify/Center: UInt8 = 1
+let UI/Node/Justify/End: UInt8 = 2
+
+@packed
+struct UI/Node {
+    kind: UInt32
+    id: UInt32
+    flags: UInt32
+    parent: Int32
+    first/child: Int32
+    next/sibling: Int32
+    rect: UI/Rect
+    measured: UI/Size
+    min: UI/Size
+    max: UI/Size
+    padding: UI/Insets
+    margin: UI/Insets
+    gap: Float32
+    grow: Float32
+    align: UInt8
+    justify: UInt8
+    direction: UInt8
+    measured/valid: UInt8
+    radius: Float32
+    border: Float32
+    background: UI/Color
+    background2: UI/Color
+    gradient/angle: Float32
+    gradient/on: UInt8
+    foreground: UI/Color
+    text: ptr<UInt8>
+    text/length: UInt32
+    text/capacity: UInt32
+    placeholder: ptr<UInt8>
+    placeholder/length: UInt32
+    style: UI/TextStyle
+    value: Float32
+    value/min: Float32
+    value/max: Float32
+    value/step: Float32
+    state: UInt32
+    scroll: UI/Point
+    scroll/target: UI/Point
+    scroll/range: UI/Size
+    at: UI/Point
+    opacity: Float32
+    z: Int32
+    caret: Int32
+    anchor: Int32
+    series: ptr<Float32>
+    series/count: UInt32
+    series/kind: UInt8
+    select: UInt32
+    reserved: UInt32
+}
+
+@packed
+struct UI/Tree {
+    nodes: ptr<UI/Node>
+    capacity: UInt32
+    count: UInt32
+    allocated: UInt32
+    top: Int32
+    focus: Int32
+    hover: Int32
+    press: Int32
+    active: Int32
+    clicked: Int32
+    version: UInt32
+    pad: UInt32
+}
+
+// --- node basics -------------------------------------------------------------
+
+func UI/Node/init(n: ptr<UI/Node>, kind: UInt32) : Void {
+    n\kind = kind
+    n\id = 0
+    n\flags = 0
+    n\parent = UI/Node/None
+    n\first/child = UI/Node/None
+    n\next/sibling = UI/Node/None
+    UI/Rect/init(&n\rect, 0.0, 0.0, 0.0, 0.0)
+    UI/Size/init(&n\measured, 0.0, 0.0)
+    UI/Size/init(&n\min, 0.0, 0.0)
+    UI/Size/init(&n\max, 0.0, 0.0)
+    UI/Insets/init(&n\padding, 0.0, 0.0, 0.0, 0.0)
+    UI/Insets/init(&n\margin, 0.0, 0.0, 0.0, 0.0)
+    n\gap = 0.0
+    n\grow = 0.0
+    n\align = UI/Node/Align/Stretch
+    if kind == UI/Node/Kind/Text || kind == UI/Node/Kind/RichText ||
+       kind == UI/Node/Kind/Button || kind == UI/Node/Kind/IconButton ||
+       kind == UI/Node/Kind/Toggle || kind == UI/Node/Kind/Checkbox ||
+       kind == UI/Node/Kind/Radio || kind == UI/Node/Kind/Slider ||
+       kind == UI/Node/Kind/TextField || kind == UI/Node/Kind/Progress ||
+       kind == UI/Node/Kind/Spinner || kind == UI/Node/Kind/Canvas ||
+       kind == UI/Node/Kind/Chart || kind == UI/Node/Kind/Image {
+        n\align = UI/Node/Align/Start
+    }
+    n\justify = UI/Node/Justify/Start
+    n\direction = UI/Node/Dir/Column
+    if kind == UI/Node/Kind/Row || kind == UI/Node/Kind/TabBar {
+        n\direction = UI/Node/Dir/Row
+    }
+    n\measured/valid = 0
+    n\radius = 0.0
+    n\border = 0.0
+    UI/Color/init(&n\background, 0.0, 0.0, 0.0, 0.0)
+    UI/Color/init(&n\background2, 0.0, 0.0, 0.0, 0.0)
+    n\gradient/angle = 90.0
+    n\gradient/on = 0
+    UI/Color/init(&n\foreground, 0.0, 0.0, 0.0, 0.0)
+    n\text = nil
+    n\text/length = 0
+    n\text/capacity = 0
+    n\placeholder = nil
+    n\placeholder/length = 0
+    UI/TextStyle/init(&n\style, cast<ptr<UInt8>>("Segoe UI"), 14.0, 400 as UInt16)
+    n\value = 0.0
+    n\value/min = 0.0
+    n\value/max = 1.0
+    n\value/step = 0.1
+    n\state = 0
+    UI/Point/init(&n\scroll, 0.0, 0.0)
+    UI/Point/init(&n\scroll/target, 0.0, 0.0)
+    UI/Size/init(&n\scroll/range, 0.0, 0.0)
+    UI/Point/init(&n\at, 0.0, 0.0)
+    n\opacity = 1.0
+    n\z = 0
+    n\caret = 0
+    n\anchor = 0
+    n\series = nil
+    n\series/count = 0
+    n\series/kind = 0
+    n\select = 0
+    n\reserved = 0
+}
+
+func UI/Node/valid(tree: ptr<UI/Tree>, index: Int32) : Bool {
+    if tree == nil || tree\nodes == nil {
+        return false
+    }
+    if index < 0 {
+        return false
+    }
+    if index as UInt32 >= tree\capacity {
+        return false
+    }
+    if index as UInt32 >= tree\allocated {
+        return false
+    }
+    return tree\nodes[index]\kind != UI/Node/Kind/Empty
+}
+
+func UI/Node/visible(n: ptr<UI/Node>) : Bool {
+    if n\kind == UI/Node/Kind/Empty {
+        return false
+    }
+    if (n\flags & UI/Node/Flag/Hidden) != 0 {
+        return false
+    }
+    return true
+}
+
+func UI/Node/set/flag(n: ptr<UI/Node>, flag: UInt32, value: Bool) : Void {
+    if value {
+        n\flags = n\flags | flag
+    } else {
+        n\flags = n\flags & (flag ^ 0xFFFFFFFF)
+    }
+}
+
+func UI/Node/has/flag(n: ptr<UI/Node>, flag: UInt32) : Bool {
+    return (n\flags & flag) != 0
+}
+
+func UI/Node/set/state(n: ptr<UI/Node>, bit: UInt32, value: Bool) : Void {
+    if value {
+        n\state = n\state | bit
+    } else {
+        n\state = n\state & (bit ^ 0xFFFFFFFF)
+    }
+}
+
+func UI/Node/has/state(n: ptr<UI/Node>, bit: UInt32) : Bool {
+    return (n\state & bit) != 0
+}
+
+func UI/Node/set/rect(n: ptr<UI/Node>, x: Float32, y: Float32, w: Float32, h: Float32) : Void {
+    UI/Rect/init(&n\rect, x, y, w, h)
+}
+
+func UI/Node/set/measured(n: ptr<UI/Node>, w: Float32, h: Float32) : Void {
+    UI/Size/init(&n\measured, w, h)
+    n\measured/valid = 1
+}
+
+func UI/Node/set/min(n: ptr<UI/Node>, w: Float32, h: Float32) : Void {
+    UI/Size/init(&n\min, w, h)
+}
+
+func UI/Node/set/max(n: ptr<UI/Node>, w: Float32, h: Float32) : Void {
+    UI/Size/init(&n\max, w, h)
+}
+
+func UI/Node/set/pad(n: ptr<UI/Node>, left: Float32, top: Float32, right: Float32, bottom: Float32) : Void {
+    UI/Insets/init(&n\padding, left, top, right, bottom)
+}
+
+func UI/Node/set/pad/all(n: ptr<UI/Node>, value: Float32) : Void {
+    UI/Insets/init(&n\padding, value, value, value, value)
+}
+
+func UI/Node/set/margin(n: ptr<UI/Node>, left: Float32, top: Float32, right: Float32, bottom: Float32) : Void {
+    UI/Insets/init(&n\margin, left, top, right, bottom)
+}
+
+func UI/Node/set/margin/all(n: ptr<UI/Node>, value: Float32) : Void {
+    UI/Insets/init(&n\margin, value, value, value, value)
+}
+
+func UI/Node/set/gap(n: ptr<UI/Node>, value: Float32) : Void {
+    n\gap = value
+}
+
+func UI/Node/set/grow(n: ptr<UI/Node>, value: Float32) : Void {
+    n\grow = value
+}
+
+func UI/Node/set/align(n: ptr<UI/Node>, value: UInt8) : Void {
+    n\align = value
+}
+
+func UI/Node/set/justify(n: ptr<UI/Node>, value: UInt8) : Void {
+    n\justify = value
+}
+
+func UI/Node/set/direction(n: ptr<UI/Node>, value: UInt8) : Void {
+    n\direction = value
+}
+
+func UI/Node/set/background(n: ptr<UI/Node>, r: Float32, g: Float32, b: Float32, a: Float32) : Void {
+    UI/Color/rgba(&n\background, r, g, b, a)
+}
+
+func UI/Node/set/gradient(n: ptr<UI/Node>, r: Float32, g: Float32, b: Float32, a: Float32,
+                          angle: Float32) : Void {
+    UI/Color/rgba(&n\background2, r, g, b, a)
+    n\gradient/angle = angle
+    n\gradient/on = 1
+}
+
+func UI/Node/set/foreground(n: ptr<UI/Node>, r: Float32, g: Float32, b: Float32, a: Float32) : Void {
+    UI/Color/rgba(&n\foreground, r, g, b, a)
+}
+
+func UI/Node/set/radius(n: ptr<UI/Node>, value: Float32) : Void {
+    n\radius = value
+}
+
+func UI/Node/set/border(n: ptr<UI/Node>, value: Float32) : Void {
+    n\border = value
+}
+
+func UI/Node/set/text(n: ptr<UI/Node>, text: ptr<UInt8>, length: UInt32) : Void {
+    n\text = text
+    n\text/length = length
+}
+
+func UI/Node/bind/text(n: ptr<UI/Node>, text: ptr<UInt8>, length: UInt32, capacity: UInt32) : Void {
+    n\text = text
+    n\text/length = length
+    n\text/capacity = capacity
+}
+
+func UI/Node/set/placeholder(n: ptr<UI/Node>, text: ptr<UInt8>, length: UInt32) : Void {
+    n\placeholder = text
+    n\placeholder/length = length
+}
+
+func UI/Node/set/style(n: ptr<UI/Node>, style: ptr<UI/TextStyle>) : Void {
+    UI/TextStyle/copy(&n\style, style)
+}
+
+func UI/Node/set/opacity(n: ptr<UI/Node>, value: Float32) : Void {
+    n\opacity = value
+}
+
+func UI/Node/set/z(n: ptr<UI/Node>, value: Int32) : Void {
+    n\z = value
+}
+
+func UI/Node/set/absolute(n: ptr<UI/Node>, x: Float32, y: Float32) : Void {
+    UI/Node/set/flag(n, UI/Node/Flag/Absolute, true)
+    UI/Point/init(&n\at, x, y)
+}
+
+func UI/Node/set/value(n: ptr<UI/Node>, value: Float32) : Void {
+    n\value = value
+    if n\value < n\value/min {
+        n\value = n\value/min
+    }
+    if n\value > n\value/max {
+        n\value = n\value/max
+    }
+}
+
+func UI/Node/set/value/range(n: ptr<UI/Node>, low: Float32, high: Float32) : Void {
+    n\value/min = low
+    n\value/max = high
+    if n\value < low {
+        n\value = low
+    }
+    if n\value > high {
+        n\value = high
+    }
+}
+
+func UI/Node/set/series(n: ptr<UI/Node>, values: ptr<Float32>, count: UInt32, kind: UInt8) : Void {
+    n\series = values
+    n\series/count = count
+    n\series/kind = kind
+}
+
+// Approximate intrinsic text size.  The backend is the authority at runtime;
+// layout probes feed exact `measured` values, and this fallback keeps a headless
+// tree deterministic when they do not.
+func UI/Node/measure/text(n: ptr<UI/Node>) : Void {
+    var w: Float32 = 0.0
+    if n\text/length > 0 {
+        w = (n\text/length as Float32) * n\style\size * 0.55
+    }
+    var h: Float32 = n\style\size * 1.4
+    UI/Size/init(&n\measured, w, h)
+    n\measured/valid = 1
+}
+
+func UI/Node/measure/ensure(n: ptr<UI/Node>) : Void {
+    if n\measured/valid != 0 {
+        return
+    }
+    if n\kind == UI/Node/Kind/Text || n\kind == UI/Node/Kind/RichText ||
+       n\kind == UI/Node/Kind/Button || n\kind == UI/Node/Kind/IconButton ||
+       n\kind == UI/Node/Kind/Checkbox || n\kind == UI/Node/Kind/Radio ||
+       n\kind == UI/Node/Kind/Toggle || n\kind == UI/Node/Kind/TabBar {
+        UI/Node/measure/text(n)
+        return
+    }
+    UI/Size/init(&n\measured, 0.0, 0.0)
+}
+
+func UI/Node/scroll/limit(n: ptr<UI/Node>) : Void {
+    if n\scroll\x < 0.0 {
+        n\scroll\x = 0.0
+    }
+    if n\scroll\y < 0.0 {
+        n\scroll\y = 0.0
+    }
+    if n\scroll/range\w > 0.0 && n\scroll\x > n\scroll/range\w {
+        n\scroll\x = n\scroll/range\w
+    }
+    if n\scroll/range\h > 0.0 && n\scroll\y > n\scroll/range\h {
+        n\scroll\y = n\scroll/range\h
+    }
+    if n\scroll/range\w <= 0.0 {
+        n\scroll\x = 0.0
+    }
+    if n\scroll/range\h <= 0.0 {
+        n\scroll\y = 0.0
+    }
+}
+
+// --- tree --------------------------------------------------------------------
+
+func UI/Tree/init(tree: ptr<UI/Tree>, nodes: ptr<UI/Node>, capacity: UInt32) : Void {
+    tree\nodes = nodes
+    tree\capacity = capacity
+    tree\count = 0
+    tree\allocated = 0
+    tree\top = UI/Node/None
+    tree\focus = UI/Node/None
+    tree\hover = UI/Node/None
+    tree\press = UI/Node/None
+    tree\active = UI/Node/None
+    tree\clicked = UI/Node/None
+    tree\version = 0
+    tree\pad = 0
+}
+
+// Append a node under `parent` (or make it the top).  Returns the index, or -1
+// when the pool is full.  Sibling order is insertion order: later siblings paint
+// and hit-test above earlier ones.
+func UI/Tree/add(tree: ptr<UI/Tree>, parent: Int32, kind: UInt32) : Int32 {
+    if tree == nil || tree\nodes == nil {
+        return UI/Node/None
+    }
+    var index: Int32 = UI/Node/None
+    var scan: UInt32 = 0
+    while scan < tree\allocated {
+        if tree\nodes[scan]\kind == UI/Node/Kind/Empty {
+            index = scan as Int32
+            break
+        }
+        scan = scan + 1
+    }
+    if index == UI/Node/None {
+        if tree\allocated >= tree\capacity {
+            return UI/Node/None
+        }
+        index = tree\allocated as Int32
+        tree\allocated = tree\allocated + 1
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Node/init(n, kind)
+    n\id = index as UInt32
+    tree\count = tree\count + 1
+    if tree\top == UI/Node/None {
+        n\parent = UI/Node/None
+        tree\top = index
+        tree\version = tree\version + 1
+        return index
+    }
+    if parent < 0 || parent as UInt32 >= tree\allocated {
+        parent = tree\top
+    }
+    if tree\nodes[parent]\kind == UI/Node/Kind/Empty {
+        parent = tree\top
+    }
+    let p: ptr<UI/Node> = &tree\nodes[parent]
+    n\parent = parent
+    if p\first/child == UI/Node/None {
+        p\first/child = index
+    } else {
+        var cursor: Int32 = p\first/child
+        while tree\nodes[cursor]\next/sibling != UI/Node/None {
+            cursor = tree\nodes[cursor]\next/sibling
+        }
+        tree\nodes[cursor]\next/sibling = index
+    }
+    tree\version = tree\version + 1
+    return index
+}
+
+func UI/Tree/detach(tree: ptr<UI/Tree>, index: Int32) : Void {
+    if !UI/Node/valid(tree, index) {
+        return
+    }
+    let parent: Int32 = tree\nodes[index]\parent
+    if parent == UI/Node/None {
+        if tree\top == index {
+            tree\top = UI/Node/None
+        }
+        return
+    }
+    let p: ptr<UI/Node> = &tree\nodes[parent]
+    if p\first/child == index {
+        p\first/child = tree\nodes[index]\next/sibling
+        return
+    }
+    var cursor: Int32 = p\first/child
+    while cursor != UI/Node/None {
+        if tree\nodes[cursor]\next/sibling == index {
+            tree\nodes[cursor]\next/sibling = tree\nodes[index]\next/sibling
+            return
+        }
+        cursor = tree\nodes[cursor]\next/sibling
+    }
+}
+
+func UI/Tree/kill(tree: ptr<UI/Tree>, index: Int32) : UInt32 {
+    if index < 0 || index as UInt32 >= tree\allocated {
+        return 0
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if n\kind == UI/Node/Kind/Empty {
+        return 0
+    }
+    var killed: UInt32 = 1
+    var child: Int32 = n\first/child
+    while child != UI/Node/None {
+        let next: Int32 = tree\nodes[child]\next/sibling
+        killed = killed + UI/Tree/kill(tree, child)
+        child = next
+    }
+    n\kind = UI/Node/Kind/Empty
+    n\first/child = UI/Node/None
+    n\next/sibling = UI/Node/None
+    n\parent = UI/Node/None
+    if tree\focus == index {
+        tree\focus = UI/Node/None
+    }
+    if tree\hover == index {
+        tree\hover = UI/Node/None
+    }
+    if tree\press == index {
+        tree\press = UI/Node/None
+    }
+    if tree\active == index {
+        tree\active = UI/Node/None
+    }
+    if tree\clicked == index {
+        tree\clicked = UI/Node/None
+    }
+    return killed
+}
+
+func UI/Tree/remove(tree: ptr<UI/Tree>, index: Int32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Tree/detach(tree, index)
+    let killed: UInt32 = UI/Tree/kill(tree, index)
+    if killed > tree\count {
+        tree\count = 0
+    } else {
+        tree\count = tree\count - killed
+    }
+    if tree\count == 0 {
+        tree\top = UI/Node/None
+    }
+    tree\version = tree\version + 1
+    return true
+}
+
+func UI/Tree/set/text(tree: ptr<UI/Tree>, index: Int32, text: ptr<UInt8>, length: UInt32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Node/set/text(&tree\nodes[index], text, length)
+    tree\version = tree\version + 1
+    return true
+}
+
+func UI/Tree/child/count(tree: ptr<UI/Tree>, index: Int32) : UInt32 {
+    if !UI/Node/valid(tree, index) {
+        return 0
+    }
+    var count: UInt32 = 0
+    var child: Int32 = tree\nodes[index]\first/child
+    while child != UI/Node/None {
+        count = count + 1
+        child = tree\nodes[child]\next/sibling
+    }
+    return count
+}
+
+func UI/Tree/first/focusable(tree: ptr<UI/Tree>) : Int32 {
+    if tree == nil || tree\nodes == nil {
+        return UI/Node/None
+    }
+    if tree\top == UI/Node/None {
+        return UI/Node/None
+    }
+    return UI/Tree/focusable/after(tree, tree\top, false)
+}
+
+// Depth-first pre-order search for the next focusable visible node, wrapping at
+// the end.  `exclude/top` keeps Tab inside a dialog when the caller wants that
+// behaviour; the default scan starts at the top's subtree.
+func UI/Tree/focusable/after(tree: ptr<UI/Tree>, from: Int32, backwards: Bool) : Int32 {
+    if tree == nil || tree\nodes == nil || tree\count == 0 {
+        return UI/Node/None
+    }
+    let top: Int32 = tree\top
+    if top == UI/Node/None {
+        return UI/Node/None
+    }
+    if backwards {
+        var prev: Int32 = UI/Node/None
+        var scan: Int32 = top
+        while scan != UI/Node/None {
+            if UI/Tree/focus/eligible(tree, scan) {
+                prev = scan
+            }
+            let next: Int32 = UI/Tree/next/preorder(tree, scan, top)
+            if next == UI/Node/None {
+                break
+            }
+            scan = next
+        }
+        if from != UI/Node/None {
+            var candidate: Int32 = UI/Node/None
+            var walk: Int32 = top
+            while walk != UI/Node/None {
+                if UI/Tree/focus/eligible(tree, walk) {
+                    if walk == from {
+                        if candidate != UI/Node/None {
+                            return candidate
+                        }
+                        if prev != UI/Node/None {
+                            return prev
+                        }
+                        return walk
+                    }
+                    candidate = walk
+                }
+                let nxt: Int32 = UI/Tree/next/preorder(tree, walk, top)
+                if nxt == UI/Node/None {
+                    break
+                }
+                walk = nxt
+            }
+            return prev
+        }
+        return prev
+    }
+    var start: Int32 = from
+    if start == UI/Node/None {
+        start = top
+        if UI/Tree/focus/eligible(tree, start) {
+            return start
+        }
+    }
+    var walk: Int32 = UI/Tree/next/preorder(tree, start, top)
+    while walk != UI/Node/None {
+        if UI/Tree/focus/eligible(tree, walk) {
+            return walk
+        }
+        walk = UI/Tree/next/preorder(tree, walk, top)
+    }
+    var wrap: Int32 = top
+    while wrap != UI/Node/None {
+        if UI/Tree/focus/eligible(tree, wrap) {
+            return wrap
+        }
+        wrap = UI/Tree/next/preorder(tree, wrap, top)
+    }
+    return UI/Node/None
+}
+
+func UI/Tree/focus/eligible(tree: ptr<UI/Tree>, index: Int32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if !UI/Node/visible(n) {
+        return false
+    }
+    if (n\flags & UI/Node/Flag/Focusable) == 0 {
+        return false
+    }
+    if (n\flags & UI/Node/Flag/Disabled) != 0 {
+        return false
+    }
+    return true
+}
+
+func UI/Tree/next/preorder(tree: ptr<UI/Tree>, index: Int32, limit/top: Int32) : Int32 {
+    if !UI/Node/valid(tree, index) {
+        return UI/Node/None
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if n\first/child != UI/Node/None {
+        return n\first/child
+    }
+    var cur: Int32 = index
+    while cur != UI/Node/None {
+        if tree\nodes[cur]\next/sibling != UI/Node/None {
+            return tree\nodes[cur]\next/sibling
+        }
+        cur = tree\nodes[cur]\parent
+        if cur == limit/top {
+            return UI/Node/None
+        }
+    }
+    return UI/Node/None
+}

@@ -1,0 +1,441 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/UI/Abi - Win32 ABI facts shared by the AethUI backend.
+//
+// Everything here is a *fact about the platform*, not policy: message numbers
+// the Win32\Gui module does not carry, the extra user32/kernel32/imm32 entry
+// points the backend needs, native structure layouts, the process-wide backend
+// state, and the small buffers the Win32 calls write into.
+//
+// Two measured compiler constraints shape this file:
+//
+//   1. A mutable global with no initializer is NOT zero in the emitted image
+//      (the writable-globals region is written to the file as-is), so every
+//      global below carries an explicit initializer.
+//   2. `SomePointerGlobal\field` and `SomePointerGlobal[i]` address the *global
+//      itself*, not the pointee.  Member access on a pointer is only reliable
+//      when the pointer is a local copy.  The state is therefore a set of
+//      scalar globals (accessed directly), while the four big buffers are
+//      pointer globals that callers always copy into a local first.
+// -----------------------------------------------------------------------------
+
+import CORE\NT\Text
+import CORE\Win32\Gui
+import CORE\UI\Types
+
+use "../ABI/kernel32.aecb"
+use "../ABI/user32.aecb"
+use "../ABI/imm32.aecb"
+
+// --- messages the Gui module does not define --------------------------------
+
+let AethUI/Abi/WM/SETCURSOR: UInt32 = 0x0020
+let AethUI/Abi/WM/NCHITTEST: UInt32 = 0x0084
+let AethUI/Abi/WM/MOUSELEAVE: UInt32 = 0x02A3
+let AethUI/Abi/WM/IME/SETCONTEXT: UInt32 = 0x0281
+let AethUI/Abi/WM/IME/NOTIFY: UInt32 = 0x0282
+let AethUI/Abi/WM/IME/CONTROL: UInt32 = 0x0283
+let AethUI/Abi/WM/IME/COMPOSITIONFULL: UInt32 = 0x0284
+let AethUI/Abi/WM/IME/SELECT: UInt32 = 0x0285
+let AethUI/Abi/WM/IME/CHAR: UInt32 = 0x0286
+let AethUI/Abi/WM/IME/START/COMPOSITION: UInt32 = 0x010D
+let AethUI/Abi/WM/IME/END/COMPOSITION: UInt32 = 0x010E
+let AethUI/Abi/WM/IME/COMPOSITION: UInt32 = 0x010F
+let AethUI/Abi/WM/CAPTURE/CHANGED: UInt32 = 0x0215
+
+// --- hit-test results -------------------------------------------------------
+
+let AethUI/Abi/HT/CLIENT: Int64 = 1
+let AethUI/Abi/HT/CAPTION: Int64 = 2
+let AethUI/Abi/HT/LEFT: Int64 = 10
+let AethUI/Abi/HT/RIGHT: Int64 = 11
+let AethUI/Abi/HT/TOP: Int64 = 12
+let AethUI/Abi/HT/TOP/LEFT: Int64 = 13
+let AethUI/Abi/HT/TOP/RIGHT: Int64 = 14
+let AethUI/Abi/HT/BOTTOM: Int64 = 15
+let AethUI/Abi/HT/BOTTOM/LEFT: Int64 = 16
+let AethUI/Abi/HT/BOTTOM/RIGHT: Int64 = 17
+
+// --- mouse tracking ---------------------------------------------------------
+
+let AethUI/Abi/TME/LEAVE: UInt32 = 0x00000002
+
+// --- IME (IMM32) ------------------------------------------------------------
+
+let AethUI/Abi/GCS/COMPSTR: UInt32 = 0x0008
+let AethUI/Abi/GCS/COMPATTR: UInt32 = 0x0010
+let AethUI/Abi/GCS/COMPCLAUSE: UInt32 = 0x0020
+let AethUI/Abi/GCS/CURSORPOS: UInt32 = 0x0080
+let AethUI/Abi/GCS/DELTASTART: UInt32 = 0x0100
+let AethUI/Abi/GCS/RESULTSTR: UInt32 = 0x0800
+let AethUI/Abi/GCS/RESULTCLAUSE: UInt32 = 0x1000
+
+let AethUI/Abi/NI/COMPOSITIONSTR: UInt32 = 0x0015
+let AethUI/Abi/NI/CANDIDATELIST: UInt32 = 0x0017
+let AethUI/Abi/NI/OPENSTATUS: UInt32 = 0x0002
+let AethUI/Abi/NI/SETOPENSTATUS: UInt32 = 0x0011
+let AethUI/Abi/CPS/CANCEL: UInt32 = 0x0004
+let AethUI/Abi/CPS/COMPLETE: UInt32 = 0x0001
+
+let AethUI/Abi/CFS/POINT: UInt32 = 0x0002
+let AethUI/Abi/CFS/RECT: UInt32 = 0x0001
+let AethUI/Abi/CFS/CANDIDATEPOS: UInt32 = 0x0040
+let AethUI/Abi/CFS/EXCLUDE: UInt32 = 0x0080
+
+let AethUI/Abi/ISC/SHOW/UI/COMPOSITION: UInt32 = 0x80000000
+
+// --- window composition (acrylic fallback) ----------------------------------
+
+let AethUI/Abi/ACCENT/DISABLED: UInt32 = 0
+let AethUI/Abi/ACCENT/BLUR: UInt32 = 1
+let AethUI/Abi/ACCENT/ACRYLIC: UInt32 = 4
+let AethUI/Abi/ACCENT/FLAG/DRAW/BORDER: UInt32 = 0x00000020
+let AethUI/Abi/ACCENT/FLAG/DRAW/GRADIENT: UInt32 = 0x00000002
+
+// --- queue, buffers and geometry tuning -------------------------------------
+
+let AethUI/Abi/Queue/Capacity: UInt32 = 64
+let AethUI/Abi/Text/Stride: UInt32 = 128
+let AethUI/Abi/Heap/Size: UInt64 = 32768
+
+let AethUI/Abi/State/Offset: UInt64 = 0
+let AethUI/Abi/Class/Offset: UInt64 = 256
+let AethUI/Abi/Text/Offset: UInt64 = 512
+let AethUI/Abi/Cursor/Offset: UInt64 = 1024
+let AethUI/Abi/Queue/Offset: UInt64 = 4096
+let AethUI/Abi/Arena/Offset: UInt64 = 8192
+let AethUI/Abi/Matrix/Offset: UInt64 = 16384
+let AethUI/Abi/Matrix/Stride: UInt64 = 24
+let AethUI/Abi/Clip/Offset: UInt64 = 16640
+let AethUI/Abi/Clip/Stride: UInt64 = 16
+let AethUI/Abi/Wide/Offset: UInt64 = 16896
+let AethUI/Abi/Title/Offset: UInt64 = 17408
+let AethUI/Abi/Title/Limit: UInt32 = 96
+let AethUI/Abi/Layout/Depth: UInt32 = 8
+
+let AethUI/Abi/Titlebar/Dip: Float32 = 40.0
+let AethUI/Abi/Resize/Dip: Int32 = 6
+let AethUI/Abi/Min/Width/Dip: Int32 = 360
+let AethUI/Abi/Min/Height/Dip: Int32 = 240
+
+// --- native layouts ---------------------------------------------------------
+
+// COMPOSITIONFORM: DWORD + POINT + RECT, 32 bytes with the x64 alignment pad.
+@packed
+struct AethUI/Abi/CompositionForm {
+    style: UInt32
+    pad: UInt32
+    x: Int32
+    y: Int32
+    left: Int32
+    top: Int32
+    right: Int32
+    bottom: Int32
+}
+
+// CANDIDATEFORM: DWORD index + DWORD style + POINT + RECT, 32 bytes.
+@packed
+struct AethUI/Abi/CandidateForm {
+    index: UInt32
+    style: UInt32
+    x: Int32
+    y: Int32
+    left: Int32
+    top: Int32
+    right: Int32
+    bottom: Int32
+}
+
+// TRACKMOUSEEVENT, 24 bytes.
+@packed
+struct AethUI/Abi/TrackMouse {
+    size: UInt32
+    flags: UInt32
+    hwnd: UInt64
+    hover: UInt32
+    pad: UInt32
+}
+
+// AccentPolicy, 16 bytes: the WCA_ACCENT_POLICY payload.
+@packed
+struct AethUI/Abi/AccentPolicy {
+    state: UInt32
+    flags: UInt32
+    color: UInt32
+    animation: UInt32
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide backend state.
+//
+// Scalars live in the writable-globals region and are read/written directly.
+// The buffers are VirtualAlloc'ed, because the registered WNDCLASSEXW class
+// name must outlive the call that registers it and the event ring is too large
+// for the 4 KiB globals region.
+// ---------------------------------------------------------------------------
+
+let AethUI/Abi/Marker: UInt32 = 0xA37E11AB
+
+var AethUI/Abi/Session/Armed: UInt32 = 0
+var AethUI/Abi/Session/Hwnd: UInt64 = 0
+var AethUI/Abi/Session/Instance: UInt64 = 0
+var AethUI/Abi/Session/Width: UInt32 = 0
+var AethUI/Abi/Session/Height: UInt32 = 0
+var AethUI/Abi/Session/Dpi: UInt32 = 96
+var AethUI/Abi/Session/Density: Float32 = 1.0
+var AethUI/Abi/Session/Dark: Bool = false
+var AethUI/Abi/Session/Forced: Bool = false
+var AethUI/Abi/Session/Translucent: Bool = false
+var AethUI/Abi/Session/Created: Bool = false
+var AethUI/Abi/Session/Mica: Bool = false
+var AethUI/Abi/Session/Acrylic: Bool = false
+var AethUI/Abi/Session/Ime: Bool = false
+var AethUI/Abi/Session/Inside: Bool = false
+var AethUI/Abi/Session/Cursor: UInt32 = 0
+var AethUI/Abi/Session/High: UInt32 = 0
+var AethUI/Abi/Session/Caret/X: Float32 = 0.0
+var AethUI/Abi/Session/Caret/Y: Float32 = 0.0
+var AethUI/Abi/Session/Caret/W: Float32 = 0.0
+var AethUI/Abi/Session/Caret/H: Float32 = 0.0
+var AethUI/Abi/Session/Clear/R: Float32 = 0.0
+var AethUI/Abi/Session/Clear/G: Float32 = 0.0
+var AethUI/Abi/Session/Clear/B: Float32 = 0.0
+var AethUI/Abi/Session/Clear/A: Float32 = 1.0
+var AethUI/Abi/Session/Queue/Head: UInt32 = 0
+var AethUI/Abi/Session/Queue/Tail: UInt32 = 0
+var AethUI/Abi/Session/Queue/Count: UInt32 = 0
+var AethUI/Abi/Session/Mouse/X: Float32 = 0.0
+var AethUI/Abi/Session/Mouse/Y: Float32 = 0.0
+var AethUI/Abi/Session/Title/Length: UInt32 = 0
+var AethUI/Abi/Session/Chrome/Hot: UInt32 = 0
+
+// Buffer pointers.  Never index or dereference these directly in another
+// module: copy them into a local first (see the file header).
+var AethUI/Abi/Block: ptr<UInt8> = nil
+var AethUI/Abi/Class/Name: ptr<UInt16> = nil
+var AethUI/Abi/Text/Scratch: ptr<UInt16> = nil
+var AethUI/Abi/Cursor/Slots: ptr<UInt64> = nil
+var AethUI/Abi/Queue/Slots: ptr<UI/Event> = nil
+var AethUI/Abi/Queue/Text: ptr<UInt8> = nil
+
+// Is the backend armed?  Safe to call at any time.
+func AethUI/Abi/live() : Bool {
+    return AethUI/Abi/Session/Armed == AethUI/Abi/Marker
+}
+
+// Allocate the one process-lifetime block and install the defaults.  Idempotent.
+func AethUI/Abi/boot() : Bool {
+    if AethUI/Abi/live() {
+        return true
+    }
+    let block: ptr<UInt8> = Win32/Gui/memory/alloc(AethUI/Abi/Heap/Size)
+    if block == nil {
+        return false
+    }
+    AethUI/Abi/Block = block
+    AethUI/Abi/Class/Name = cast<ptr<UInt16>>(&block[AethUI/Abi/Class/Offset])
+    AethUI/Abi/Text/Scratch = cast<ptr<UInt16>>(&block[AethUI/Abi/Text/Offset])
+    AethUI/Abi/Cursor/Slots = cast<ptr<UInt64>>(&block[AethUI/Abi/Cursor/Offset])
+    AethUI/Abi/Queue/Slots = cast<ptr<UI/Event>>(&block[AethUI/Abi/Queue/Offset])
+    AethUI/Abi/Queue/Text = &block[AethUI/Abi/Arena/Offset]
+    AethUI/Abi/Session/Dpi = 96
+    AethUI/Abi/Session/Density = 1.0
+    AethUI/Abi/Session/Armed = AethUI/Abi/Marker
+    return true
+}
+
+// --- user32 / kernel32 entry points the Win32\Gui module lacks ---------------
+
+@link(dll: "user32", symbol: "GetKeyState")
+extern func AethUI/Abi/GetKeyState(key: Int32) : Int32
+
+@link(dll: "user32", symbol: "SetCursor")
+extern func AethUI/Abi/SetCursor(cursor: UInt64) : UInt64
+
+@link(dll: "user32", symbol: "TrackMouseEvent")
+extern func AethUI/Abi/TrackMouseEvent(desc: ptr<AethUI/Abi/TrackMouse>) : Int32
+
+@link(dll: "user32", symbol: "IsZoomed")
+extern func AethUI/Abi/IsZoomed(hwnd: UInt64) : Int32
+
+@link(dll: "user32", symbol: "IsIconic")
+extern func AethUI/Abi/IsIconic(hwnd: UInt64) : Int32
+
+@link(dll: "user32", symbol: "MsgWaitForMultipleObjects")
+extern func AethUI/Abi/MsgWait(count: UInt32, handles: ptr<UInt64>, wait/all: Int32,
+                               milliseconds: UInt32, mask: UInt32) : UInt32
+
+@link(dll: "kernel32", symbol: "Sleep")
+extern func AethUI/Abi/Sleep(milliseconds: UInt32) : Void
+
+@link(dll: "kernel32", symbol: "GetTickCount64")
+extern func AethUI/Abi/GetTickCount64() : UInt64
+
+// --- IMM32 ------------------------------------------------------------------
+
+@link(dll: "imm32", symbol: "ImmGetContext")
+extern func AethUI/Abi/ImmGetContext(hwnd: UInt64) : UInt64
+
+@link(dll: "imm32", symbol: "ImmReleaseContext")
+extern func AethUI/Abi/ImmReleaseContext(hwnd: UInt64, context: UInt64) : Int32
+
+@link(dll: "imm32", symbol: "ImmGetCompositionStringW")
+extern func AethUI/Abi/ImmGetCompositionStringW(context: UInt64, kind: UInt32,
+                                                buffer: ptr<Void>, length: UInt32) : Int32
+
+@link(dll: "imm32", symbol: "ImmSetCompositionWindow")
+extern func AethUI/Abi/ImmSetCompositionWindow(context: UInt64,
+                                               form: ptr<AethUI/Abi/CompositionForm>) : Int32
+
+@link(dll: "imm32", symbol: "ImmSetCandidateWindow")
+extern func AethUI/Abi/ImmSetCandidateWindow(context: UInt64,
+                                             form: ptr<AethUI/Abi/CandidateForm>) : Int32
+
+@link(dll: "imm32", symbol: "ImmNotifyIME")
+extern func AethUI/Abi/ImmNotifyIME(context: UInt64, action: UInt32,
+                                    index: UInt32, value: UInt32) : Int32
+
+@link(dll: "imm32", symbol: "ImmAssociateContext")
+extern func AethUI/Abi/ImmAssociateContext(hwnd: UInt64, context: UInt64) : UInt64
+
+// ---------------------------------------------------------------------------
+// Numeric helpers.  No aggregate is ever returned by value.
+// ---------------------------------------------------------------------------
+
+func AethUI/Abi/scale() : Float32 {
+    if AethUI/Abi/Session/Density <= 0.0 {
+        return 1.0
+    }
+    return AethUI/Abi/Session/Density
+}
+
+// device pixel -> logical pixel (DIP)
+func AethUI/Abi/dip(value: Int32) : Float32 {
+    let s: Float32 = AethUI/Abi/scale()
+    let v: Float32 = value as Float32
+    return v ÷ s
+}
+
+// DIP -> device pixel
+func AethUI/Abi/pixels(value: Int32) : Int32 {
+    let s: Float32 = AethUI/Abi/scale()
+    let v: Float32 = value as Float32
+    let scaled: Float32 = v * s
+    return scaled as Int32
+}
+
+// DIP fraction -> device pixel
+func AethUI/Abi/pixels/of(value: Float32) : Int32 {
+    let s: Float32 = AethUI/Abi/scale()
+    let scaled: Float32 = value * s
+    return scaled as Int32
+}
+
+// Signed low 16 bits (mouse coordinates, wheel deltas).
+func AethUI/Abi/sign/16(value: UInt32) : Int32 {
+    let raw: UInt32 = value & 0xFFFF
+    if raw >= 0x8000 {
+        return ((raw - 0x8000) as Int32) - 32768
+    }
+    return raw as Int32
+}
+
+func AethUI/Abi/window/width() : Int32 {
+    return AethUI/Abi/Session/Width as Int32
+}
+
+func AethUI/Abi/window/height() : Int32 {
+    return AethUI/Abi/Session/Height as Int32
+}
+
+// Base pointer + offset for the process-lifetime block.  Always goes through a
+// local copy of the pointer global.
+func AethUI/Abi/block/at(offset: UInt64) : ptr<UInt8> {
+    let base: ptr<UInt8> = AethUI/Abi/Block
+    if base == nil {
+        return nil
+    }
+    return &base[offset]
+}
+
+// HRESULT helpers: `ok` is SUCCEEDED(), `code` the raw 32-bit status.
+func AethUI/Abi/hresult/ok(raw: UInt64) : Bool {
+    let low: UInt32 = raw as UInt32
+    return low < 0x80000000
+}
+
+func AethUI/Abi/hresult/code(raw: UInt64) : UInt64 {
+    return (raw as UInt32) as UInt64
+}
+
+// ---------------------------------------------------------------------------
+// Bounded UTF-8 text helpers.
+// ---------------------------------------------------------------------------
+
+// Encode one scalar into `dst` and terminate it.  Returns the byte count.
+func AethUI/Abi/utf8/put(dst: ptr<UInt8>, value: UInt32) : UInt32 {
+    var cp: UInt32 = value
+    if cp > 1114111 {
+        cp = 65533
+    }
+    if cp >= 55296 && cp <= 57343 {
+        cp = 65533
+    }
+    if cp < 128 {
+        dst[0] = cp as UInt8
+        dst[1] = 0
+        return 1
+    }
+    if cp < 2048 {
+        dst[0] = (192 | ((cp >> 6) as UInt8)) as UInt8
+        dst[1] = (128 | ((cp & 63) as UInt8)) as UInt8
+        dst[2] = 0
+        return 2
+    }
+    if cp < 65536 {
+        dst[0] = (224 | ((cp >> 12) as UInt8)) as UInt8
+        dst[1] = (128 | (((cp >> 6) & 63) as UInt8)) as UInt8
+        dst[2] = (128 | ((cp & 63) as UInt8)) as UInt8
+        dst[3] = 0
+        return 3
+    }
+    dst[0] = (240 | ((cp >> 18) as UInt8)) as UInt8
+    dst[1] = (128 | (((cp >> 12) & 63) as UInt8)) as UInt8
+    dst[2] = (128 | (((cp >> 6) & 63) as UInt8)) as UInt8
+    dst[3] = (128 | ((cp & 63) as UInt8)) as UInt8
+    dst[4] = 0
+    return 4
+}
+
+// Copy `length` bytes (at most capacity-1) and NUL-terminate.
+func AethUI/Abi/text/copy(dst: ptr<UInt8>, capacity: UInt32, src: ptr<UInt8>,
+                          length: UInt32) : UInt32 {
+    if dst == nil || capacity == 0 {
+        return 0
+    }
+    var n: UInt32 = length
+    if n + 1 > capacity {
+        n = capacity - 1
+    }
+    var i: UInt32 = 0
+    while i < n {
+        if src == nil {
+            break
+        }
+        dst[i as UInt64] = src[i as UInt64]
+        i = i + 1
+    }
+    dst[n as UInt64] = 0
+    return n
+}
+
+// Length of a NUL-terminated UTF-8 string, bounded.
+func AethUI/Abi/text/length(src: ptr<UInt8>, limit: UInt32) : UInt32 {
+    if src == nil {
+        return 0
+    }
+    var n: UInt32 = 0
+    while n < limit && src[n as UInt64] != 0 {
+        n = n + 1
+    }
+    return n
+}

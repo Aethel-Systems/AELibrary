@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: dxgi.dll
+// `use "../ABI/dxgi.aecb"` + @link(dll: \dxgi, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\dxgi
+[Dll/dxgi]: [dxgi.dll]

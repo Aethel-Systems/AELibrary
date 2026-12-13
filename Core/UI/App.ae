@@ -1,0 +1,186 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/App - the minimal host loop adapter.
+//
+// No function pointers exist in the ABI.  The application builds a tree, calls
+// `UI/App/frame` to lay it out and paint it, submits the command list through its
+// platform backend, then polls events with `UI/App/loop/step` and dispatches them
+// with `UI/Event/dispatch`.  This module is deliberately not imported by CORE\UI
+// and not used by the headless tests.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Node
+import CORE\UI\Layout
+import CORE\UI\Paint
+import CORE\UI\Theme
+import CORE\UI\Event
+import CORE\UI\Backend
+
+// Cross-call state for the optional auto-exit convention used by examples and
+// screenshot probes.  One small scalar, never a heap object.
+var UI/App/quit/flag: UInt32 = 0
+
+func UI/App/quit/request() : Void {
+    UI/App/quit/flag = 1
+}
+
+func UI/App/should/quit() : Bool {
+    return UI/App/quit/flag != 0
+}
+
+func UI/App/quit/clear() : Void {
+    UI/App/quit/flag = 0
+}
+
+func UI/App/frame(tree: ptr<UI/Tree>, theme: ptr<UI/Theme>, list: ptr<UI/List>,
+                  width: Float32, height: Float32) : Bool {
+    if tree == nil || theme == nil || list == nil {
+        return false
+    }
+    UI/Layout/run(tree, width, height)
+    UI/List/reset(list)
+    return UI/Paint/build(tree, theme, list)
+}
+
+// Ask the backend how wide/tall each text-bearing node is and fold the result
+// into its `measured` size (widget chrome included).  Layout only consumes
+// `measured`; this is the one place that talks to backend text shaping, so apps
+// do not duplicate the walk.  Nodes whose text is empty keep their constructor
+// defaults (a TextField falls back to its placeholder).
+func UI/App/measure/node(tree: ptr<UI/Tree>, theme: ptr<UI/Theme>, index: Int32) : Void {
+    if !UI/Node/valid(tree, index) {
+        return
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    var text: ptr<UInt8> = n\text
+    var length: UInt32 = n\text/length
+    if n\kind == UI/Node/Kind/TextField && length == 0 {
+        text = n\placeholder
+        length = n\placeholder/length
+    }
+    if text != nil && length > 0 {
+        var text/w: Float32 = 0.0
+        var text/h: Float32 = 0.0
+        if UI/Backend/measure(text, length, &n\style, &text/w, &text/h) {
+            if n\kind == UI/Node/Kind/Text || n\kind == UI/Node/Kind/RichText {
+                n\measured\w = text/w + n\padding\left + n\padding\right + n\border * 2.0
+                n\measured\h = text/h + n\padding\top + n\padding\bottom + n\border * 2.0
+                n\measured/valid = 1
+            } else if n\kind == UI/Node/Kind/Button {
+                n\measured\w = text/w + 28.0 + n\padding\left + n\padding\right + n\border * 2.0
+                if n\measured\w < 64.0 {
+                    n\measured\w = 64.0
+                }
+                n\measured\h = text/h + 12.0 + n\padding\top + n\padding\bottom + n\border * 2.0
+                if n\measured\h < 32.0 {
+                    n\measured\h = 32.0
+                }
+                n\measured/valid = 1
+            } else if n\kind == UI/Node/Kind/IconButton {
+                n\measured\w = text/w + 16.0 + n\padding\left + n\padding\right + n\border * 2.0
+                if n\measured\w < 32.0 {
+                    n\measured\w = 32.0
+                }
+                n\measured\h = text/h + 16.0 + n\padding\top + n\padding\bottom + n\border * 2.0
+                if n\measured\h < 32.0 {
+                    n\measured\h = 32.0
+                }
+                n\measured/valid = 1
+            } else if n\kind == UI/Node/Kind/Toggle {
+                n\measured\w = 48.0 + text/w + n\padding\left + n\padding\right + n\border * 2.0
+                n\measured\h = text/h + 4.0 + n\padding\top + n\padding\bottom + n\border * 2.0
+                if n\measured\h < 24.0 {
+                    n\measured\h = 24.0
+                }
+                n\measured/valid = 1
+            } else if n\kind == UI/Node/Kind/Checkbox || n\kind == UI/Node/Kind/Radio {
+                n\measured\w = 26.0 + text/w + n\padding\left + n\padding\right + n\border * 2.0
+                n\measured\h = text/h + 4.0 + n\padding\top + n\padding\bottom + n\border * 2.0
+                if n\measured\h < 22.0 {
+                    n\measured\h = 22.0
+                }
+                n\measured/valid = 1
+            } else if n\kind == UI/Node/Kind/TextField {
+                n\measured\w = text/w + 20.0 + n\padding\left + n\padding\right + n\border * 2.0
+                if n\measured\w < 240.0 {
+                    n\measured\w = 240.0
+                }
+                n\measured\h = text/h + 8.0 + n\padding\top + n\padding\bottom + n\border * 2.0
+                if n\measured\h < 32.0 {
+                    n\measured\h = 32.0
+                }
+                n\measured/valid = 1
+            } else if n\kind == UI/Node/Kind/Tooltip {
+                n\measured\w = text/w + 20.0 + n\padding\left + n\padding\right + n\border * 2.0
+                if n\measured\w < 80.0 {
+                    n\measured\w = 80.0
+                }
+                n\measured\h = text/h + 12.0 + n\padding\top + n\padding\bottom + n\border * 2.0
+                if n\measured\h < 30.0 {
+                    n\measured\h = 30.0
+                }
+                n\measured/valid = 1
+            } else if n\measured\w <= 0.0 && n\measured\h <= 0.0 {
+                // Container-ish text surfaces (Dialog title, Chart label, a menu
+                // card with a caption) keep their configured card size but gain
+                // an intrinsic size when the constructor left it at zero.
+                n\measured\w = text/w + n\padding\left + n\padding\right + n\border * 2.0
+                n\measured\h = text/h + n\padding\top + n\padding\bottom + n\border * 2.0
+                n\measured/valid = 1
+            }
+        }
+    }
+    var child: Int32 = n\first/child
+    while child != UI/Node/None {
+        UI/App/measure/node(tree, theme, child)
+        child = tree\nodes[child]\next/sibling
+    }
+}
+
+func UI/App/measure(tree: ptr<UI/Tree>, theme: ptr<UI/Theme>) : Void {
+    if tree == nil || tree\nodes == nil || tree\top == UI/Node/None {
+        return
+    }
+    UI/App/measure/node(tree, theme, tree\top)
+}
+
+// Poll the platform backend once.  Returns true when an event was written.
+func UI/App/loop/step(event: ptr<UI/Event>) : Bool {
+    if event == nil {
+        return false
+    }
+    let got: Bool = UI/Backend/poll(event)
+    if got && event\kind == UI/Event/Close {
+        UI/App/quit/flag = 1
+    }
+    return got
+}
+
+// Submit the frame built by UI/App/frame.
+func UI/App/present(theme: ptr<UI/Theme>, list: ptr<UI/List>, translucent: Bool) : Bool {
+    if theme == nil || list == nil {
+        return false
+    }
+    if !UI/Backend/begin(&theme\background, translucent) {
+        return false
+    }
+    if !UI/Backend/submit(list\commands, list\count) {
+        return false
+    }
+    return UI/Backend/end()
+}
+
+func UI/App/events(tree: ptr<UI/Tree>, actions: ptr<UI/Action>, capacity: UInt32) : UInt32 {
+    if tree == nil || actions == nil {
+        return 0
+    }
+    var event: UI/Event
+    var count: UInt32 = 0
+    if UI/Backend/poll(&event) {
+        if event\kind == UI/Event/Close {
+            UI/App/quit/flag = 1
+        }
+        UI/Event/dispatch(tree, &event, actions, capacity, &count)
+    }
+    return count
+}

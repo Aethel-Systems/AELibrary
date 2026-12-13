@@ -1,0 +1,69 @@
+// AELibrary/Core/UI/Widgets/Button - filled and icon buttons.
+
+import CORE\String
+import CORE\UI\Types
+import CORE\UI\Node
+import CORE\UI\Theme
+import CORE\UI\Widgets\Text
+
+func UI/Widgets/Button/add(tree: ptr<UI/Tree>, parent: Int32, label: ptr<UInt8>) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/Button)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    let length: UInt32 = Str/Len(label) as UInt32
+    UI/Node/set/text(n, label, length)
+    UI/Theme/style(UI/Theme/Text/Button, &n\style)
+    var w: Float32 = (length as Float32) * n\style\size * 0.55 + 28.0
+    if w < 64.0 {
+        w = 64.0
+    }
+    UI/Node/set/measured(n, w, 32.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    n\radius = 6.0
+    n\border = 1.0
+    return index
+}
+
+func UI/Widgets/Button/add/icon(tree: ptr<UI/Tree>, parent: Int32, glyph: ptr<UInt8>) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/IconButton)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Node/set/text(n, glyph, Str/Len(glyph) as UInt32)
+    UI/Theme/style(UI/Theme/Text/Button, &n\style)
+    UI/Node/set/measured(n, 32.0, 32.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    n\radius = 6.0
+    n\border = 1.0
+    return index
+}
+
+func UI/Widgets/Button/set/label(tree: ptr<UI/Tree>, index: Int32, label: ptr<UInt8>) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Node/set/text(n, label, Str/Len(label) as UInt32)
+    UI/Node/measure/text(n)
+    return true
+}
+
+func UI/Widgets/Button/set/disabled(tree: ptr<UI/Tree>, index: Int32, value: Bool) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Node/set/flag(&tree\nodes[index], UI/Node/Flag/Disabled, value)
+    return true
+}
+
+func UI/Widgets/Button/set/accent(tree: ptr<UI/Tree>, index: Int32, r: Float32, g: Float32,
+                                  b: Float32, a: Float32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Node/set/background(&tree\nodes[index], r, g, b, a)
+    return true
+}

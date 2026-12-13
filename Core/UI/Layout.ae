@@ -1,0 +1,292 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/Layout - deterministic flex layout in the Flux spirit.
+//
+// `UI/Layout/run` lays out the whole tree in one pass over caller-owned node
+// storage.  It never allocates and never returns a struct: every write goes
+// through pointers.  Semantics:
+//
+//   * flow containers lay their children in a column or a row (`direction`),
+//     separated by `gap`, with start/end padding and per-child margins;
+//   * a child's main size is its measured size; `grow` weights divide the
+//     leftover space, then min/max clamps apply;
+//   * cross-axis alignment is start/center/end/stretch;
+//   * `justify` shifts the whole flow when nobody grows;
+//   * ScrollView/ListView children start at `-scroll`, and the scroll range is
+//     derived from the laid-out extent minus the viewport;
+//   * absolute children are positioned from their parent's content origin using
+//     `at` (plus margin) and do not take part in the flow.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Node
+
+func UI/Layout/run(tree: ptr<UI/Tree>, width: Float32, height: Float32) : Void {
+    if tree == nil || tree\nodes == nil {
+        return
+    }
+    let top: Int32 = tree\top
+    if top == UI/Node/None {
+        return
+    }
+    if !UI/Node/valid(tree, top) {
+        return
+    }
+    var w: Float32 = width
+    var h: Float32 = height
+    if w < 0.0 {
+        w = 0.0
+    }
+    if h < 0.0 {
+        h = 0.0
+    }
+    UI/Layout/node(tree, top, 0.0, 0.0, w, h)
+}
+
+func UI/Layout/clamp/axis(value: Float32, minimum: Float32, maximum: Float32) : Float32 {
+    var v: Float32 = value
+    if minimum > 0.0 && v < minimum {
+        v = minimum
+    }
+    if maximum > 0.0 && v > maximum {
+        v = maximum
+    }
+    if v < 0.0 {
+        v = 0.0
+    }
+    return v
+}
+
+func UI/Layout/node(tree: ptr<UI/Tree>, index: Int32, x: Float32, y: Float32, w: Float32, h: Float32) : Void {
+    if !UI/Node/valid(tree, index) {
+        return
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    var rw: Float32 = w
+    var rh: Float32 = h
+    if rw < 0.0 {
+        rw = 0.0
+    }
+    if rh < 0.0 {
+        rh = 0.0
+    }
+    UI/Node/set/rect(n, x, y, rw, rh)
+
+    if n\first/child == UI/Node/None {
+        return
+    }
+
+    let content/x: Float32 = x + n\padding\left
+    let content/y: Float32 = y + n\padding\top
+    var content/w: Float32 = rw - n\padding\left - n\padding\right
+    var content/h: Float32 = rh - n\padding\top - n\padding\bottom
+    if content/w < 0.0 {
+        content/w = 0.0
+    }
+    if content/h < 0.0 {
+        content/h = 0.0
+    }
+
+    let is/row: Bool = n\direction == UI/Node/Dir/Row
+    let is/scroll: Bool = n\kind == UI/Node/Kind/ScrollView || n\kind == UI/Node/Kind/ListView
+    if is/scroll {
+        UI/Node/scroll/limit(n)
+    }
+    var origin/x: Float32 = content/x
+    var origin/y: Float32 = content/y
+    if is/scroll {
+        origin/x = content/x - n\scroll\x
+        origin/y = content/y - n\scroll\y
+    }
+
+    // --- pass 1: intrinsic main sizes, grow weights, gaps --------------------
+    var flow/count: UInt32 = 0
+    var fixed/main: Float32 = 0.0
+    var grow/sum: Float32 = 0.0
+    var child: Int32 = n\first/child
+    while child != UI/Node/None {
+        let c: ptr<UI/Node> = &tree\nodes[child]
+        if UI/Node/visible(c) && (c\flags & UI/Node/Flag/Absolute) == 0 {
+            UI/Node/measure/ensure(c)
+            flow/count = flow/count + 1
+            grow/sum = grow/sum + c\grow
+            if is/row {
+                fixed/main = fixed/main + c\measured\w + c\margin\left + c\margin\right
+            } else {
+                fixed/main = fixed/main + c\measured\h + c\margin\top + c\margin\bottom
+            }
+        }
+        child = c\next/sibling
+    }
+    var gap/total: Float32 = 0.0
+    if flow/count > 1 {
+        gap/total = n\gap * ((flow/count - 1) as Float32)
+    }
+    fixed/main = fixed/main + gap/total
+
+    var available: Float32 = content/h
+    if is/row {
+        available = content/w
+    }
+    var leftover: Float32 = available - fixed/main
+    if leftover < 0.0 {
+        leftover = 0.0
+    }
+    var justify/offset: Float32 = 0.0
+    if grow/sum <= 0.0 {
+        if n\justify == UI/Node/Justify/Center {
+            justify/offset = leftover * 0.5
+        } else if n\justify == UI/Node/Justify/End {
+            justify/offset = leftover
+        }
+    }
+
+    var flow/start: Float32 = origin/y
+    if is/row {
+        flow/start = origin/x
+    }
+    var cursor: Float32 = flow/start + justify/offset
+
+    // --- pass 2: place flow children ----------------------------------------
+    child = n\first/child
+    while child != UI/Node/None {
+        let c: ptr<UI/Node> = &tree\nodes[child]
+        if UI/Node/visible(c) && (c\flags & UI/Node/Flag/Absolute) == 0 {
+            UI/Node/measure/ensure(c)
+            var main/size: Float32 = c\measured\h
+            if is/row {
+                main/size = c\measured\w
+            }
+            if c\grow > 0.0 && grow/sum > 0.0 {
+                main/size = main/size + leftover * (c\grow ÷ grow/sum)
+            }
+            if is/row {
+                main/size = UI/Layout/clamp/axis(main/size, c\min\w, c\max\w)
+            } else {
+                main/size = UI/Layout/clamp/axis(main/size, c\min\h, c\max\h)
+            }
+
+            var cross/avail: Float32 = 0.0
+            if is/row {
+                cross/avail = content/h - c\margin\top - c\margin\bottom
+            } else {
+                cross/avail = content/w - c\margin\left - c\margin\right
+            }
+            if cross/avail < 0.0 {
+                cross/avail = 0.0
+            }
+            var cross/size: Float32 = c\measured\w
+            if is/row {
+                cross/size = c\measured\h
+            }
+            var cross/pos: Float32 = 0.0
+            if is/row {
+                cross/pos = content/y + c\margin\top
+            } else {
+                cross/pos = content/x + c\margin\left
+            }
+            if c\align == UI/Node/Align/Stretch {
+                cross/size = cross/avail
+            } else {
+                if is/row {
+                    cross/size = UI/Layout/clamp/axis(cross/size, c\min\h, c\max\h)
+                } else {
+                    cross/size = UI/Layout/clamp/axis(cross/size, c\min\w, c\max\w)
+                }
+                if cross/size > cross/avail {
+                    cross/size = cross/avail
+                }
+                if c\align == UI/Node/Align/Center {
+                    cross/pos = cross/pos + (cross/avail - cross/size) * 0.5
+                } else if c\align == UI/Node/Align/End {
+                    cross/pos = cross/pos + (cross/avail - cross/size)
+                }
+            }
+
+            var main/pos: Float32 = cursor
+            if is/row {
+                main/pos = main/pos + c\margin\left
+                UI/Layout/node(tree, child, main/pos, cross/pos, main/size, cross/size)
+                cursor = cursor + c\margin\left + main/size + c\margin\right + n\gap
+            } else {
+                main/pos = main/pos + c\margin\top
+                UI/Layout/node(tree, child, cross/pos, main/pos, cross/size, main/size)
+                cursor = cursor + c\margin\top + main/size + c\margin\bottom + n\gap
+            }
+        }
+        child = c\next/sibling
+    }
+
+    // --- scroll extent -------------------------------------------------------
+    if is/scroll {
+        var used: Float32 = cursor - flow/start
+        if flow/count > 0 {
+            used = used - n\gap
+        }
+        var extent: Float32 = used
+        var viewport: Float32 = 0.0
+        if is/row {
+            extent = extent + n\padding\left + n\padding\right
+            viewport = rw
+        } else {
+            extent = extent + n\padding\top + n\padding\bottom
+            viewport = rh
+        }
+        var room: Float32 = extent - viewport
+        if room < 0.0 {
+            room = 0.0
+        }
+        if is/row {
+            n\scroll/range\w = room
+            n\scroll/range\h = 0.0
+        } else {
+            n\scroll/range\w = 0.0
+            n\scroll/range\h = room
+        }
+        UI/Node/scroll/limit(n)
+    }
+
+    // --- absolute overlays ---------------------------------------------------
+    child = n\first/child
+    while child != UI/Node/None {
+        let c: ptr<UI/Node> = &tree\nodes[child]
+        if UI/Node/visible(c) && (c\flags & UI/Node/Flag/Absolute) != 0 {
+            UI/Node/measure/ensure(c)
+            var aw: Float32 = c\measured\w
+            var ah: Float32 = c\measured\h
+            if aw <= 0.0 {
+                aw = c\rect\w
+            }
+            if ah <= 0.0 {
+                ah = c\rect\h
+            }
+            if aw <= 0.0 {
+                aw = content/w
+            }
+            if ah <= 0.0 {
+                ah = content/h
+            }
+            aw = UI/Layout/clamp/axis(aw, c\min\w, c\max\w)
+            ah = UI/Layout/clamp/axis(ah, c\min\h, c\max\h)
+            let ax: Float32 = content/x + c\at\x + c\margin\left
+            let ay: Float32 = content/y + c\at\y + c\margin\top
+            UI/Layout/node(tree, child, ax, ay, aw, ah)
+        }
+        child = c\next/sibling
+    }
+}
+
+// Convenience for tests and hosts: total extent of a subtree, useful when a
+// caller wants to compare layout output against a known content height.
+func UI/Layout/extent(tree: ptr<UI/Tree>, index: Int32) : Float32 {
+    if !UI/Node/valid(tree, index) {
+        return 0.0
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    var total: Float32 = 0.0
+    var child: Int32 = n\first/child
+    while child != UI/Node/None {
+        total = total + tree\nodes[child]\rect\h + tree\nodes[child]\margin\top + tree\nodes[child]\margin\bottom
+        child = tree\nodes[child]\next/sibling
+    }
+    return total
+}

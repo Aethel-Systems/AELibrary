@@ -1,0 +1,204 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/tests/UiLayoutTest - headless flex layout gate.
+//
+// No Backend, no App, no window: a caller-owned node arena and a 800x600 logical
+// viewport.  Every expected rect is printed and asserted.
+// -----------------------------------------------------------------------------
+
+import CORE\UI
+
+var L/arena: [8192]UInt64 = [0]
+var L/tree/mem: [64]UInt64 = [0]
+
+func L/near(a: Float32, b: Float32) : Bool {
+    var d: Float32 = a - b
+    if d < 0.0 {
+        d = -d
+    }
+    return d < 0.001
+}
+
+func L/check(name: ptr<UInt8>, cond: Bool, failures: ptr<UInt32>) : Void {
+    if cond {
+        print("ok", name)
+    } else {
+        print("FAIL", name)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func L/rect(name: ptr<UInt8>, n: ptr<UI/Node>, x: Float32, y: Float32,
+            w: Float32, h: Float32, failures: ptr<UInt32>) : Void {
+    print("rect", name, n\rect\x, n\rect\y, n\rect\w, n\rect\h)
+    let same: Bool = L/near(n\rect\x, x) && L/near(n\rect\y, y) &&
+                     L/near(n\rect\w, w) && L/near(n\rect\h, h)
+    L/check(name, same, failures)
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    let tree: ptr<UI/Tree> = cast<ptr<UI/Tree>>(&L/tree/mem[0])
+    let nodes: ptr<UI/Node> = cast<ptr<UI/Node>>(&L/arena[0])
+
+    // --- 1: window, padding, gap, grow, align, margins ----------------------
+    UI/Tree/init(tree, nodes, 128)
+    let top: Int32 = UI/Tree/add(tree, UI/Node/None, UI/Node/Kind/Column)
+    UI/Node/set/pad(&tree\nodes[top], 16.0, 16.0, 16.0, 16.0)
+    UI/Node/set/gap(&tree\nodes[top], 12.0)
+
+    let header: Int32 = UI/Tree/add(tree, top, UI/Node/Kind/Row)
+    UI/Node/set/measured(&tree\nodes[header], 0.0, 60.0)
+    UI/Node/set/pad(&tree\nodes[header], 10.0, 0.0, 10.0, 0.0)
+    UI/Node/set/gap(&tree\nodes[header], 8.0)
+    let title: Int32 = UI/Tree/add(tree, header, UI/Node/Kind/Text)
+    UI/Node/set/measured(&tree\nodes[title], 200.0, 24.0)
+    UI/Node/set/align(&tree\nodes[title], UI/Node/Align/Center)
+    let title/two: Int32 = UI/Tree/add(tree, header, UI/Node/Kind/Text)
+    UI/Node/set/measured(&tree\nodes[title/two], 100.0, 32.0)
+    UI/Node/set/align(&tree\nodes[title/two], UI/Node/Align/End)
+    let chip: Int32 = UI/Tree/add(tree, header, UI/Node/Kind/Button)
+    UI/Node/set/measured(&tree\nodes[chip], 80.0, 24.0)
+    UI/Node/set/align(&tree\nodes[chip], UI/Node/Align/Start)
+
+    let body: Int32 = UI/Tree/add(tree, top, UI/Node/Kind/Row)
+    UI/Node/set/grow(&tree\nodes[body], 1.0)
+    UI/Node/set/gap(&tree\nodes[body], 12.0)
+    let side: Int32 = UI/Tree/add(tree, body, UI/Node/Kind/Column)
+    UI/Node/set/measured(&tree\nodes[side], 200.0, 0.0)
+    let main: Int32 = UI/Tree/add(tree, body, UI/Node/Kind/Column)
+    UI/Node/set/grow(&tree\nodes[main], 1.0)
+    UI/Node/set/pad(&tree\nodes[main], 10.0, 10.0, 10.0, 10.0)
+    UI/Node/set/gap(&tree\nodes[main], 8.0)
+    let card: Int32 = UI/Tree/add(tree, main, UI/Node/Kind/Stack)
+    UI/Node/set/grow(&tree\nodes[card], 1.0)
+    let button: Int32 = UI/Tree/add(tree, card, UI/Node/Kind/Button)
+    UI/Node/set/measured(&tree\nodes[button], 120.0, 32.0)
+    UI/Node/set/align(&tree\nodes[button], UI/Node/Align/Center)
+    let footer: Int32 = UI/Tree/add(tree, top, UI/Node/Kind/Row)
+    UI/Node/set/measured(&tree\nodes[footer], 0.0, 32.0)
+
+    UI/Layout/run(tree, 800.0, 600.0)
+    print("layout 800x600")
+    L/rect(cast<ptr<UInt8>>("top"), &tree\nodes[top], 0.0, 0.0, 800.0, 600.0, &failures)
+    L/rect(cast<ptr<UInt8>>("header"), &tree\nodes[header], 16.0, 16.0, 768.0, 60.0, &failures)
+    L/rect(cast<ptr<UInt8>>("title"), &tree\nodes[title], 26.0, 34.0, 200.0, 24.0, &failures)
+    L/rect(cast<ptr<UInt8>>("title/two"), &tree\nodes[title/two], 234.0, 44.0, 100.0, 32.0, &failures)
+    L/rect(cast<ptr<UInt8>>("chip"), &tree\nodes[chip], 342.0, 16.0, 80.0, 24.0, &failures)
+    L/rect(cast<ptr<UInt8>>("body"), &tree\nodes[body], 16.0, 88.0, 768.0, 452.0, &failures)
+    L/rect(cast<ptr<UInt8>>("side"), &tree\nodes[side], 16.0, 88.0, 200.0, 452.0, &failures)
+    L/rect(cast<ptr<UInt8>>("main"), &tree\nodes[main], 228.0, 88.0, 556.0, 452.0, &failures)
+    L/rect(cast<ptr<UInt8>>("card"), &tree\nodes[card], 238.0, 98.0, 536.0, 432.0, &failures)
+    L/rect(cast<ptr<UInt8>>("button"), &tree\nodes[button], 446.0, 98.0, 120.0, 32.0, &failures)
+    L/rect(cast<ptr<UInt8>>("footer"), &tree\nodes[footer], 16.0, 552.0, 768.0, 32.0, &failures)
+
+    // --- 2: justify, min/max and cross alignment ----------------------------
+    UI/Tree/init(tree, nodes, 128)
+    let row: Int32 = UI/Tree/add(tree, UI/Node/None, UI/Node/Kind/Row)
+    UI/Node/set/justify(&tree\nodes[row], UI/Node/Justify/End)
+    let a: Int32 = UI/Tree/add(tree, row, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[a], 100.0, 20.0)
+    UI/Node/set/align(&tree\nodes[a], UI/Node/Align/Start)
+    let b: Int32 = UI/Tree/add(tree, row, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[b], 100.0, 20.0)
+    UI/Node/set/align(&tree\nodes[b], UI/Node/Align/Start)
+    UI/Layout/run(tree, 400.0, 100.0)
+    print("justify end")
+    L/rect(cast<ptr<UInt8>>("a/end"), &tree\nodes[a], 200.0, 0.0, 100.0, 20.0, &failures)
+    L/rect(cast<ptr<UInt8>>("b/end"), &tree\nodes[b], 300.0, 0.0, 100.0, 20.0, &failures)
+    UI/Node/set/justify(&tree\nodes[row], UI/Node/Justify/Center)
+    UI/Layout/run(tree, 400.0, 100.0)
+    print("justify center")
+    L/rect(cast<ptr<UInt8>>("a/center"), &tree\nodes[a], 100.0, 0.0, 100.0, 20.0, &failures)
+    L/rect(cast<ptr<UInt8>>("b/center"), &tree\nodes[b], 200.0, 0.0, 100.0, 20.0, &failures)
+
+    UI/Tree/init(tree, nodes, 128)
+    let row/two: Int32 = UI/Tree/add(tree, UI/Node/None, UI/Node/Kind/Row)
+    let big: Int32 = UI/Tree/add(tree, row/two, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[big], 500.0, 20.0)
+    UI/Node/set/max(&tree\nodes[big], 300.0, 0.0)
+    UI/Node/set/align(&tree\nodes[big], UI/Node/Align/Start)
+    let small: Int32 = UI/Tree/add(tree, row/two, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[small], 50.0, 20.0)
+    UI/Node/set/min(&tree\nodes[small], 80.0, 0.0)
+    UI/Node/set/align(&tree\nodes[small], UI/Node/Align/Start)
+    UI/Layout/run(tree, 800.0, 100.0)
+    print("min max")
+    L/rect(cast<ptr<UInt8>>("big/max"), &tree\nodes[big], 0.0, 0.0, 300.0, 20.0, &failures)
+    L/rect(cast<ptr<UInt8>>("small/min"), &tree\nodes[small], 300.0, 0.0, 80.0, 20.0, &failures)
+
+    UI/Tree/init(tree, nodes, 128)
+    let align/row: Int32 = UI/Tree/add(tree, UI/Node/None, UI/Node/Kind/Row)
+    let s1: Int32 = UI/Tree/add(tree, align/row, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[s1], 40.0, 20.0)
+    UI/Node/set/align(&tree\nodes[s1], UI/Node/Align/Start)
+    let s2: Int32 = UI/Tree/add(tree, align/row, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[s2], 40.0, 20.0)
+    UI/Node/set/align(&tree\nodes[s2], UI/Node/Align/Center)
+    let s3: Int32 = UI/Tree/add(tree, align/row, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[s3], 40.0, 20.0)
+    UI/Node/set/align(&tree\nodes[s3], UI/Node/Align/End)
+    let s4: Int32 = UI/Tree/add(tree, align/row, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[s4], 40.0, 20.0)
+    UI/Node/set/align(&tree\nodes[s4], UI/Node/Align/Stretch)
+    UI/Layout/run(tree, 400.0, 100.0)
+    print("align")
+    L/rect(cast<ptr<UInt8>>("start"), &tree\nodes[s1], 0.0, 0.0, 40.0, 20.0, &failures)
+    L/rect(cast<ptr<UInt8>>("center"), &tree\nodes[s2], 40.0, 40.0, 40.0, 20.0, &failures)
+    L/rect(cast<ptr<UInt8>>("end"), &tree\nodes[s3], 80.0, 80.0, 40.0, 20.0, &failures)
+    L/rect(cast<ptr<UInt8>>("stretch"), &tree\nodes[s4], 120.0, 0.0, 40.0, 100.0, &failures)
+
+    // --- 3: absolute overlay ------------------------------------------------
+    UI/Tree/init(tree, nodes, 128)
+    let abs/top: Int32 = UI/Tree/add(tree, UI/Node/None, UI/Node/Kind/Stack)
+    let dialog: Int32 = UI/Tree/add(tree, abs/top, UI/Node/Kind/Dialog)
+    UI/Node/set/measured(&tree\nodes[dialog], 200.0, 100.0)
+    UI/Node/set/absolute(&tree\nodes[dialog], 30.0, 20.0)
+    UI/Layout/run(tree, 400.0, 300.0)
+    print("absolute")
+    L/rect(cast<ptr<UInt8>>("dialog"), &tree\nodes[dialog], 30.0, 20.0, 200.0, 100.0, &failures)
+
+    // --- 4: scroll offset and clamping --------------------------------------
+    UI/Tree/init(tree, nodes, 128)
+    let scroll: Int32 = UI/Tree/add(tree, UI/Node/None, UI/Node/Kind/ScrollView)
+    let r0: Int32 = UI/Tree/add(tree, scroll, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[r0], 200.0, 60.0)
+    let r1: Int32 = UI/Tree/add(tree, scroll, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[r1], 200.0, 60.0)
+    let r2: Int32 = UI/Tree/add(tree, scroll, UI/Node/Kind/Stack)
+    UI/Node/set/measured(&tree\nodes[r2], 200.0, 60.0)
+    UI/Layout/run(tree, 200.0, 100.0)
+    print("scroll 0")
+    L/rect(cast<ptr<UInt8>>("r0/0"), &tree\nodes[r0], 0.0, 0.0, 200.0, 60.0, &failures)
+    L/rect(cast<ptr<UInt8>>("r2/0"), &tree\nodes[r2], 0.0, 120.0, 200.0, 60.0, &failures)
+    L/check(cast<ptr<UInt8>>("range/80"), L/near(tree\nodes[scroll]\scroll/range\h, 80.0), &failures)
+    tree\nodes[scroll]\scroll\y = 40.0
+    UI/Layout/run(tree, 200.0, 100.0)
+    print("scroll 40")
+    L/rect(cast<ptr<UInt8>>("r0/40"), &tree\nodes[r0], 0.0, -40.0, 200.0, 60.0, &failures)
+    L/rect(cast<ptr<UInt8>>("r1/40"), &tree\nodes[r1], 0.0, 20.0, 200.0, 60.0, &failures)
+    L/rect(cast<ptr<UInt8>>("r2/40"), &tree\nodes[r2], 0.0, 80.0, 200.0, 60.0, &failures)
+    tree\nodes[scroll]\scroll\y = 999.0
+    UI/Layout/run(tree, 200.0, 100.0)
+    print("scroll clamp")
+    L/check(cast<ptr<UInt8>>("clamp/80"), L/near(tree\nodes[scroll]\scroll\y, 80.0), &failures)
+    L/rect(cast<ptr<UInt8>>("r0/clamp"), &tree\nodes[r0], 0.0, -80.0, 200.0, 60.0, &failures)
+    L/rect(cast<ptr<UInt8>>("r2/clamp"), &tree\nodes[r2], 0.0, 40.0, 200.0, 60.0, &failures)
+
+    // --- 5: measured text values are used verbatim -------------------------
+    UI/Tree/init(tree, nodes, 128)
+    let text/top: Int32 = UI/Tree/add(tree, UI/Node/None, UI/Node/Kind/Column)
+    let label: Int32 = UI/Tree/add(tree, text/top, UI/Node/Kind/Text)
+    UI/Node/set/text(&tree\nodes[label], cast<ptr<UInt8>>("measured"), 8)
+    UI/Node/set/measured(&tree\nodes[label], 123.0, 19.0)
+    UI/Layout/run(tree, 400.0, 100.0)
+    print("measured")
+    L/rect(cast<ptr<UInt8>>("label"), &tree\nodes[label], 0.0, 0.0, 123.0, 19.0, &failures)
+
+    if failures == 0 {
+        print("RESULT PASS")
+        return 0
+    }
+    print("RESULT FAIL", failures)
+    return 1
+}

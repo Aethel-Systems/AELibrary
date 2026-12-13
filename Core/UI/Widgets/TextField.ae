@@ -1,0 +1,97 @@
+// AELibrary/Core/UI/Widgets/TextField - single/multi-line text entry.
+//
+// The widget never allocates: `UI/Widgets/TextField/add/buffer` binds a caller
+// supplied UTF-8 buffer, and all edits go through UI/Event/Text/... helpers.
+
+import CORE\String
+import CORE\UI\Types
+import CORE\UI\Node
+import CORE\UI\Theme
+import CORE\UI\Event
+
+func UI/Widgets/TextField/add(tree: ptr<UI/Tree>, parent: Int32, placeholder: ptr<UInt8>) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/TextField)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Theme/style(UI/Theme/Text/Body, &n\style)
+    UI/Node/set/measured(n, 240.0, 32.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    UI/Node/set/placeholder(n, placeholder, Str/Len(placeholder) as UInt32)
+    n\radius = 6.0
+    return index
+}
+
+func UI/Widgets/TextField/add/buffer(tree: ptr<UI/Tree>, parent: Int32, placeholder: ptr<UInt8>,
+                                    buffer: ptr<UInt8>, capacity: UInt32, length: UInt32) : Int32 {
+    let index: Int32 = UI/Widgets/TextField/add(tree, parent, placeholder)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Node/bind/text(n, buffer, length, capacity)
+    n\caret = length as Int32
+    n\anchor = n\caret
+    return index
+}
+
+func UI/Widgets/TextField/insert(tree: ptr<UI/Tree>, index: Int32, text: ptr<UInt8>, length: UInt32) : Bool {
+    return UI/Event/Text/insert(tree, index, text, length)
+}
+
+func UI/Widgets/TextField/backspace(tree: ptr<UI/Tree>, index: Int32) : Bool {
+    return UI/Event/Text/backspace(tree, index)
+}
+
+func UI/Widgets/TextField/delete(tree: ptr<UI/Tree>, index: Int32) : Bool {
+    return UI/Event/Text/delete(tree, index)
+}
+
+func UI/Widgets/TextField/selection/set(tree: ptr<UI/Tree>, index: Int32, start: Int32, end: Int32) : Bool {
+    return UI/Event/Text/selection/set(tree, index, start, end)
+}
+
+func UI/Widgets/TextField/selection/clear(tree: ptr<UI/Tree>, index: Int32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    tree\nodes[index]\anchor = tree\nodes[index]\caret
+    return true
+}
+
+func UI/Widgets/TextField/caret/set(tree: ptr<UI/Tree>, index: Int32, caret: Int32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if caret < 0 {
+        caret = 0
+    }
+    if caret as UInt32 > n\text/length {
+        caret = n\text/length as Int32
+    }
+    n\caret = caret
+    n\anchor = caret
+    return true
+}
+
+func UI/Widgets/TextField/placeholder/set(tree: ptr<UI/Tree>, index: Int32, text: ptr<UInt8>) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Node/set/placeholder(&tree\nodes[index], text, Str/Len(text) as UInt32)
+    return true
+}
+
+func UI/Widgets/TextField/bind(tree: ptr<UI/Tree>, index: Int32, buffer: ptr<UInt8>,
+                               capacity: UInt32, length: UInt32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    UI/Node/bind/text(n, buffer, length, capacity)
+    n\caret = length as Int32
+    n\anchor = n\caret
+    return true
+}

@@ -1,0 +1,1094 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/Event - hit testing, input state and action synthesis.
+//
+// The backend hands Core a UI/Event; dispatch mutates hover/press/focus/scroll
+// state and appends UI/Action records into caller storage.  There are no
+// callbacks: the application drains actions after the call.  Text-field editing
+// works on the caller-supplied UTF-8 buffer (Node.text with Node.text/capacity).
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Types
+import CORE\UI\Node
+
+let UI/Event/Flag/Consumed: UInt32 = 1
+let UI/Event/Flag/Redraw: UInt32 = 2
+
+@packed
+struct UI/Caret {
+    caret: Int32
+    anchor: Int32
+}
+
+// --- UTF-8 navigation --------------------------------------------------------
+
+func UI/Event/utf8/next(text: ptr<UInt8>, length: UInt32, index: Int32) : Int32 {
+    if index < 0 {
+        return 0
+    }
+    if index as UInt32 >= length {
+        return length as Int32
+    }
+    var i: Int32 = index + 1
+    while i < length as Int32 {
+        if (text[i] & 0xC0) != 0x80 {
+            break
+        }
+        i = i + 1
+    }
+    return i
+}
+
+func UI/Event/utf8/prev(text: ptr<UInt8>, length: UInt32, index: Int32) : Int32 {
+    if index <= 0 {
+        return 0
+    }
+    if index as UInt32 > length {
+        index = length as Int32
+    }
+    var i: Int32 = index - 1
+    while i > 0 {
+        if (text[i] & 0xC0) != 0x80 {
+            break
+        }
+        i = i - 1
+    }
+    return i
+}
+
+func UI/Event/utf8/snap(text: ptr<UInt8>, length: UInt32, index: Int32) : Int32 {
+    var i: Int32 = index
+    if i < 0 {
+        i = 0
+    }
+    if i as UInt32 > length {
+        i = length as Int32
+    }
+    while i > 0 && i < length as Int32 {
+        if (text[i] & 0xC0) != 0x80 {
+            break
+        }
+        i = i - 1
+    }
+    return i
+}
+
+func UI/Event/utf8/encode(codepoint: UInt32, out: ptr<UInt8>) : UInt32 {
+    if codepoint < 0x80 {
+        out[0] = codepoint as UInt8
+        return 1
+    }
+    if codepoint < 0x800 {
+        out[0] = (0xC0 | (codepoint >> 6)) as UInt8
+        out[1] = (0x80 | (codepoint & 0x3F)) as UInt8
+        return 2
+    }
+    if codepoint < 0x10000 {
+        out[0] = (0xE0 | (codepoint >> 12)) as UInt8
+        out[1] = (0x80 | ((codepoint >> 6) & 0x3F)) as UInt8
+        out[2] = (0x80 | (codepoint & 0x3F)) as UInt8
+        return 3
+    }
+    out[0] = (0xF0 | (codepoint >> 18)) as UInt8
+    out[1] = (0x80 | ((codepoint >> 12) & 0x3F)) as UInt8
+    out[2] = (0x80 | ((codepoint >> 6) & 0x3F)) as UInt8
+    out[3] = (0x80 | (codepoint & 0x3F)) as UInt8
+    return 4
+}
+
+// --- focus -------------------------------------------------------------------
+
+func UI/Event/focus/set(tree: ptr<UI/Tree>, index: Int32) : Void {
+    if tree == nil || tree\nodes == nil {
+        return
+    }
+    if tree\focus == index {
+        if UI/Node/valid(tree, index) {
+            UI/Node/set/state(&tree\nodes[index], UI/Node/State/Focus, true)
+        }
+        return
+    }
+    if UI/Node/valid(tree, tree\focus) {
+        UI/Node/set/state(&tree\nodes[tree\focus], UI/Node/State/Focus, false)
+        if tree\nodes[tree\focus]\kind == UI/Node/Kind/TextField {
+            UI/Node/set/state(&tree\nodes[tree\focus], UI/Node/State/Editing, false)
+        }
+    }
+    tree\focus = index
+    if UI/Node/valid(tree, index) {
+        UI/Node/set/state(&tree\nodes[index], UI/Node/State/Focus, true)
+    }
+}
+
+// Nearest ancestor (inclusive) that can receive keyboard focus.
+func UI/Event/focus/target(tree: ptr<UI/Tree>, index: Int32) : Int32 {
+    var cur: Int32 = index
+    while cur != UI/Node/None && cur >= 0 {
+        if !UI/Node/valid(tree, cur) {
+            return UI/Node/None
+        }
+        let n: ptr<UI/Node> = &tree\nodes[cur]
+        if (n\flags & UI/Node/Flag/Focusable) != 0 && (n\flags & UI/Node/Flag/Disabled) == 0 {
+            return cur
+        }
+        cur = n\parent
+    }
+    return UI/Node/None
+}
+
+func UI/Event/bar/ancestor(tree: ptr<UI/Tree>, index: Int32) : Int32 {
+    var cur: Int32 = index
+    while cur != UI/Node/None && cur >= 0 {
+        if !UI/Node/valid(tree, cur) {
+            return UI/Node/None
+        }
+        let kind: UInt32 = tree\nodes[cur]\kind
+        if kind == UI/Node/Kind/TabBar || kind == UI/Node/Kind/Sidebar ||
+           kind == UI/Node/Kind/Navigation || kind == UI/Node/Kind/Menu {
+            return cur
+        }
+        cur = tree\nodes[cur]\parent
+    }
+    return UI/Node/None
+}
+
+func UI/Event/interactive/kind(kind: UInt32) : Bool {
+    if kind == UI/Node/Kind/Button || kind == UI/Node/Kind/IconButton ||
+       kind == UI/Node/Kind/Toggle || kind == UI/Node/Kind/Checkbox ||
+       kind == UI/Node/Kind/Radio || kind == UI/Node/Kind/Slider ||
+       kind == UI/Node/Kind/TextField {
+        return true
+    }
+    return false
+}
+
+// Resolve a raw hit to the node that owns the interaction: the item row of a
+// tab bar/sidebar/menu, or the nearest interactive ancestor (a Button label is
+// still the Button).
+func UI/Event/press/target(tree: ptr<UI/Tree>, index: Int32) : Int32 {
+    if !UI/Node/valid(tree, index) {
+        return UI/Node/None
+    }
+    let bar: Int32 = UI/Event/bar/ancestor(tree, index)
+    if bar != UI/Node/None && bar != index {
+        var item: Int32 = index
+        while item != UI/Node/None && tree\nodes[item]\parent != bar {
+            item = tree\nodes[item]\parent
+        }
+        if item != UI/Node/None {
+            return item
+        }
+    }
+    var cur: Int32 = index
+    while cur != UI/Node/None && cur >= 0 {
+        if UI/Event/interactive/kind(tree\nodes[cur]\kind) {
+            return cur
+        }
+        cur = tree\nodes[cur]\parent
+    }
+    return index
+}
+
+func UI/Event/value/clamp(n: ptr<UI/Node>) : Void {
+    if n\kind == UI/Node/Kind/Slider {
+        if n\value < n\value/min {
+            n\value = n\value/min
+        }
+        if n\value > n\value/max {
+            n\value = n\value/max
+        }
+    }
+}
+
+// --- hit testing -------------------------------------------------------------
+
+func UI/Event/hit(tree: ptr<UI/Tree>, x: Float32, y: Float32) : Int32 {
+    if tree == nil || tree\nodes == nil {
+        return UI/Node/None
+    }
+    if tree\top == UI/Node/None || !UI/Node/valid(tree, tree\top) {
+        return UI/Node/None
+    }
+    var clip: UI/Rect
+    UI/Rect/init(&clip, tree\nodes[tree\top]\rect\x, tree\nodes[tree\top]\rect\y,
+                 tree\nodes[tree\top]\rect\w, tree\nodes[tree\top]\rect\h)
+    return UI/Event/hit/node(tree, tree\top, x, y, &clip)
+}
+
+func UI/Event/hit/node(tree: ptr<UI/Tree>, index: Int32, x: Float32, y: Float32,
+                       clip: ptr<UI/Rect>) : Int32 {
+    if !UI/Node/valid(tree, index) {
+        return UI/Node/None
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if !UI/Node/visible(n) {
+        return UI/Node/None
+    }
+    var inside: Bool = UI/Rect/contains(&n\rect, x, y)
+    var inside/clip: Bool = UI/Rect/contains(clip, x, y)
+    if !inside/clip {
+        return UI/Node/None
+    }
+    if n\parent != UI/Node/None && !inside {
+        return UI/Node/None
+    }
+
+    var best: Int32 = UI/Node/None
+    var best/z: Int32 = -2147483648
+    var child: Int32 = n\first/child
+    while child != UI/Node/None {
+        let c: ptr<UI/Node> = &tree\nodes[child]
+        if UI/Node/visible(c) {
+            var sub: Int32 = UI/Node/None
+            let is/scroll: Bool = n\kind == UI/Node/Kind/ScrollView || n\kind == UI/Node/Kind/ListView
+            if is/scroll {
+                var content: UI/Rect
+                UI/Rect/init(&content, n\rect\x + n\padding\left, n\rect\y + n\padding\top,
+                             n\rect\w - n\padding\left - n\padding\right,
+                             n\rect\h - n\padding\top - n\padding\bottom)
+                if UI/Rect/contains(&content, x, y) {
+                    var next/clip: UI/Rect
+                    if UI/Event/clip/merge(clip, &content, &next/clip) {
+                        sub = UI/Event/hit/node(tree, child, x, y, &next/clip)
+                    }
+                }
+            } else {
+                sub = UI/Event/hit/node(tree, child, x, y, clip)
+            }
+            if sub != UI/Node/None {
+                let sz: Int32 = c\z
+                if best == UI/Node/None || sz > best/z || (sz == best/z && sub > best) {
+                    best = sub
+                    best/z = sz
+                }
+            }
+        }
+        child = c\next/sibling
+    }
+    if best != UI/Node/None {
+        return best
+    }
+    if inside {
+        return index
+    }
+    return UI/Node/None
+}
+
+func UI/Event/clip/merge(a: ptr<UI/Rect>, b: ptr<UI/Rect>, out: ptr<UI/Rect>) : Bool {
+    var x1: Float32 = a\x
+    if b\x > x1 {
+        x1 = b\x
+    }
+    var y1: Float32 = a\y
+    if b\y > y1 {
+        y1 = b\y
+    }
+    var x2: Float32 = a\x + a\w
+    if b\x + b\w < x2 {
+        x2 = b\x + b\w
+    }
+    var y2: Float32 = a\y + a\h
+    if b\y + b\h < y2 {
+        y2 = b\y + b\h
+    }
+    if x2 <= x1 || y2 <= y1 {
+        UI/Rect/init(out, 0.0, 0.0, 0.0, 0.0)
+        return false
+    }
+    UI/Rect/init(out, x1, y1, x2 - x1, y2 - y1)
+    return true
+}
+
+// --- action queue ------------------------------------------------------------
+
+func UI/Event/action(push: ptr<UI/Action>, capacity: UInt32, count: ptr<UInt32>,
+                     kind: UInt32, id: UInt32, value: Float32,
+                     text: ptr<UInt8>, length: UInt32,
+                     sel/start: Int32, sel/end: Int32) : Bool {
+    if count == nil || push == nil {
+        return false
+    }
+    if *count >= capacity {
+        return false
+    }
+    let a: ptr<UI/Action> = &push[*count]
+    a\kind = kind
+    a\id = id
+    a\value = value
+    a\pad = 0
+    a\text = text
+    a\text/length = length
+    a\selection/start = sel/start
+    a\selection/end = sel/end
+    count[0] = count[0] + 1
+    return true
+}
+
+func UI/Event/action/change(tree: ptr<UI/Tree>, index: Int32, actions: ptr<UI/Action>,
+                            capacity: UInt32, count: ptr<UInt32>) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    return UI/Event/action(actions, capacity, count, UI/Action/Change, n\id, n\value,
+                           n\text, n\text/length, n\caret, n\anchor)
+}
+
+// --- scrolling ---------------------------------------------------------------
+
+func UI/Event/find/scroll(tree: ptr<UI/Tree>, index: Int32) : Int32 {
+    var cur: Int32 = index
+    while cur != UI/Node/None && cur >= 0 {
+        if !UI/Node/valid(tree, cur) {
+            return UI/Node/None
+        }
+        let n: ptr<UI/Node> = &tree\nodes[cur]
+        if n\kind == UI/Node/Kind/ScrollView || n\kind == UI/Node/Kind/ListView {
+            return cur
+        }
+        cur = n\parent
+    }
+    return UI/Node/None
+}
+
+func UI/Event/scroll/by(tree: ptr<UI/Tree>, index: Int32, dx: Float32, dy: Float32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    let old/x: Float32 = n\scroll\x
+    let old/y: Float32 = n\scroll\y
+    n\scroll\x = n\scroll\x + dx
+    n\scroll\y = n\scroll\y + dy
+    UI/Node/scroll/limit(n)
+    n\scroll/target\x = n\scroll\x
+    n\scroll/target\y = n\scroll\y
+    return n\scroll\x != old/x || n\scroll\y != old/y
+}
+
+// --- text editing ------------------------------------------------------------
+
+func UI/Event/Text/delete/range(tree: ptr<UI/Tree>, index: Int32, start: Int32, end: Int32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if n\text == nil {
+        return false
+    }
+    var a: Int32 = start
+    var b: Int32 = end
+    if a > b {
+        a = end
+        b = start
+    }
+    if a < 0 {
+        a = 0
+    }
+    if b as UInt32 > n\text/length {
+        b = n\text/length as Int32
+    }
+    if a >= b {
+        return false
+    }
+    var i: Int32 = b
+    while i < n\text/length as Int32 {
+        n\text[(i - (b - a)) as UInt32] = n\text[i as UInt32]
+        i = i + 1
+    }
+    n\text/length = n\text/length - ((b - a) as UInt32)
+    n\caret = a
+    n\anchor = a
+    return true
+}
+
+func UI/Event/Text/insert(tree: ptr<UI/Tree>, index: Int32, text: ptr<UInt8>, length: UInt32) : Bool {
+    if !UI/Node/valid(tree, index) || text == nil {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if n\text == nil {
+        return false
+    }
+    if n\text/capacity == 0 {
+        return false
+    }
+    var start: Int32 = n\caret
+    var end: Int32 = n\anchor
+    if start > end {
+        start = n\anchor
+        end = n\caret
+    }
+    if start != end {
+        UI/Event/Text/delete/range(tree, index, start, end)
+    }
+    if n\caret < 0 {
+        n\caret = 0
+    }
+    if n\caret as UInt32 > n\text/length {
+        n\caret = n\text/length as Int32
+    }
+    if n\text/length + length > n\text/capacity {
+        return false
+    }
+    var i: Int32 = n\text/length as Int32
+    while i > n\caret {
+        n\text[(i + length as Int32 - 1) as UInt32] = n\text[(i - 1) as UInt32]
+        i = i - 1
+    }
+    i = 0
+    while i < length as Int32 {
+        n\text[(n\caret + i) as UInt32] = text[i as UInt32]
+        i = i + 1
+    }
+    n\text/length = n\text/length + length
+    n\caret = n\caret + length as Int32
+    n\anchor = n\caret
+    return true
+}
+
+func UI/Event/Text/codepoint(tree: ptr<UI/Tree>, index: Int32, codepoint: UInt32) : Bool {
+    var buffer: [4]UInt8
+    let count: UInt32 = UI/Event/utf8/encode(codepoint, &buffer[0])
+    return UI/Event/Text/insert(tree, index, &buffer[0], count)
+}
+
+func UI/Event/Text/backspace(tree: ptr<UI/Tree>, index: Int32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if n\caret != n\anchor {
+        var a: Int32 = n\caret
+        var b: Int32 = n\anchor
+        if a > b {
+            a = n\anchor
+            b = n\caret
+        }
+        return UI/Event/Text/delete/range(tree, index, a, b)
+    }
+    if n\caret <= 0 || n\text == nil {
+        return false
+    }
+    let from: Int32 = UI/Event/utf8/prev(n\text, n\text/length, n\caret)
+    return UI/Event/Text/delete/range(tree, index, from, n\caret)
+}
+
+func UI/Event/Text/delete(tree: ptr<UI/Tree>, index: Int32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if n\caret != n\anchor {
+        var a: Int32 = n\caret
+        var b: Int32 = n\anchor
+        if a > b {
+            a = n\anchor
+            b = n\caret
+        }
+        return UI/Event/Text/delete/range(tree, index, a, b)
+    }
+    if n\text == nil || n\caret as UInt32 >= n\text/length {
+        return false
+    }
+    let to: Int32 = UI/Event/utf8/next(n\text, n\text/length, n\caret)
+    return UI/Event/Text/delete/range(tree, index, n\caret, to)
+}
+
+func UI/Event/Text/move(tree: ptr<UI/Tree>, index: Int32, direction: Int32, extend: Bool) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if n\text == nil {
+        return false
+    }
+    if !extend && n\caret != n\anchor {
+        if direction < 0 {
+            n\caret = UI/Event/utf8/prev(n\text, n\text/length, n\caret)
+            n\anchor = n\caret
+            return true
+        }
+        if direction > 0 {
+            n\caret = UI/Event/utf8/next(n\text, n\text/length, n\caret)
+            n\anchor = n\caret
+            return true
+        }
+    }
+    if direction < 0 {
+        n\caret = UI/Event/utf8/prev(n\text, n\text/length, n\caret)
+    } else if direction > 0 {
+        n\caret = UI/Event/utf8/next(n\text, n\text/length, n\caret)
+    } else {
+        n\caret = 0
+    }
+    if !extend {
+        n\anchor = n\caret
+    }
+    return true
+}
+
+func UI/Event/Text/home(tree: ptr<UI/Tree>, index: Int32, extend: Bool) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    tree\nodes[index]\caret = 0
+    if !extend {
+        tree\nodes[index]\anchor = 0
+    }
+    return true
+}
+
+func UI/Event/Text/end(tree: ptr<UI/Tree>, index: Int32, extend: Bool) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    tree\nodes[index]\caret = tree\nodes[index]\text/length as Int32
+    if !extend {
+        tree\nodes[index]\anchor = tree\nodes[index]\caret
+    }
+    return true
+}
+
+func UI/Event/Text/selection/set(tree: ptr<UI/Tree>, index: Int32, start: Int32, end: Int32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    var a: Int32 = start
+    var b: Int32 = end
+    if a < 0 {
+        a = 0
+    }
+    if b < 0 {
+        b = 0
+    }
+    if a as UInt32 > tree\nodes[index]\text/length {
+        a = tree\nodes[index]\text/length as Int32
+    }
+    if b as UInt32 > tree\nodes[index]\text/length {
+        b = tree\nodes[index]\text/length as Int32
+    }
+    tree\nodes[index]\anchor = a
+    tree\nodes[index]\caret = b
+    return true
+}
+
+func UI/Event/Text/caret/from/x(tree: ptr<UI/Tree>, index: Int32, x: Float32) : Int32 {
+    if !UI/Node/valid(tree, index) {
+        return 0
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if n\text == nil || n\style\size <= 0.0 {
+        return 0
+    }
+    let left: Float32 = n\rect\x + 10.0
+    let char/w: Float32 = n\style\size * 0.55
+    var index/x: Float32 = (x - left) ÷ char/w
+    if index/x < 0.0 {
+        index/x = 0.0
+    }
+    var at: Int32 = index/x as Int32
+    if at as UInt32 > n\text/length {
+        at = n\text/length as Int32
+    }
+    return UI/Event/utf8/snap(n\text, n\text/length, at)
+}
+
+// --- IME ---------------------------------------------------------------------
+
+func UI/Event/Ime/commit(tree: ptr<UI/Tree>, index: Int32, text: ptr<UInt8>, length: UInt32) : Bool {
+    return UI/Event/Text/insert(tree, index, text, length)
+}
+
+// --- slider ------------------------------------------------------------------
+
+func UI/Event/slider/value(tree: ptr<UI/Tree>, index: Int32, x: Float32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    var norm: Float32 = 0.0
+    if n\rect\w > 0.0 {
+        norm = (x - n\rect\x) ÷ n\rect\w
+    }
+    if norm < 0.0 {
+        norm = 0.0
+    }
+    if norm > 1.0 {
+        norm = 1.0
+    }
+    let old: Float32 = n\value
+    n\value = n\value/min + norm * (n\value/max - n\value/min)
+    if n\value/step > 0.0 {
+        let steps: Float32 = (n\value - n\value/min) ÷ n\value/step
+        let rounded: Float32 = (steps as Int32) as Float32
+        n\value = n\value/min + rounded * n\value/step
+    }
+    if n\value < n\value/min {
+        n\value = n\value/min
+    }
+    if n\value > n\value/max {
+        n\value = n\value/max
+    }
+    return n\value != old
+}
+
+// --- dispatch helpers --------------------------------------------------------
+
+func UI/Event/hover/set(tree: ptr<UI/Tree>, index: Int32) : Bool {
+    if tree\hover == index {
+        return false
+    }
+    if UI/Node/valid(tree, tree\hover) {
+        UI/Node/set/state(&tree\nodes[tree\hover], UI/Node/State/Hover, false)
+    }
+    tree\hover = index
+    if UI/Node/valid(tree, index) {
+        UI/Node/set/state(&tree\nodes[index], UI/Node/State/Hover, true)
+    }
+    return true
+}
+
+func UI/Event/press/set(tree: ptr<UI/Tree>, index: Int32, value: Bool) : Void {
+    if UI/Node/valid(tree, index) {
+        UI/Node/set/state(&tree\nodes[index], UI/Node/State/Press, value)
+    }
+}
+
+func UI/Event/parent/ordinal(tree: ptr<UI/Tree>, parent: Int32, index: Int32) : UInt32 {
+    var child: Int32 = tree\nodes[parent]\first/child
+    var at: UInt32 = 0
+    while child != UI/Node/None {
+        if child == index {
+            return at
+        }
+        at = at + 1
+        child = tree\nodes[child]\next/sibling
+    }
+    return 0
+}
+
+func UI/Event/activate(tree: ptr<UI/Tree>, index: Int32, actions: ptr<UI/Action>,
+                       capacity: UInt32, count: ptr<UInt32>) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    if (n\flags & UI/Node/Flag/Disabled) != 0 {
+        return false
+    }
+    if n\kind == UI/Node/Kind/Toggle || n\kind == UI/Node/Kind/Checkbox {
+        let next: Bool = (n\flags & UI/Node/Flag/Checked) == 0
+        UI/Node/set/flag(n, UI/Node/Flag/Checked, next)
+        var value: Float32 = 0.0
+        if next {
+            value = 1.0
+        }
+        return UI/Event/action(actions, capacity, count, UI/Action/Toggle, n\id, value, nil, 0, 0, 0)
+    }
+    if n\kind == UI/Node/Kind/Radio {
+        let parent: Int32 = n\parent
+        if parent != UI/Node/None {
+            var child: Int32 = tree\nodes[parent]\first/child
+            while child != UI/Node/None {
+                if tree\nodes[child]\kind == UI/Node/Kind/Radio {
+                    UI/Node/set/flag(&tree\nodes[child], UI/Node/Flag/Checked, false)
+                }
+                child = tree\nodes[child]\next/sibling
+            }
+        }
+        UI/Node/set/flag(n, UI/Node/Flag/Checked, true)
+        return UI/Event/action(actions, capacity, count, UI/Action/Toggle, n\id, 1.0, nil, 0, 0, 0)
+    }
+    if n\kind == UI/Node/Kind/TabBar || n\kind == UI/Node/Kind/Sidebar || n\kind == UI/Node/Kind/Navigation {
+        return true
+    }
+    if n\kind == UI/Node/Kind/TextField {
+        return UI/Event/action(actions, capacity, count, UI/Action/Submit, n\id, n\value,
+                               n\text, n\text/length, n\caret, n\anchor)
+    }
+    return UI/Event/action(actions, capacity, count, UI/Action/Click, n\id, n\value, nil, 0, 0, 0)
+}
+
+func UI/Event/select/item(tree: ptr<UI/Tree>, parent: Int32, child: Int32,
+                          actions: ptr<UI/Action>, capacity: UInt32, count: ptr<UInt32>) : Bool {
+    if !UI/Node/valid(tree, parent) || !UI/Node/valid(tree, child) {
+        return false
+    }
+    let p: ptr<UI/Node> = &tree\nodes[parent]
+    let ordinal: UInt32 = UI/Event/parent/ordinal(tree, parent, child)
+    p\select = ordinal
+    var cursor: Int32 = p\first/child
+    while cursor != UI/Node/None {
+        UI/Node/set/state(&tree\nodes[cursor], UI/Node/State/Selected, cursor == child)
+        cursor = tree\nodes[cursor]\next/sibling
+    }
+    return UI/Event/action(actions, capacity, count, UI/Action/Select, p\id, ordinal as Float32,
+                           nil, 0, 0, 0)
+}
+
+func UI/Event/menu/select(tree: ptr<UI/Tree>, menu: Int32, item: Int32,
+                          actions: ptr<UI/Action>, capacity: UInt32, count: ptr<UInt32>) : Bool {
+    if !UI/Node/valid(tree, menu) || !UI/Node/valid(tree, item) {
+        return false
+    }
+    UI/Node/set/state(&tree\nodes[menu], UI/Node/State/Open, false)
+    UI/Node/set/flag(&tree\nodes[menu], UI/Node/Flag/Hidden, true)
+    let ordinal: UInt32 = UI/Event/parent/ordinal(tree, menu, item)
+    return UI/Event/action(actions, capacity, count, UI/Action/Select, tree\nodes[menu]\id,
+                           ordinal as Float32, tree\nodes[item]\text, tree\nodes[item]\text/length, 0, 0)
+}
+
+func UI/Event/key/focus/tree(tree: ptr<UI/Tree>, backwards: Bool) : Bool {
+    if tree == nil || tree\nodes == nil {
+        return false
+    }
+    var next: Int32 = UI/Node/None
+    if tree\focus == UI/Node/None {
+        next = UI/Tree/first/focusable(tree)
+    } else {
+        next = UI/Tree/focusable/after(tree, tree\focus, backwards)
+    }
+    if next == UI/Node/None {
+        return false
+    }
+    UI/Event/focus/set(tree, next)
+    return true
+}
+
+func UI/Event/wheel(tree: ptr<UI/Tree>, ev: ptr<UI/Event>, actions: ptr<UI/Action>,
+                    capacity: UInt32, count: ptr<UInt32>) : Bool {
+    let hit: Int32 = UI/Event/hit(tree, ev\x, ev\y)
+    if hit == UI/Node/None {
+        return false
+    }
+    let scroll: Int32 = UI/Event/find/scroll(tree, hit)
+    if scroll == UI/Node/None {
+        return false
+    }
+    var dy: Float32 = ev\dy * 48.0
+    if dy == 0.0 {
+        dy = -48.0
+    }
+    let changed: Bool = UI/Event/scroll/by(tree, scroll, 0.0, dy)
+    if changed {
+        if !UI/Event/action(actions, capacity, count, UI/Action/Scroll, tree\nodes[scroll]\id,
+                            tree\nodes[scroll]\scroll\y, nil, 0, 0, 0) {
+            return false
+        }
+    }
+    return true
+}
+
+// --- dispatch ----------------------------------------------------------------
+
+func UI/Event/dispatch(tree: ptr<UI/Tree>, ev: ptr<UI/Event>, actions: ptr<UI/Action>,
+                       capacity: UInt32, count: ptr<UInt32>) : Bool {
+    if tree == nil || tree\nodes == nil || ev == nil || count == nil {
+        return false
+    }
+    if ev\kind == UI/Event/None {
+        return false
+    }
+    count[0] = 0
+
+    if ev\kind == UI/Event/Mouse/Move {
+        let hit: Int32 = UI/Event/hit(tree, ev\x, ev\y)
+        let target: Int32 = UI/Event/press/target(tree, hit)
+        var changed: Bool = UI/Event/hover/set(tree, target)
+        if tree\active != UI/Node/None && UI/Node/valid(tree, tree\active) {
+            let active: ptr<UI/Node> = &tree\nodes[tree\active]
+            if active\kind == UI/Node/Kind/Slider && UI/Node/has/state(active, UI/Node/State/Dragging) {
+                if UI/Event/slider/value(tree, tree\active, ev\x) {
+                    UI/Event/action/change(tree, tree\active, actions, capacity, count)
+                    changed = true
+                }
+            }
+        }
+        return changed || hit != UI/Node/None
+    }
+
+    if ev\kind == UI/Event/Mouse/Down {
+        let hit: Int32 = UI/Event/hit(tree, ev\x, ev\y)
+        if hit == UI/Node/None {
+            return false
+        }
+        let target: Int32 = UI/Event/press/target(tree, hit)
+        let focus: Int32 = UI/Event/focus/target(tree, target)
+        if focus != UI/Node/None {
+            UI/Event/focus/set(tree, focus)
+        }
+        tree\press = target
+        tree\clicked = target
+        UI/Event/press/set(tree, target, true)
+        let n: ptr<UI/Node> = &tree\nodes[target]
+        if n\kind == UI/Node/Kind/Slider {
+            tree\active = target
+            UI/Node/set/state(n, UI/Node/State/Dragging, true)
+            if UI/Event/slider/value(tree, target, ev\x) {
+                UI/Event/action/change(tree, target, actions, capacity, count)
+            }
+            return true
+        }
+        if n\kind == UI/Node/Kind/TextField {
+            tree\active = target
+            UI/Node/set/state(n, UI/Node/State/Editing, true)
+            n\caret = UI/Event/Text/caret/from/x(tree, target, ev\x)
+            n\anchor = n\caret
+            UI/Event/action/change(tree, target, actions, capacity, count)
+            return true
+        }
+        return true
+    }
+
+    if ev\kind == UI/Event/Mouse/Up {
+        let hit: Int32 = UI/Event/hit(tree, ev\x, ev\y)
+        let pressed: Int32 = tree\press
+        if UI/Node/valid(tree, pressed) {
+            UI/Event/press/set(tree, pressed, false)
+            let n: ptr<UI/Node> = &tree\nodes[pressed]
+            if n\kind == UI/Node/Kind/Slider {
+                UI/Node/set/state(n, UI/Node/State/Dragging, false)
+                tree\active = UI/Node/None
+            }
+            let target: Int32 = UI/Event/press/target(tree, hit)
+            if target == pressed || (hit != UI/Node/None && hit != pressed && tree\nodes[hit]\parent == pressed) {
+                let parent: Int32 = n\parent
+                var handled: Bool = false
+                if parent != UI/Node/None && UI/Node/valid(tree, parent) {
+                    let p: ptr<UI/Node> = &tree\nodes[parent]
+                    if p\kind == UI/Node/Kind/Menu {
+                        handled = UI/Event/menu/select(tree, parent, pressed, actions, capacity, count)
+                    } else if p\kind == UI/Node/Kind/TabBar || p\kind == UI/Node/Kind/Sidebar ||
+                              p\kind == UI/Node/Kind/Navigation {
+                        handled = UI/Event/select/item(tree, parent, pressed, actions, capacity, count)
+                    }
+                }
+                if !handled && (n\kind == UI/Node/Kind/Toggle || n\kind == UI/Node/Kind/Checkbox ||
+                   n\kind == UI/Node/Kind/Radio || n\kind == UI/Node/Kind/Button ||
+                   n\kind == UI/Node/Kind/IconButton) {
+                    UI/Event/activate(tree, pressed, actions, capacity, count)
+                } else if n\kind == UI/Node/Kind/Slider || n\kind == UI/Node/Kind/TextField {
+                    // Drag/click already applied on Mouse/Down.
+                } else if !handled {
+                    UI/Event/action(actions, capacity, count, UI/Action/Click, n\id, n\value, nil, 0, 0, 0)
+                }
+            }
+        }
+        tree\press = UI/Node/None
+        return true
+    }
+
+    if ev\kind == UI/Event/Mouse/Leave {
+        let had: Bool = tree\hover != UI/Node/None
+        UI/Event/hover/set(tree, UI/Node/None)
+        return had
+    }
+
+    if ev\kind == UI/Event/Mouse/Wheel {
+        return UI/Event/wheel(tree, ev, actions, capacity, count)
+    }
+
+    if ev\kind == UI/Event/Key/Down {
+        if ev\key == UI/Key/Tab {
+            return UI/Event/key/focus/tree(tree, (ev\mods & UI/Mod/Shift) != 0)
+        }
+        if tree\focus == UI/Node/None || !UI/Node/valid(tree, tree\focus) {
+            return false
+        }
+        let n: ptr<UI/Node> = &tree\nodes[tree\focus]
+        if n\kind == UI/Node/Kind/TextField {
+            let extend: Bool = (ev\mods & UI/Mod/Shift) != 0
+            if ev\key == UI/Key/Backspace {
+                if UI/Event/Text/backspace(tree, tree\focus) {
+                    UI/Event/action/change(tree, tree\focus, actions, capacity, count)
+                    return true
+                }
+                return false
+            }
+            if ev\key == UI/Key/Delete {
+                if UI/Event/Text/delete(tree, tree\focus) {
+                    UI/Event/action/change(tree, tree\focus, actions, capacity, count)
+                    return true
+                }
+                return false
+            }
+            if ev\key == UI/Key/Left {
+                UI/Event/Text/move(tree, tree\focus, -1, extend)
+                return true
+            }
+            if ev\key == UI/Key/Right {
+                UI/Event/Text/move(tree, tree\focus, 1, extend)
+                return true
+            }
+            if ev\key == UI/Key/Home {
+                UI/Event/Text/home(tree, tree\focus, extend)
+                return true
+            }
+            if ev\key == UI/Key/End {
+                UI/Event/Text/end(tree, tree\focus, extend)
+                return true
+            }
+            if ev\key == UI/Key/Enter {
+                return UI/Event/activate(tree, tree\focus, actions, capacity, count)
+            }
+            if ev\key == UI/Key/Space {
+                if UI/Event/Text/codepoint(tree, tree\focus, 32) {
+                    UI/Event/action/change(tree, tree\focus, actions, capacity, count)
+                    return true
+                }
+                return false
+            }
+            if ev\key == UI/Key/Escape {
+                UI/Node/set/state(n, UI/Node/State/Editing, false)
+                return true
+            }
+            return false
+        }
+        if ev\key == UI/Key/Enter || ev\key == UI/Key/Space {
+            return UI/Event/activate(tree, tree\focus, actions, capacity, count)
+        }
+        if ev\key == UI/Key/Escape {
+            var cur: Int32 = tree\focus
+            while cur != UI/Node/None {
+                if tree\nodes[cur]\kind == UI/Node/Kind/Dialog || tree\nodes[cur]\kind == UI/Node/Kind/Menu {
+                    return UI/Event/action(actions, capacity, count, UI/Action/Close,
+                                           tree\nodes[cur]\id, 0.0, nil, 0, 0, 0)
+                }
+                cur = tree\nodes[cur]\parent
+            }
+            return false
+        }
+        if n\kind == UI/Node/Kind/Slider {
+            if ev\key == UI/Key/Left || ev\key == UI/Key/Down {
+                n\value = n\value - n\value/step
+                UI/Event/value/clamp(n)
+                return UI/Event/action/change(tree, tree\focus, actions, capacity, count)
+            }
+            if ev\key == UI/Key/Right || ev\key == UI/Key/Up {
+                n\value = n\value + n\value/step
+                UI/Event/value/clamp(n)
+                return UI/Event/action/change(tree, tree\focus, actions, capacity, count)
+            }
+        }
+        if ev\key == UI/Key/Up || ev\key == UI/Key/Down ||
+           ev\key == UI/Key/Page/Up || ev\key == UI/Key/Page/Down {
+            let scroll: Int32 = UI/Event/find/scroll(tree, tree\focus)
+            if scroll != UI/Node/None {
+                var dy: Float32 = 48.0
+                if ev\key == UI/Key/Up || ev\key == UI/Key/Page/Up {
+                    dy = -48.0
+                }
+                if ev\key == UI/Key/Page/Up || ev\key == UI/Key/Page/Down {
+                    dy = dy * 4.0
+                }
+                if UI/Event/scroll/by(tree, scroll, 0.0, dy) {
+                    return UI/Event/action(actions, capacity, count, UI/Action/Scroll,
+                                           tree\nodes[scroll]\id, tree\nodes[scroll]\scroll\y, nil, 0, 0, 0)
+                }
+            }
+        }
+        return false
+    }
+
+    if ev\kind == UI/Event/Char {
+        if tree\focus == UI/Node/None || !UI/Node/valid(tree, tree\focus) {
+            return false
+        }
+        let n: ptr<UI/Node> = &tree\nodes[tree\focus]
+        if n\kind != UI/Node/Kind/TextField {
+            return false
+        }
+        var inserted: Bool = false
+        if ev\text != nil && ev\text/length > 0 {
+            inserted = UI/Event/Text/insert(tree, tree\focus, ev\text, ev\text/length)
+        } else if ev\codepoint != 0 {
+            inserted = UI/Event/Text/codepoint(tree, tree\focus, ev\codepoint)
+        }
+        if inserted {
+            UI/Event/action/change(tree, tree\focus, actions, capacity, count)
+        }
+        return inserted
+    }
+
+    if ev\kind == UI/Event/Ime/Start {
+        if tree\focus == UI/Node/None || !UI/Node/valid(tree, tree\focus) {
+            return false
+        }
+        let n: ptr<UI/Node> = &tree\nodes[tree\focus]
+        if n\kind != UI/Node/Kind/TextField {
+            return false
+        }
+        tree\active = tree\focus
+        UI/Node/set/state(n, UI/Node/State/Editing, true)
+        n\anchor = ev\selection/start
+        n\caret = ev\selection/end
+        if n\anchor < 0 {
+            n\anchor = n\caret
+        }
+        if n\caret < 0 {
+            n\caret = n\anchor
+        }
+        return true
+    }
+
+    if ev\kind == UI/Event/Ime/Update {
+        if tree\focus == UI/Node/None || !UI/Node/valid(tree, tree\focus) {
+            return false
+        }
+        let n: ptr<UI/Node> = &tree\nodes[tree\focus]
+        if n\kind != UI/Node/Kind/TextField {
+            return false
+        }
+        if ev\text != nil && ev\text/length > 0 {
+            if UI/Event/Ime/commit(tree, tree\focus, ev\text, ev\text/length) {
+                UI/Event/action/change(tree, tree\focus, actions, capacity, count)
+                return true
+            }
+        } else if ev\codepoint != 0 {
+            if UI/Event/Text/codepoint(tree, tree\focus, ev\codepoint) {
+                UI/Event/action/change(tree, tree\focus, actions, capacity, count)
+                return true
+            }
+        }
+        return false
+    }
+
+    if ev\kind == UI/Event/Ime/End {
+        if tree\focus == UI/Node/None || !UI/Node/valid(tree, tree\focus) {
+            return false
+        }
+        let n: ptr<UI/Node> = &tree\nodes[tree\focus]
+        if n\kind != UI/Node/Kind/TextField {
+            return false
+        }
+        if ev\text != nil && ev\text/length > 0 {
+            if UI/Event/Ime/commit(tree, tree\focus, ev\text, ev\text/length) {
+                UI/Event/action/change(tree, tree\focus, actions, capacity, count)
+            }
+        }
+        return true
+    }
+
+    if ev\kind == UI/Event/Focus {
+        if ev\flags != 0 {
+            return UI/Event/key/focus/tree(tree, false)
+        }
+        UI/Event/focus/set(tree, UI/Node/None)
+        return true
+    }
+
+    if ev\kind == UI/Event/Blur {
+        UI/Event/focus/set(tree, UI/Node/None)
+        return true
+    }
+
+    if ev\kind == UI/Event/Close {
+        return UI/Event/action(actions, capacity, count, UI/Action/Close, 0, 0.0, nil, 0, 0, 0)
+    }
+
+    if ev\kind == UI/Event/Resize || ev\kind == UI/Event/Move || ev\kind == UI/Event/Dpi {
+        return true
+    }
+
+    return false
+}

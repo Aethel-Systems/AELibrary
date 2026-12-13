@@ -512,35 +512,35 @@ func Win32/Com/slot(this: UInt64, index: UInt32) : UInt64 {
 }
 
 func Win32/Com/call0(this: UInt64, index: UInt32) : UInt64 {
-    return Win32/Com/invoke1(Win32/Com/slot(this, index), this)
+    return win/call(Win32/Com/slot(this, index), this)
 }
 
 func Win32/Com/call1(this: UInt64, index: UInt32, a0: UInt64) : UInt64 {
-    return Win32/Com/invoke2(Win32/Com/slot(this, index), this, a0)
+    return win/call(Win32/Com/slot(this, index), this, a0)
 }
 
 func Win32/Com/call2(this: UInt64, index: UInt32, a0: UInt64, a1: UInt64) : UInt64 {
-    return Win32/Com/invoke3(Win32/Com/slot(this, index), this, a0, a1)
+    return win/call(Win32/Com/slot(this, index), this, a0, a1)
 }
 
 func Win32/Com/call3(this: UInt64, index: UInt32, a0: UInt64, a1: UInt64,
                      a2: UInt64) : UInt64 {
-    return Win32/Com/invoke4(Win32/Com/slot(this, index), this, a0, a1, a2)
+    return win/call(Win32/Com/slot(this, index), this, a0, a1, a2)
 }
 
 func Win32/Com/call4(this: UInt64, index: UInt32, a0: UInt64, a1: UInt64,
                      a2: UInt64, a3: UInt64) : UInt64 {
-    return Win32/Com/invoke5(Win32/Com/slot(this, index), this, a0, a1, a2, a3)
+    return win/call(Win32/Com/slot(this, index), this, a0, a1, a2, a3)
 }
 
 func Win32/Com/call5(this: UInt64, index: UInt32, a0: UInt64, a1: UInt64,
                      a2: UInt64, a3: UInt64, a4: UInt64) : UInt64 {
-    return Win32/Com/invoke6(Win32/Com/slot(this, index), this, a0, a1, a2, a3, a4)
+    return win/call(Win32/Com/slot(this, index), this, a0, a1, a2, a3, a4)
 }
 
 func Win32/Com/call6(this: UInt64, index: UInt32, a0: UInt64, a1: UInt64,
                      a2: UInt64, a3: UInt64, a4: UInt64, a5: UInt64) : UInt64 {
-    return Win32/Com/invoke7(Win32/Com/slot(this, index), this, a0, a1, a2, a3, a4, a5)
+    return win/call(Win32/Com/slot(this, index), this, a0, a1, a2, a3, a4, a5)
 }
 
 // ---------------------------------------------------------------------------

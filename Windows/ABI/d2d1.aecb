@@ -1,0 +1,6 @@
+// AELibrary - Windows import contract: d2d1.dll
+// `use "../ABI/d2d1.aecb"` + @link(dll: \d2d1, symbol: "...")
+// binds a typed extern to a real PE import (IAT), never a CRT import.
+
+> [Blueprint] : \aethelium\win32\d2d1
+[Dll/d2d1]: [d2d1.dll]

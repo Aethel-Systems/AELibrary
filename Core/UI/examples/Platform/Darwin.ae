@@ -1,0 +1,200 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/examples/Platform/Darwin - the gallery's macOS host.
+//
+// Same six calls as Platform/Windows.ae, selected by Library.aecf's
+// [Target/Darwin] [Module/UI/Example/Host] mapping.  No Win32 type reaches the
+// gallery source: it imports CORE\UI\Example\Host and calls Host/* only.
+//
+// Until the Darwin UI backend lands and grows an argv/console story, the
+// argument surface is empty, the clock reports zero (the gallery then paces
+// itself by frame count) and the allocator uses the Darwin facade.  None of the
+// no-ops are load-bearing for the UI: window chrome and input both live in the
+// platform backend.
+// -----------------------------------------------------------------------------
+
+import CORE\UI\Backend\Objc
+
+// Keeps every NSMutableData allocation alive for the process lifetime.
+var Host/blocks: [32]UInt64 = [0]
+var Host/blocks/count: UInt32 = 0
+
+func Host/prepare() : Void {
+    // AppKit is not attached yet; the Darwin backend owns activation policy.
+}
+
+func Host/raise() : Void {
+    // The Darwin backend owns window level/focus.
+}
+
+func Host/millis() : UInt64 {
+    if !Darwin/UI/Objc/Start() {
+        return 0
+    }
+    let seconds: Double = Darwin/UI/Objc/Time/Now()
+    if seconds <= 0.0 {
+        return 0
+    }
+    let millis: Double = seconds * 1000.0
+    return millis as UInt64
+}
+
+func Host/argc() : UInt32 {
+    if !Darwin/UI/Objc/Start() {
+        return 0
+    }
+    let cls: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSProcessInfo"))
+    if cls == nil {
+        return 0
+    }
+    let info: ptr<UInt8> = Darwin/UI/Objc/Send0(cls, Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("processInfo")))
+    if info == nil {
+        return 0
+    }
+    let args: ptr<UInt8> = Darwin/UI/Objc/Send0(info, Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("arguments")))
+    if args == nil {
+        return 0
+    }
+    let total: Int64 = Darwin/UI/Objc/Send/Int(args, Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("count")))
+    if total <= 0 {
+        return 0
+    }
+    return total as UInt32
+}
+
+func Host/arg(index: UInt32, buffer: ptr<UInt8>, capacity: UInt32) : UInt32 {
+    if buffer == nil || capacity == 0 {
+        return 0
+    }
+    buffer[0] = 0
+    if !Darwin/UI/Objc/Start() {
+        return 0
+    }
+    let cls: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSProcessInfo"))
+    if cls == nil {
+        return 0
+    }
+    let info: ptr<UInt8> = Darwin/UI/Objc/Send0(cls, Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("processInfo")))
+    if info == nil {
+        return 0
+    }
+    let args: ptr<UInt8> = Darwin/UI/Objc/Send0(info, Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("arguments")))
+    if args == nil {
+        return 0
+    }
+    let item: ptr<UInt8> = Darwin/UI/Objc/Send1(args,
+                                                Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("objectAtIndex:")),
+                                                index as UInt64)
+    if item == nil {
+        return 0
+    }
+    let source: ptr<UInt8> = Darwin/UI/Objc/String/Bytes(item)
+    if source == nil {
+        return 0
+    }
+    let length: UInt64 = Darwin/UI/Objc/String/Length(item)
+    let limit: UInt64 = capacity as UInt64
+    var i: UInt64 = 0
+    while i < length && i + 1 < limit {
+        buffer[i] = source[i]
+        i = i + 1
+    }
+    buffer[i] = 0
+    return i as UInt32
+}
+
+func Host/alloc(amount: UInt64) : ptr<UInt8> {
+    if amount == 0 || Host/blocks/count >= 32 {
+        return nil
+    }
+    if !Darwin/UI/Objc/Start() {
+        return nil
+    }
+    let allocated: ptr<UInt8> = Darwin/UI/Objc/Alloc(cast<ptr<UInt8>>("NSMutableData"))
+    if allocated == nil {
+        return nil
+    }
+    let object: ptr<UInt8> = Darwin/UI/Objc/Send1(allocated,
+                                                  Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("initWithLength:")),
+                                                  amount)
+    if object == nil {
+        return nil
+    }
+    let memory: ptr<UInt8> = Darwin/UI/Objc/Send0(object,
+                                                 Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("mutableBytes")))
+    if memory == nil {
+        return nil
+    }
+    Host/blocks[Host/blocks/count as UInt64] = cast<UInt64>(object)
+    Host/blocks/count = Host/blocks/count + 1
+    return memory
+}
+
+// --- appearance --------------------------------------------------------------
+
+func Host/dark() : Bool {
+    // NSUserDefaults is available before NSApplication exists, so the system
+    // appearance can be read before UI/Backend/create pins the window style.
+    if !Darwin/UI/Objc/Start() {
+        return false
+    }
+    let defaults/class: ptr<UInt8> = Darwin/UI/Objc/Class(cast<ptr<UInt8>>("NSUserDefaults"))
+    if defaults/class == nil {
+        return false
+    }
+    let standard: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("standardUserDefaults"))
+    let defaults: ptr<UInt8> = Darwin/UI/Objc/Send0(defaults/class, standard)
+    if defaults == nil {
+        return false
+    }
+    let key: ptr<UInt8> = Darwin/UI/Objc/String(cast<ptr<UInt8>>("AppleInterfaceStyle"))
+    if key == nil {
+        return false
+    }
+    let lookup: ptr<UInt8> = Darwin/UI/Objc/Sel(cast<ptr<UInt8>>("stringForKey:"))
+    let value: ptr<UInt8> = Darwin/UI/Objc/Send1(defaults, lookup, cast<UInt64>(key))
+    if value == nil {
+        return false
+    }
+    let text: ptr<UInt8> = Darwin/UI/Objc/String/Bytes(value)
+    if text == nil {
+        return false
+    }
+    return Darwin/UI/Objc/Text/Find(text, cast<ptr<UInt8>>("Dark")) >= 0
+}
+
+// --- iconography -------------------------------------------------------------
+// Segoe Fluent Icons does not exist on macOS.  These geometric marks are part
+// of the system symbol fallback and keep the sidebar legible without a font
+// that macOS does not ship.
+
+func Host/icon/font() : ptr<UInt8> {
+    return cast<ptr<UInt8>>("Segoe UI Variable Text")
+}
+
+func Host/icon(kind: UInt32) : ptr<UInt8> {
+    if kind == 0 {
+        return cast<ptr<UInt8>>("◉")
+    }
+    if kind == 1 {
+        return cast<ptr<UInt8>>("▦")
+    }
+    if kind == 2 {
+        return cast<ptr<UInt8>>("Aa")
+    }
+    if kind == 3 {
+        return cast<ptr<UInt8>>("▭")
+    }
+    if kind == 4 {
+        return cast<ptr<UInt8>>("◫")
+    }
+    if kind == 5 {
+        return cast<ptr<UInt8>>("ⓘ")
+    }
+    if kind == 6 {
+        return cast<ptr<UInt8>>("+")
+    }
+    if kind == 7 {
+        return cast<ptr<UInt8>>("⋯")
+    }
+    return cast<ptr<UInt8>>("×")
+}

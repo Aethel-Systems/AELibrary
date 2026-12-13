@@ -1,0 +1,261 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/tests/UiEventTest - hit testing, input state and editing.
+//
+// No Backend: synthetic UI/Event values are dispatched into the tree and the
+// resulting UI/Action records are asserted.
+// -----------------------------------------------------------------------------
+
+import CORE\UI
+
+var E/arena: [8192]UInt64 = [0]
+var E/tree/mem: [64]UInt64 = [0]
+var E/action/mem: [2048]UInt64 = [0]
+var E/text: [64]UInt8 = [0]
+
+func E/near(a: Float32, b: Float32) : Bool {
+    var d: Float32 = a - b
+    if d < 0.0 {
+        d = -d
+    }
+    return d < 0.01
+}
+
+func E/check(name: ptr<UInt8>, cond: Bool, failures: ptr<UInt32>) : Void {
+    if cond {
+        print("ok", name)
+    } else {
+        print("FAIL", name)
+        failures[0] = failures[0] + 1
+    }
+}
+
+func E/reset(ev: ptr<UI/Event>) : Void {
+    ev\kind = UI/Event/None
+    ev\flags = 0
+    ev\x = 0.0
+    ev\y = 0.0
+    ev\dx = 0.0
+    ev\dy = 0.0
+    ev\button = 0
+    ev\key = 0
+    ev\mods = 0
+    ev\codepoint = 0
+    ev\text = nil
+    ev\text/length = 0
+    ev\selection/start = 0
+    ev\selection/end = 0
+}
+
+func E/click(tree: ptr<UI/Tree>, ev: ptr<UI/Event>, actions: ptr<UI/Action>,
+             capacity: UInt32, count: ptr<UInt32>, x: Float32, y: Float32) : Bool {
+    E/reset(ev)
+    ev\kind = UI/Event/Mouse/Down
+    ev\x = x
+    ev\y = y
+    var sink: UInt32 = 0
+    UI/Event/dispatch(tree, ev, actions, capacity, &sink)
+    ev\kind = UI/Event/Mouse/Up
+    var result: UInt32 = 0
+    let handled: Bool = UI/Event/dispatch(tree, ev, actions, capacity, &result)
+    count[0] = result
+    return handled
+}
+
+func E/key(tree: ptr<UI/Tree>, event: ptr<UI/Event>, actions: ptr<UI/Action>,
+           capacity: UInt32, count: ptr<UInt32>, key: UInt32, mods: UInt32) : Bool {
+    E/reset(event)
+    event\kind = UI/Event/Key/Down
+    event\key = key
+    event\mods = mods
+    return UI/Event/dispatch(tree, event, actions, capacity, count)
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: UInt32 = 0
+    let tree: ptr<UI/Tree> = cast<ptr<UI/Tree>>(&E/tree/mem[0])
+    let nodes: ptr<UI/Node> = cast<ptr<UI/Node>>(&E/arena[0])
+    let actions: ptr<UI/Action> = cast<ptr<UI/Action>>(&E/action/mem[0])
+    var ev: UI/Event
+    var count: UInt32 = 0
+    E/reset(&ev)
+
+    E/text[0] = 97
+    E/text[1] = 98
+    E/text[2] = 99
+    E/text[3] = 0
+
+    UI/Tree/init(tree, nodes, 128)
+    let top: Int32 = UI/Tree/add(tree, UI/Node/None, UI/Node/Kind/Column)
+    UI/Node/set/pad(&tree\nodes[top], 16.0, 16.0, 16.0, 16.0)
+    UI/Node/set/gap(&tree\nodes[top], 10.0)
+    let button: Int32 = UI/Widgets/Button/add(tree, top, cast<ptr<UInt8>>("OK"))
+    let toggle: Int32 = UI/Widgets/Toggle/add(tree, top, cast<ptr<UInt8>>("Enable"), false)
+    let slider: Int32 = UI/Widgets/Slider/add(tree, top, 0.0, 100.0, 0.0)
+    let field: Int32 = UI/Widgets/TextField/add/buffer(tree, top, cast<ptr<UInt8>>("Name"),
+                                                     &E/text[0], 60, 3)
+    let scroll: Int32 = UI/Widgets/Scroll/add(tree, top)
+    UI/Node/set/measured(&tree\nodes[scroll], 400.0, 100.0)
+    UI/Node/set/grow(&tree\nodes[scroll], 0.0)
+    UI/Node/set/align(&tree\nodes[scroll], UI/Node/Align/Start)
+    let row0: Int32 = UI/Tree/add(tree, scroll, UI/Node/Kind/Text)
+    UI/Node/set/measured(&tree\nodes[row0], 380.0, 40.0)
+    let row1: Int32 = UI/Tree/add(tree, scroll, UI/Node/Kind/Text)
+    UI/Node/set/measured(&tree\nodes[row1], 380.0, 40.0)
+    let row2: Int32 = UI/Tree/add(tree, scroll, UI/Node/Kind/Text)
+    UI/Node/set/measured(&tree\nodes[row2], 380.0, 40.0)
+    let row3: Int32 = UI/Tree/add(tree, scroll, UI/Node/Kind/Text)
+    UI/Node/set/measured(&tree\nodes[row3], 380.0, 40.0)
+
+    UI/Layout/run(tree, 800.0, 600.0)
+    print("rects", tree\nodes[button]\rect\y, tree\nodes[toggle]\rect\y,
+          tree\nodes[slider]\rect\y, tree\nodes[field]\rect\y, tree\nodes[scroll]\rect\y)
+    E/check(cast<ptr<UInt8>>("button/at/16"), E/near(tree\nodes[button]\rect\y, 16.0), &failures)
+    E/check(cast<ptr<UInt8>>("toggle/at/58"), E/near(tree\nodes[toggle]\rect\y, 58.0), &failures)
+    E/check(cast<ptr<UInt8>>("slider/at/92"), E/near(tree\nodes[slider]\rect\y, 92.0), &failures)
+    E/check(cast<ptr<UInt8>>("field/at/126"), E/near(tree\nodes[field]\rect\y, 126.0), &failures)
+    E/check(cast<ptr<UInt8>>("scroll/at/168"), E/near(tree\nodes[scroll]\rect\y, 168.0), &failures)
+    E/check(cast<ptr<UInt8>>("scroll/range/60"), E/near(tree\nodes[scroll]\scroll/range\h, 60.0), &failures)
+
+    // --- hit ---------------------------------------------------------------
+    print("hit/button", UI/Event/hit(tree, 30.0, 30.0))
+    E/check(cast<ptr<UInt8>>("hit/button"), UI/Event/hit(tree, 30.0, 30.0) == button, &failures)
+
+    // --- toggle click ------------------------------------------------------
+    count = 0
+    let clicked: Bool = E/click(tree, &ev, actions, 32, &count, 30.0, 68.0)
+    print("toggle", clicked, count, actions[0]\kind, actions[0]\value,
+          (tree\nodes[toggle]\flags & UI/Node/Flag/Checked) != 0)
+    E/check(cast<ptr<UInt8>>("toggle/action"), count == 1 && actions[0]\kind == UI/Action/Toggle, &failures)
+    E/check(cast<ptr<UInt8>>("toggle/on"), E/near(actions[0]\value, 1.0), &failures)
+    E/check(cast<ptr<UInt8>>("toggle/checked"), (tree\nodes[toggle]\flags & UI/Node/Flag/Checked) != 0, &failures)
+    count = 0
+    E/click(tree, &ev, actions, 32, &count, 30.0, 68.0)
+    E/check(cast<ptr<UInt8>>("toggle/off"), E/near(actions[0]\value, 0.0), &failures)
+
+    // --- slider drag -------------------------------------------------------
+    E/reset(&ev)
+    ev\kind = UI/Event/Mouse/Down
+    ev\x = 16.0
+    ev\y = 101.0
+    var sink: UInt32 = 0
+    UI/Event/dispatch(tree, &ev, actions, 32, &sink)
+    ev\kind = UI/Event/Mouse/Move
+    ev\x = 116.0
+    count = 0
+    UI/Event/dispatch(tree, &ev, actions, 32, &count)
+    ev\kind = UI/Event/Mouse/Up
+    var up/count: UInt32 = 0
+    UI/Event/dispatch(tree, &ev, actions, 32, &up/count)
+    print("slider", tree\nodes[slider]\value, count, actions[0]\kind)
+    E/check(cast<ptr<UInt8>>("slider/value"), E/near(tree\nodes[slider]\value, 50.0), &failures)
+    E/check(cast<ptr<UInt8>>("slider/change"), actions[0]\kind == UI/Action/Change, &failures)
+    E/check(cast<ptr<UInt8>>("slider/stop"), (tree\nodes[slider]\state & UI/Node/State/Dragging) == 0, &failures)
+
+    // --- text editing ------------------------------------------------------
+    E/reset(&ev)
+    ev\kind = UI/Event/Mouse/Down
+    ev\x = 30.0
+    ev\y = 140.0
+    count = 0
+    UI/Event/dispatch(tree, &ev, actions, 32, &count)
+    E/check(cast<ptr<UInt8>>("field/focus"), tree\focus == field, &failures)
+    E/check(cast<ptr<UInt8>>("field/editing"), (tree\nodes[field]\state & UI/Node/State/Editing) != 0, &failures)
+    UI/Event/Text/selection/set(tree, field, 1, 2)
+    UI/Event/Text/insert(tree, field, cast<ptr<UInt8>>("X"), 1)
+    print("edit/replace", tree\nodes[field]\text/length, E/text[0], E/text[1], E/text[2], tree\nodes[field]\caret)
+    E/check(cast<ptr<UInt8>>("edit/aXc"), tree\nodes[field]\text/length == 3 &&
+            E/text[0] == 97 && E/text[1] == 88 && E/text[2] == 99, &failures)
+    E/check(cast<ptr<UInt8>>("edit/caret"), tree\nodes[field]\caret == 2, &failures)
+
+    E/reset(&ev)
+    ev\kind = UI/Event/Ime/Start
+    ev\selection/start = 0
+    ev\selection/end = 1
+    UI/Event/dispatch(tree, &ev, actions, 32, &sink)
+    ev\kind = UI/Event/Ime/Update
+    ev\text = cast<ptr<UInt8>>("A")
+    ev\text/length = 1
+    count = 0
+    UI/Event/dispatch(tree, &ev, actions, 32, &count)
+    print("ime", tree\nodes[field]\text/length, E/text[0], E/text[1], E/text[2])
+    E/check(cast<ptr<UInt8>>("ime/AXc"), tree\nodes[field]\text/length == 3 &&
+            E/text[0] == 65 && E/text[1] == 88 && E/text[2] == 99, &failures)
+    E/check(cast<ptr<UInt8>>("ime/change"), count == 1 && actions[0]\kind == UI/Action/Change, &failures)
+
+    count = 0
+    E/key(tree, &ev, actions, 32, &count, UI/Key/Home, 0)
+    count = 0
+    E/key(tree, &ev, actions, 32, &count, UI/Key/Delete, 0)
+    print("del", tree\nodes[field]\text/length, E/text[0], E/text[1])
+    E/check(cast<ptr<UInt8>>("del/Xc"), tree\nodes[field]\text/length == 2 &&
+            E/text[0] == 88 && E/text[1] == 99, &failures)
+    count = 0
+    E/key(tree, &ev, actions, 32, &count, UI/Key/End, 0)
+    count = 0
+    E/key(tree, &ev, actions, 32, &count, UI/Key/Backspace, 0)
+    E/check(cast<ptr<UInt8>>("back/X"), tree\nodes[field]\text/length == 1 && E/text[0] == 88, &failures)
+    var utf8: [2]UInt8
+    utf8[0] = 0xC3
+    utf8[1] = 0xA9
+    UI/Widgets/TextField/insert(tree, field, &utf8[0], 2)
+    print("utf8", tree\nodes[field]\text/length, E/text[0], E/text[1], E/text[2])
+    E/check(cast<ptr<UInt8>>("utf8/len"), tree\nodes[field]\text/length == 3, &failures)
+    E/check(cast<ptr<UInt8>>("utf8/e"), E/text[1] == 0xC3 && E/text[2] == 0xA9, &failures)
+    count = 0
+    E/key(tree, &ev, actions, 32, &count, UI/Key/Enter, 0)
+    E/check(cast<ptr<UInt8>>("submit"), count == 1 && actions[0]\kind == UI/Action/Submit, &failures)
+
+    // --- keyboard focus ----------------------------------------------------
+    UI/Event/focus/set(tree, UI/Node/None)
+    count = 0
+    E/key(tree, &ev, actions, 32, &count, UI/Key/Tab, 0)
+    E/check(cast<ptr<UInt8>>("tab/button"), tree\focus == button, &failures)
+    E/key(tree, &ev, actions, 32, &count, UI/Key/Tab, 0)
+    E/check(cast<ptr<UInt8>>("tab/toggle"), tree\focus == toggle, &failures)
+    E/key(tree, &ev, actions, 32, &count, UI/Key/Tab, 0)
+    E/check(cast<ptr<UInt8>>("tab/slider"), tree\focus == slider, &failures)
+    E/key(tree, &ev, actions, 32, &count, UI/Key/Tab, UI/Mod/Shift)
+    E/check(cast<ptr<UInt8>>("shift/tab"), tree\focus == toggle, &failures)
+    E/key(tree, &ev, actions, 32, &count, UI/Key/Space, 0)
+    E/check(cast<ptr<UInt8>>("space/toggle"), count == 1 && actions[0]\kind == UI/Action/Toggle, &failures)
+
+    // --- scroll-aware hit and wheel ----------------------------------------
+    tree\nodes[scroll]\scroll\y = 40.0
+    UI/Layout/run(tree, 800.0, 600.0)
+    let r0y: Float32 = tree\nodes[row0]\rect\y
+    let r1y: Float32 = tree\nodes[row1]\rect\y
+    print("scroll/rows", r0y, r1y, tree\nodes[scroll]\scroll\y)
+    E/check(cast<ptr<UInt8>>("scroll/offset"), E/near(r0y, 128.0) && E/near(r1y, 168.0), &failures)
+    E/check(cast<ptr<UInt8>>("scroll/clip/hit"), UI/Event/hit(tree, 30.0, 140.0) != row0, &failures)
+    let inside: Int32 = UI/Event/hit(tree, 30.0, 180.0)
+    print("hit/scroll", inside)
+    E/check(cast<ptr<UInt8>>("scroll/row1/hit"), inside == row1, &failures)
+
+    E/reset(&ev)
+    ev\kind = UI/Event/Mouse/Wheel
+    ev\x = 30.0
+    ev\y = 180.0
+    ev\dy = 1.0
+    count = 0
+    UI/Event/dispatch(tree, &ev, actions, 32, &count)
+    print("wheel", tree\nodes[scroll]\scroll\y, count, actions[0]\kind)
+    E/check(cast<ptr<UInt8>>("wheel/scroll"), E/near(tree\nodes[scroll]\scroll\y, 60.0), &failures)
+    E/check(cast<ptr<UInt8>>("wheel/action"), count == 1 && actions[0]\kind == UI/Action/Scroll, &failures)
+
+    // --- absolute overlay wins hit testing ---------------------------------
+    let dialog: Int32 = UI/Widgets/Dialog/add(tree, top, cast<ptr<UInt8>>("Modal"), 200.0, 100.0)
+    UI/Widgets/Dialog/show(tree, dialog)
+    UI/Node/set/absolute(&tree\nodes[dialog], 40.0, 40.0)
+    UI/Layout/run(tree, 800.0, 600.0)
+    print("dialog", tree\nodes[dialog]\rect\x, tree\nodes[dialog]\rect\y)
+    E/check(cast<ptr<UInt8>>("overlay/hit"), UI/Event/hit(tree, 70.0, 70.0) == dialog, &failures)
+    E/check(cast<ptr<UInt8>>("overlay/z"), UI/Event/hit(tree, 30.0, 30.0) == button, &failures)
+
+    if failures == 0 {
+        print("RESULT PASS")
+        return 0
+    }
+    print("RESULT FAIL", failures)
+    return 1
+}

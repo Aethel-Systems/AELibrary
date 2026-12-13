@@ -1,0 +1,348 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Windows/UI/Chrome - the self-drawn title bar.
+//
+// The backend owns the caption: the window has no non-client area, so this
+// module decides what the 40-DIP strip looks like and what a click in it does.
+//
+//   * the app title in Segoe UI Variable Text 12, left aligned;
+//   * min / max / close glyph buttons at the right (Segoe Fluent Icons, the same
+//     codepoints Windows itself uses);
+//   * hover states from the last mouse move;
+//   * a click on a button runs the window action instead of reaching Core.
+//
+// Geometry is in DIP; Window/hit/test and Window's WNDPROC call in here so the
+// painted strip and the clickable strip can never drift apart.
+// -----------------------------------------------------------------------------
+
+import CORE\NT\Text
+import CORE\UI\Types
+import CORE\UI\Backend\Abi
+import CORE\UI\Backend\D2D
+import CORE\UI\Backend\DWrite
+import CORE\UI\Backend\Event
+import CORE\Win32\Gui
+
+let AethUI/Chrome/Button/None: UInt32 = 0
+let AethUI/Chrome/Button/Min: UInt32 = 1
+let AethUI/Chrome/Button/Max: UInt32 = 2
+let AethUI/Chrome/Button/Close: UInt32 = 3
+
+let AethUI/Chrome/Button/Width: Float32 = 46.0
+let AethUI/Chrome/Button/Height: Float32 = 32.0
+let AethUI/Chrome/Glyph/Min: UInt32 = 0xE921
+let AethUI/Chrome/Glyph/Max: UInt32 = 0xE922
+let AethUI/Chrome/Glyph/Restore: UInt32 = 0xE923
+let AethUI/Chrome/Glyph/Close: UInt32 = 0xE8BB
+let AethUI/Chrome/Glyph/Size: Float32 = 10.0
+
+// Caption painting is behind a switch until the DirectWrite text path is proven
+// stable end to end: the glyph/title drawing is the only part of a frame that
+// calls IDWriteFactory::CreateTextFormat, whose `fontSize` is an inline FLOAT in
+// a stack argument slot.  Click handling, hit testing and the window actions are
+// independent of this and always work.
+var AethUI/Chrome/Paint: Bool = true
+
+// Height of the title strip in DIP.
+func AethUI/Chrome/height() : Float32 {
+    return AethUI/Abi/Titlebar/Dip
+}
+
+// Which button is under a client-area point (DIP)?  Buttons are flush with the
+// top-right corner, Windows style.
+func AethUI/Chrome/button/at(x: Float32, y: Float32, width: Float32) : UInt32 {
+    if y < 0.0 || y >= AethUI/Chrome/height() {
+        return AethUI/Chrome/Button/None
+    }
+    let button/w: Float32 = AethUI/Chrome/Button/Width
+    let close/left: Float32 = width - button/w
+    let max/left: Float32 = close/left - button/w
+    let min/left: Float32 = max/left - button/w
+    if x < min/left {
+        return AethUI/Chrome/Button/None
+    }
+    if x < max/left {
+        return AethUI/Chrome/Button/Min
+    }
+    if x < close/left {
+        return AethUI/Chrome/Button/Max
+    }
+    if x < width {
+        return AethUI/Chrome/Button/Close
+    }
+    return AethUI/Chrome/Button/None
+}
+
+// Run the window action for a click at (x, y) in DIP.  Returns true when the
+// click was consumed by chrome.
+func AethUI/Chrome/click(x: Float32, y: Float32) : Bool {
+    let hwnd: UInt64 = AethUI/Abi/Session/Hwnd
+    if hwnd == 0 {
+        return false
+    }
+    let width: Float32 = AethUI/Abi/dip(AethUI/Abi/window/width())
+    let button: UInt32 = AethUI/Chrome/button/at(x, y, width)
+    if button == AethUI/Chrome/Button/None {
+        return false
+    }
+    if button == AethUI/Chrome/Button/Min {
+        Win32/Gui/window/show(hwnd, Win32/Gui/SW/MINIMIZE)
+        return true
+    }
+    if button == AethUI/Chrome/Button/Max {
+        if AethUI/Abi/IsZoomed(hwnd) != 0 {
+            Win32/Gui/window/show(hwnd, Win32/Gui/SW/RESTORE)
+        } else {
+            Win32/Gui/window/show(hwnd, Win32/Gui/SW/SHOWMAXIMIZED)
+        }
+        return true
+    }
+    // Close: Core owns the decision, so report it through the event queue
+    // exactly as the system close button would.
+    AethUI/Event/simple(UI/Event/Close)
+    return true
+}
+
+
+// ---------------------------------------------------------------------------
+// Painting.
+//
+// Every helper below takes integers and pointers only.  A helper whose parameter
+// list mixes inline Floats with trailing pointers loses the trailing arguments on
+// this toolchain, so chrome geometry travels in packed structs and the caption is
+// drawn with ID2D1RenderTarget::DrawText through the DWrite format cache.
+// ---------------------------------------------------------------------------
+
+@packed
+struct AethUI/Chrome/Box {
+    left: Float32
+    top: Float32
+    right: Float32
+    bottom: Float32
+    radius: Float32
+}
+
+@packed
+struct AethUI/Chrome/Button {
+    box: AethUI/Chrome/Box
+    glyph: UInt32
+    hot: UInt32
+    danger: UInt32
+}
+
+// One UTF-8 string in a box, with the style's family/size/weight/alignment.
+func AethUI/Chrome/text(context: UInt64, typesetter: UInt64, text: ptr<UInt8>,
+                        length: UInt32, style: ptr<UI/TextStyle>,
+                        box: ptr<AethUI/D2D/Rect>, tone: ptr<AethUI/D2D/Color>) : Void {
+    if context == 0 || typesetter == 0 || text == nil || length == 0 {
+        return
+    }
+    if style == nil || box == nil || tone == nil {
+        return
+    }
+    let wide: ptr<UInt16> = cast<ptr<UInt16>>(AethUI/Abi/block/at(AethUI/Abi/Wide/Offset))
+    if wide == nil {
+        return
+    }
+    let units: UInt64 = AethUI/DWrite/wide(text, length, wide, 1024)
+    if units == Nt/Text/Failed || units == 0 {
+        return
+    }
+    let format: UInt64 = AethUI/DWrite/format/use(typesetter, style)
+    if format == 0 {
+        return
+    }
+    var brush: UInt64 = 0
+    if AethUI/D2D/brush/solid(context, tone, &brush) {
+        AethUI/D2D/text(context, wide, units as UInt32, format, box, brush,
+                        AethUI/D2D/Draw/Text/None, AethUI/D2D/Measuring/Natural)
+        AethUI/D2D/release(brush)
+    }
+}
+
+// One glyph button: hover plate (fills only) plus the glyph.
+func AethUI/Chrome/button/draw(context: UInt64, typesetter: UInt64,
+                               button: ptr<AethUI/Chrome/Button>) : Void {
+    if context == 0 || button == nil {
+        return
+    }
+    if button\hot != 0 {
+        var background: AethUI/D2D/Color
+        if button\danger != 0 {
+            background\r = 0.7608
+            background\g = 0.1412
+            background\b = 0.1176
+            background\a = 1.0
+        } else if AethUI/Abi/Session/Dark {
+            background\r = 1.0
+            background\g = 1.0
+            background\b = 1.0
+            background\a = 0.10
+        } else {
+            background\r = 0.0
+            background\g = 0.0
+            background\b = 0.0
+            background\a = 0.10
+        }
+        var shape: AethUI/D2D/Round
+        shape\rect\left = button\box\left
+        shape\rect\top = button\box\top
+        shape\rect\right = button\box\right
+        shape\rect\bottom = button\box\bottom
+        shape\radius/x = button\box\radius
+        shape\radius/y = button\box\radius
+        var brush: UInt64 = 0
+        if AethUI/D2D/brush/solid(context, &background, &brush) {
+            AethUI/D2D/fill/round(context, &shape, brush)
+            AethUI/D2D/release(brush)
+        }
+    }
+    if typesetter == 0 {
+        return
+    }
+
+    // Glyphs are single code points; Segoe Fluent Icons is the Win11 face, the
+    // MDL2 assets carry the same points on older builds.
+    var style: UI/TextStyle
+    style\family = cast<ptr<UInt8>>("Segoe Fluent Icons")
+    style\size = AethUI/Chrome/Glyph/Size
+    style\weight = 400
+    style\italic = false
+    style\underline = false
+    style\align = UI/Text/Align/Center
+    style\wrap = UI/Text/Wrap/None
+    style\pad = 0
+    var format: UInt64 = AethUI/DWrite/format/use(typesetter, &style)
+    if format == 0 {
+        style\family = cast<ptr<UInt8>>("Segoe MDL2 Assets")
+        format = AethUI/DWrite/format/use(typesetter, &style)
+    }
+    if format == 0 {
+        return
+    }
+
+    var glyph: [2]UInt16
+    glyph[0] = button\glyph as UInt16
+    glyph[1] = 0
+    var box: AethUI/D2D/Rect
+    box\left = button\box\left
+    box\top = button\box\top + 7.0
+    box\right = button\box\right
+    box\bottom = button\box\bottom + 7.0
+
+    var ink: AethUI/D2D/Color
+    if button\danger != 0 && button\hot != 0 {
+        ink\r = 1.0
+        ink\g = 1.0
+        ink\b = 1.0
+        ink\a = 1.0
+    } else if AethUI/Abi/Session/Dark {
+        ink\r = 1.0
+        ink\g = 1.0
+        ink\b = 1.0
+        ink\a = 0.85
+    } else {
+        ink\r = 0.0
+        ink\g = 0.0
+        ink\b = 0.0
+        ink\a = 0.75
+    }
+    var brush: UInt64 = 0
+    if AethUI/D2D/brush/solid(context, &ink, &brush) {
+        AethUI/D2D/text(context, &glyph[0], 1, format, &box, brush,
+                        AethUI/D2D/Draw/Text/None, AethUI/D2D/Measuring/Natural)
+        AethUI/D2D/release(brush)
+    }
+}
+
+// The whole strip: app title on the left, min/max/close buttons on the right.
+func AethUI/Chrome/draw(context: UInt64, typesetter: UInt64, title: ptr<UInt8>) : Void {
+    if !AethUI/Chrome/Paint {
+        return
+    }
+    if context == 0 {
+        return
+    }
+    let width: Float32 = AethUI/Abi/dip(AethUI/Abi/window/width())
+    let height: Float32 = AethUI/Chrome/height()
+    if width <= 0.0 {
+        return
+    }
+
+    // Title text.
+    if typesetter != 0 && title != nil {
+        var style: UI/TextStyle
+        style\family = cast<ptr<UInt8>>("Segoe UI")
+        style\size = 12.0
+        style\weight = 400
+        style\italic = false
+        style\underline = false
+        style\align = UI/Text/Align/Left
+        style\wrap = UI/Text/Wrap/None
+        style\pad = 0
+        var box: AethUI/D2D/Rect
+        box\left = 16.0
+        box\top = 7.0
+        box\right = width - 150.0
+        box\bottom = height + 6.0
+        var ink: AethUI/D2D/Color
+        if AethUI/Abi/Session/Dark {
+            ink\r = 0.96
+            ink\g = 0.96
+            ink\b = 0.96
+        } else {
+            ink\r = 0.106
+            ink\g = 0.106
+            ink\b = 0.106
+        }
+        ink\a = 1.0
+        let length: UInt32 = AethUI/Abi/text/length(title, 200)
+        AethUI/Chrome/text(context, typesetter, title, length, &style, &box, &ink)
+    }
+
+    // Buttons, right to left: close, maximise/restore, minimise.
+    let button/w: Float32 = AethUI/Chrome/Button/Width
+    let top: Float32 = (height - AethUI/Chrome/Button/Height) * 0.5
+    let close/left: Float32 = width - button/w
+    let max/left: Float32 = close/left - button/w
+    let min/left: Float32 = max/left - button/w
+    let hot: UInt32 = AethUI/Chrome/button/at(AethUI/Abi/Session/Mouse/X,
+                                              AethUI/Abi/Session/Mouse/Y, width)
+
+    var button: AethUI/Chrome/Button
+    button\box\top = top
+    button\box\bottom = top + AethUI/Chrome/Button/Height
+    button\box\radius = 5.0
+    button\hot = 0
+    button\danger = 0
+
+    button\glyph = AethUI/Chrome/Glyph/Min
+    button\box\left = min/left
+    button\box\right = min/left + button/w
+    if hot == AethUI/Chrome/Button/Min {
+        button\hot = 1
+    }
+    AethUI/Chrome/button/draw(context, typesetter, &button)
+
+    button\hot = 0
+    if AethUI/Abi/IsZoomed(AethUI/Abi/Session/Hwnd) != 0 {
+        button\glyph = AethUI/Chrome/Glyph/Restore
+    } else {
+        button\glyph = AethUI/Chrome/Glyph/Max
+    }
+    button\box\left = max/left
+    button\box\right = max/left + button/w
+    if hot == AethUI/Chrome/Button/Max {
+        button\hot = 1
+    }
+    AethUI/Chrome/button/draw(context, typesetter, &button)
+
+    button\hot = 0
+    button\danger = 1
+    button\glyph = AethUI/Chrome/Glyph/Close
+    button\box\left = close/left
+    button\box\right = close/left + button/w
+    if hot == AethUI/Chrome/Button/Close {
+        button\hot = 1
+    }
+    AethUI/Chrome/button/draw(context, typesetter, &button)
+}

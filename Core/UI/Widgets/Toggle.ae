@@ -1,0 +1,97 @@
+// AELibrary/Core/UI/Widgets/Toggle - switch, checkbox and radio constructors.
+
+import CORE\String
+import CORE\UI\Types
+import CORE\UI\Node
+import CORE\UI\Theme
+
+func UI/Widgets/Toggle/add(tree: ptr<UI/Tree>, parent: Int32, label: ptr<UInt8>, checked: Bool) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/Toggle)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    let length: UInt32 = Str/Len(label) as UInt32
+    UI/Node/set/text(n, label, length)
+    UI/Theme/style(UI/Theme/Text/Body, &n\style)
+    var w: Float32 = 48.0
+    if length > 0 {
+        w = w + (length as Float32) * n\style\size * 0.55
+    }
+    UI/Node/set/measured(n, w, 24.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    UI/Node/set/flag(n, UI/Node/Flag/Checked, checked)
+    return index
+}
+
+func UI/Widgets/Toggle/set/checked(tree: ptr<UI/Tree>, index: Int32, checked: Bool) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Node/set/flag(&tree\nodes[index], UI/Node/Flag/Checked, checked)
+    return true
+}
+
+func UI/Widgets/Toggle/set/label(tree: ptr<UI/Tree>, index: Int32, label: ptr<UInt8>) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    UI/Node/set/text(&tree\nodes[index], label, Str/Len(label) as UInt32)
+    return true
+}
+
+func UI/Widgets/Checkbox/add(tree: ptr<UI/Tree>, parent: Int32, label: ptr<UInt8>, checked: Bool) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/Checkbox)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    let length: UInt32 = Str/Len(label) as UInt32
+    UI/Node/set/text(n, label, length)
+    UI/Theme/style(UI/Theme/Text/Body, &n\style)
+    var w: Float32 = 26.0
+    if length > 0 {
+        w = w + (length as Float32) * n\style\size * 0.55
+    }
+    UI/Node/set/measured(n, w, 22.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    UI/Node/set/flag(n, UI/Node/Flag/Checked, checked)
+    return index
+}
+
+func UI/Widgets/Radio/add(tree: ptr<UI/Tree>, parent: Int32, label: ptr<UInt8>, checked: Bool) : Int32 {
+    let index: Int32 = UI/Tree/add(tree, parent, UI/Node/Kind/Radio)
+    if index == UI/Node/None {
+        return index
+    }
+    let n: ptr<UI/Node> = &tree\nodes[index]
+    let length: UInt32 = Str/Len(label) as UInt32
+    UI/Node/set/text(n, label, length)
+    UI/Theme/style(UI/Theme/Text/Body, &n\style)
+    var w: Float32 = 26.0
+    if length > 0 {
+        w = w + (length as Float32) * n\style\size * 0.55
+    }
+    UI/Node/set/measured(n, w, 22.0)
+    UI/Node/set/flag(n, UI/Node/Flag/Focusable, true)
+    UI/Node/set/flag(n, UI/Node/Flag/Checked, checked)
+    return index
+}
+
+func UI/Widgets/Radio/select(tree: ptr<UI/Tree>, index: Int32) : Bool {
+    if !UI/Node/valid(tree, index) {
+        return false
+    }
+    let parent: Int32 = tree\nodes[index]\parent
+    if parent != UI/Node/None {
+        var child: Int32 = tree\nodes[parent]\first/child
+        while child != UI/Node/None {
+            if tree\nodes[child]\kind == UI/Node/Kind/Radio {
+                UI/Node/set/flag(&tree\nodes[child], UI/Node/Flag/Checked, false)
+            }
+            child = tree\nodes[child]\next/sibling
+        }
+    }
+    UI/Node/set/flag(&tree\nodes[index], UI/Node/Flag/Checked, true)
+    return true
+}
