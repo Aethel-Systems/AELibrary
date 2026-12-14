@@ -182,7 +182,7 @@ func Darwin/UI/Backend/Paint/Shadow(context: ptr<UInt8>, rect: ptr<UI/Rect>,
     let base/alpha: Double = color\a as Double
     var layer: UInt32 = 6
     while layer >= 1 {
-        let unit: Double = cast<Double>(layer) 梅 6.0
+        let unit: Double = cast<Double>(layer) ÷ 6.0
         let expand: Double = spread * unit
         let alpha: Double = base/alpha * 0.12 * (1.0 - unit * 0.65)
         let x: Double = (rect\x as Double) - expand

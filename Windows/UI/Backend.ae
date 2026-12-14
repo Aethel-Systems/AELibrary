@@ -1,4 +1,4 @@
-﻿// -----------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // AELibrary/Windows/UI/Backend - AethUI Windows backend: the contract.
 //
 // This module is the ONLY place that defines UI/Backend/* (see
@@ -50,6 +50,10 @@ var UI/Backend/Text/On: Bool = true
 // Per-command trace for diagnosing a stalled frame: prints the kind before each
 // dispatch.  Off in normal runs.
 var UI/Backend/Trace: Bool = false
+// One-frame command dump (kind + rect + radius + alpha as raw words).  Used to
+// find a mis-sized command; off in normal runs.
+var UI/Backend/Dump: Bool = false
+var UI/Backend/Dump/Frame: UInt32 = 0
 var UI/Backend/Render/Device: UInt64 = 0
 var UI/Backend/Render/Immediate: UInt64 = 0
 var UI/Backend/Render/Dxgi/Device: UInt64 = 0
@@ -613,7 +617,7 @@ func UI/Backend/render/gradient(context: UInt64, command: ptr<UI/Command>,
     while index < slices {
         let step: Float32 = index as Float32
         let total: Float32 = (slices - 1) as Float32
-        let frac: Float32 = step 梅 total
+        let frac: Float32 = step ÷ total
         var shade: UI/Color
         shade\r = finish\r + (start\r - finish\r) * frac
         shade\g = finish\g + (start\g - finish\g) * frac
@@ -810,6 +814,118 @@ func UI/Backend/render/paint/round(context: UInt64, shape: ptr<AethUI/D2D/Round>
     AethUI/D2D/fill/round(context, shape, brush)
     AethUI/D2D/release(brush)
 }
+
+// A Line command stores its geometry with *endpoint* semantics: (f[2], f[3]) is
+// the start point, (f[4], f[5]) the end point, and f[7] the stroke width.  The
+// chart series and the title-bar checkmark both rely on this.  Reading the last
+// two fields as width/height turned every segment into a filled box, so a
+// one-pixel baseline covered its whole plot.
+//
+// Only filled bars are available: a horizontal run is one rectangle, a vertical
+// run one rectangle, and a diagonal is a run of short rectangles (one per device
+// pixel of x) because DrawLine takes its points by value in vector registers,
+// a shape this toolchain cannot express.
+func UI/Backend/render/line(context: UInt64, command: ptr<UI/Command>,
+                            tone: ptr<UI/Color>) : Void {
+    if context == 0 || command == nil || tone == nil {
+        return
+    }
+    if tone\a <= 0.0 {
+        return
+    }
+    let f: ptr<Float32> = cast<ptr<Float32>>(command)
+    let x1: Float32 = f[2]
+    let y1: Float32 = f[3]
+    let x2: Float32 = f[4]
+    let y2: Float32 = f[5]
+    var stroke: Float32 = f[7]
+    if stroke < 1.0 {
+        stroke = 1.0
+    }
+    if stroke > 2.0 {
+        stroke = 2.0
+    }
+    var ink: AethUI/D2D/Color
+    AethUI/D2D/color(&ink, tone)
+    var brush: UInt64 = 0
+    if !AethUI/D2D/brush/solid(context, &ink, &brush) {
+        return
+    }
+    var dx: Float32 = x2 - x1
+    var dy: Float32 = y2 - y1
+    if dx < 0.0 {
+        dx = 0.0 - dx
+    }
+    if dy < 0.0 {
+        dy = 0.0 - dy
+    }
+    var bar: AethUI/D2D/Rect
+    if UI/Backend/Trace {
+        print("line dx", (dx * 10.0) as UInt64, "dy", (dy * 10.0) as UInt64)
+    }
+    if dy <= 0.5 {
+        bar\left = x1
+        bar\top = y1
+        bar\right = x2
+        bar\bottom = y1 + stroke
+        if bar\right < bar\left {
+            let swap: Float32 = bar\left
+            bar\left = bar\right
+            bar\right = swap
+        }
+        AethUI/D2D/fill/rect(context, &bar, brush)
+    } else if dx <= 0.5 {
+        bar\left = x1
+        bar\top = y1
+        bar\right = x1 + stroke
+        bar\bottom = y2
+        if bar\bottom < bar\top {
+            let swap: Float32 = bar\top
+            bar\top = bar\bottom
+            bar\bottom = swap
+        }
+        AethUI/D2D/fill/rect(context, &bar, brush)
+    } else {
+        var steps: UInt32 = dx as UInt32
+        if steps < 1 {
+            steps = 1
+        }
+        if steps > 96 {
+            steps = 96
+        }
+        if UI/Backend/Trace {
+            print("line steps", steps as UInt64)
+        }
+        var index: UInt32 = 0
+        while index < steps {
+            let t0: Float32 = (index as Float32) ÷ (steps as Float32)
+            let t1: Float32 = ((index + 1) as Float32) ÷ (steps as Float32)
+            let xa: Float32 = x1 + (x2 - x1) * t0
+            let xb: Float32 = x1 + (x2 - x1) * t1
+            let ya: Float32 = y1 + (y2 - y1) * t0
+            let yb: Float32 = y1 + (y2 - y1) * t1
+            var seg: AethUI/D2D/Rect
+            seg\left = xa
+            seg\right = xb
+            if seg\right < seg\left {
+                seg\left = xb
+                seg\right = xa
+            }
+            seg\right = seg\right + 0.75
+            seg\top = ya
+            seg\bottom = yb
+            if seg\bottom < seg\top {
+                seg\top = yb
+                seg\bottom = ya
+            }
+            seg\bottom = seg\bottom + stroke
+            AethUI/D2D/fill/rect(context, &seg, brush)
+            index = index + 1
+        }
+    }
+    AethUI/D2D/release(brush)
+}
+
 func UI/Backend/render/command(context: UInt64, command: ptr<UI/Command>) : Void {
     let kind: UInt32 = command\kind
     if UI/Backend/Trace {
@@ -850,24 +966,8 @@ func UI/Backend/render/command(context: UInt64, command: ptr<UI/Command>) : Void
         return
     }
     if kind == UI/Cmd/Line {
-        // A line is a filled bar.  The geometry is built inline from the command
-        // rect: routing it through AethUI/D2D/line would carry five inline
-        // Floats through one helper call, and this toolchain drops trailing
-        // arguments in that shape - a garbage rect then makes D2D rasterise an
-        // enormous area and the frame looks hung.
-        var bar: AethUI/D2D/Rect
-        bar\left = command\rect\x
-        bar\top = command\rect\y
-        bar\right = command\rect\x + command\rect\w
-        bar\bottom = command\rect\y + command\rect\h
-        if bar\right <= bar\left {
-            bar\right = bar\left + 1.0
-        }
-        if bar\bottom <= bar\top {
-            bar\bottom = bar\top + 1.0
-        }
         UI/Backend/render/ink/one(command, &tone)
-        UI/Backend/render/paint(context, &bar, &tone)
+        UI/Backend/render/line(context, command, &tone)
         return
     }
     if kind == UI/Cmd/Shadow {
@@ -929,6 +1029,7 @@ func UI/Backend/begin(clear: ptr<UI/Color>, translucent: Bool) : Bool {
     if !UI/Backend/render/start() {
         return false
     }
+    UI/Backend/Dump/Frame = UI/Backend/Dump/Frame + 1
     if !UI/Backend/render/resize() {
         UI/Backend/Render/Status = 1
         return false
@@ -986,6 +1087,13 @@ func UI/Backend/submit(commands: ptr<UI/Command>, count: UInt32) : Bool {
         let base: UInt64 = cast<UInt64>(commands)
         let at: UInt64 = base + (index as UInt64) * 108
         let command: ptr<UI/Command> = cast<ptr<UI/Command>>(at)
+        if UI/Backend/Dump && UI/Backend/Dump/Frame == 1 {
+            // Raw 32-bit words: kind, rect x/y/w/h, radius, alpha.  Integers only
+            // (the runtime's float formatter can spin on hostile values).
+            let u: ptr<UInt32> = cast<ptr<UInt32>>(command)
+            print("c", index as UInt64, u[0] as UInt64, u[2] as UInt64, u[3] as UInt64,
+                  u[4] as UInt64, u[5] as UInt64, u[6] as UInt64, u[11] as UInt64)
+        }
         // Text is dispatched from here, not through render/command: DWrite's
         // CreateTextFormat blocks in a font-cache LPC reply when the call is
         // made from inside that dispatcher frame (same arguments, same frame
@@ -1099,8 +1207,8 @@ func UI/Backend/measure/gdi(text: ptr<UInt8>, length: UInt32, style: ptr<UI/Text
     }
     let extent/w: Float32 = extent\cx as Float32
     let extent/h: Float32 = extent\cy as Float32
-    width[0] = extent/w 梅 display
-    height[0] = extent/h 梅 display
+    width[0] = extent/w ÷ display
+    height[0] = extent/h ÷ display
     return true
 }
 

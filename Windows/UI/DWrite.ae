@@ -31,12 +31,14 @@ let AethUI/DWrite/Weight/Semi/Bold: UInt32 = 600
 let AethUI/DWrite/Style/Normal: UInt32 = 0
 let AethUI/DWrite/Style/Italic: UInt32 = 2
 let AethUI/DWrite/Stretch/Normal: UInt32 = 5
+// DWRITE_TEXT_ALIGNMENT: Leading = 0, Trailing = 1, Center = 2.
 let AethUI/DWrite/Align/Leading: UInt32 = 0
-let AethUI/DWrite/Align/Center: UInt32 = 1
-let AethUI/DWrite/Align/Trailing: UInt32 = 2
+let AethUI/DWrite/Align/Trailing: UInt32 = 1
+let AethUI/DWrite/Align/Center: UInt32 = 2
+// DWRITE_PARAGRAPH_ALIGNMENT: Near = 0, Far = 1, Center = 2.
 let AethUI/DWrite/Paragraph/Near: UInt32 = 0
-let AethUI/DWrite/Paragraph/Center: UInt32 = 1
-let AethUI/DWrite/Paragraph/Far: UInt32 = 2
+let AethUI/DWrite/Paragraph/Far: UInt32 = 1
+let AethUI/DWrite/Paragraph/Center: UInt32 = 2
 let AethUI/DWrite/Wrap/Wrap: UInt32 = 0
 let AethUI/DWrite/Wrap/No: UInt32 = 1
 
@@ -154,7 +156,7 @@ func AethUI/DWrite/format/align(format: UInt64, align: UInt32, wrap: UInt32) : V
         paragraph = AethUI/DWrite/Paragraph/Center
     } else if align == UI/Text/Align/Right {
         align = AethUI/DWrite/Align/Trailing
-        paragraph = AethUI/DWrite/Paragraph/Far
+        paragraph = AethUI/DWrite/Paragraph/Center
     } else {
         align = AethUI/DWrite/Align/Leading
     }

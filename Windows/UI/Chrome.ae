@@ -223,11 +223,16 @@ func AethUI/Chrome/button/draw(context: UInt64, typesetter: UInt64,
     var glyph: [2]UInt16
     glyph[0] = button\glyph as UInt16
     glyph[1] = 0
+    // The glyph box is the button box itself: ID2D1RenderTarget::DrawText
+    // places the line layout at the box top and the icon font's own metrics
+    // centre the mark inside it.  The old +7.0 DIP nudge (tuned before the
+    // button box was centred in the 40-DIP strip) pushed every glyph ~7 DIP
+    // below the caption's vertical centre.
     var box: AethUI/D2D/Rect
     box\left = button\box\left
-    box\top = button\box\top + 7.0
+    box\top = button\box\top
     box\right = button\box\right
-    box\bottom = button\box\bottom + 7.0
+    box\bottom = button\box\bottom
 
     var ink: AethUI/D2D/Color
     if button\danger != 0 && button\hot != 0 {

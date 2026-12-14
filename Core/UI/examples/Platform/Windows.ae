@@ -9,8 +9,10 @@
 //   Host/prepare()  hide the console window until the compiler grows a /gui
 //                   option (GetConsoleWindow + ShowWindow(SW_HIDE));
 //   Host/raise()    lift the real backend window above the desktop for
-//                   interactive runs and screenshots (SetWindowPos HWND_TOPMOST,
-//                   SetForegroundWindow);
+//                   interactive runs and screenshots (SetWindowPos HWND_TOP,
+//                   SetForegroundWindow).  HWND_TOP raises the window to the
+//                   top of the normal band instead of the topmost band, so
+//                   other windows can still cover it afterwards.
 //   Host/alloc()    zero-filled process-heap storage for the app's node pool and
 //                   command list (PE globals are too small for either);
 //   Host/millis()   monotonic wall clock for animation, demo pacing and the fps
@@ -50,7 +52,7 @@ func Host/raise() : Void {
     }
     let flags: UInt32 = Win32/Gui/SWP/NOMOVE | Win32/Gui/SWP/NOSIZE |
                         Win32/Gui/SWP/SHOWWINDOW
-    Win32/Gui/window/position(hwnd, Win32/Gui/HWND/TOPMOST, 0, 0, 0, 0, flags)
+    Win32/Gui/window/position(hwnd, Win32/Gui/HWND/TOP, 0, 0, 0, 0, flags)
     Win32/Gui/window/foreground(hwnd)
 }
 

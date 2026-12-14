@@ -38,6 +38,65 @@ func AethUI/Window/class/name() : ptr<UInt8> {
     return cast<ptr<UInt8>>("AethUI/Backend/Window")
 }
 
+// ---------------------------------------------------------------------------
+// Effective scale.
+//
+// Core asks for a window in logical pixels (DIP).  The window is created at
+// requested * effective device pixels, where `effective` is the native display
+// scale limited so the requested logical window fits the work area:
+//
+//   effective = min(native, (workW - 40) / wantW, (workH - 80) / wantH)
+//
+// clamped to at least 0.75.  On a normal HiDPI display the window fits and
+// effective stays at the native scale; on a small screen at 200% (where a
+// 1280x820 window would be 2560x1640 device pixels) it drops to about 1.0, so
+// the whole window is visible.  Session/Density carries this value, which is
+// exactly what UI/Backend/scale() reports to Core, so layout stays in the
+// requested logical size while painting and input use the capped scale.
+// ---------------------------------------------------------------------------
+
+var AethUI/Window/Requested/Width: Int32 = 0
+var AethUI/Window/Requested/Height: Int32 = 0
+
+let AethUI/Window/SPI/GET/WORK/AREA: UInt32 = 0x0030
+let AethUI/Window/Scale/Min: Float32 = 0.75
+let AethUI/Window/Scale/Max: Float32 = 4.0
+
+@link(dll: "user32", symbol: "SystemParametersInfoW")
+extern func AethUI/Window/SystemParametersInfo(action: UInt32, param: UInt32,
+                                               out: ptr<Win32/Gui/Rect>,
+                                               update: UInt32) : Int32
+
+func AethUI/Window/scale/cap(native: Float32) : Float32 {
+    var scale: Float32 = native
+    var work: Win32/Gui/Rect
+    if AethUI/Window/SystemParametersInfo(AethUI/Window/SPI/GET/WORK/AREA, 0, &work, 0) != 0 {
+        let work/w: Float32 = (work\right - work\left) as Float32
+        let work/h: Float32 = (work\bottom - work\top) as Float32
+        if AethUI/Window/Requested/Width > 0 {
+            let want/w: Float32 = AethUI/Window/Requested/Width as Float32
+            let fit: Float32 = (work/w - 40.0) ÷ want/w
+            if fit < scale {
+                scale = fit
+            }
+        }
+        if AethUI/Window/Requested/Height > 0 {
+            let want/h: Float32 = AethUI/Window/Requested/Height as Float32
+            let fit: Float32 = (work/h - 80.0) ÷ want/h
+            if fit < scale {
+                scale = fit
+            }
+        }
+    }
+    if scale < AethUI/Window/Scale/Min {
+        scale = AethUI/Window/Scale/Min
+    }
+    if scale > AethUI/Window/Scale/Max {
+        scale = AethUI/Window/Scale/Max
+    }
+    return scale
+}
+
 // Windows keeps the class-name pointer of a WNDCLASSEXW registration, so the
 // UTF-16 form lives in the process-lifetime block selected by AethUI/Abi/boot.
 func AethUI/Window/class/wide() : ptr<UInt16> {
@@ -316,16 +375,21 @@ func AethUI/Window/wndproc(hwnd: UInt64, msg: UInt32, wp: UInt64, lp: Int64) : I
     if msg == Win32/Gui/WM/DPICHANGED {
         let next/dpi: UInt32 = (wp as UInt32) & 0xFFFF
         if next/dpi != 0 {
-            AethUI/Abi/Session/Dpi = next/dpi
             let units: Float32 = next/dpi as Float32
-            AethUI/Abi/Session/Density = units ÷ 96.0
+            var density: Float32 = units ÷ 96.0
+            density = AethUI/Window/scale/cap(density)
+            AethUI/Abi/Session/Dpi = (density * 96.0) as UInt32
+            AethUI/Abi/Session/Density = density
         }
         if lp != 0 {
             let suggested: ptr<Win32/Gui/Rect> = cast<ptr<Win32/Gui/Rect>>(lp)
             let flags: UInt32 = Win32/Gui/SWP/NOZORDER | Win32/Gui/SWP/NOACTIVATE
+            // Keep the requested logical size; the capped scale decides how many
+            // device pixels that is.
+            let px: Int32 = AethUI/Abi/pixels(AethUI/Window/Requested/Width)
+            let py: Int32 = AethUI/Abi/pixels(AethUI/Window/Requested/Height)
             Win32/Gui/window/position(hwnd, 0, suggested\left, suggested\top,
-                                      suggested\right - suggested\left,
-                                      suggested\bottom - suggested\top, flags)
+                                      px, py, flags)
         }
         AethUI/Window/measure/client(hwnd)
         AethUI/Window/backdrop()
@@ -458,6 +522,8 @@ func AethUI/Window/create(title: ptr<UInt8>, width: Int32, height: Int32) : Bool
     if width <= 0 || height <= 0 {
         return false
     }
+    AethUI/Window/Requested/Width = width
+    AethUI/Window/Requested/Height = height
     Win32/Gui/dpi/set/awareness(Win32/Gui/DPI/PER/MONITOR/V2)
     if !AethUI/Window/class/register() {
         return false
@@ -490,9 +556,13 @@ func AethUI/Window/create(title: ptr<UInt8>, width: Int32, height: Int32) : Bool
     if dpi == 0 {
         dpi = 96
     }
-    AethUI/Abi/Session/Dpi = dpi
+    // Native scale, then capped so the requested logical window fits the work
+    // area (see AethUI/Window/scale/cap).
     let units: Float32 = dpi as Float32
-    AethUI/Abi/Session/Density = units ÷ 96.0
+    var density: Float32 = units ÷ 96.0
+    density = AethUI/Window/scale/cap(density)
+    AethUI/Abi/Session/Dpi = (density * 96.0) as UInt32
+    AethUI/Abi/Session/Density = density
 
     let px: Int32 = AethUI/Abi/pixels(width)
     let py: Int32 = AethUI/Abi/pixels(height)

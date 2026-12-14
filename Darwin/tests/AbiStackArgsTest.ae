@@ -1,0 +1,56 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Darwin/tests/AbiStackArgsTest - the internal AArch64 call
+// convention's stack arguments.
+//
+// The internal convention carries one 8-byte register per argument for the
+// first eight and one 16-byte caller stack slot per argument beyond that; the
+// callee materialises parameter k (k >= 8) from [FP + 16 + (k - 8) * 16].
+// `mc_emit_mov_acc_arg` used to answer zero for k >= 8, so the ninth argument
+// arrived as 0 - which is how Darwin/UI/Ct/Draw lost its `h` box height and
+// every centred run (buttons, the window title) stuck to the top of its rect.
+// -----------------------------------------------------------------------------
+
+// Nine arguments, the Ct/Draw shape: five integer-class then four Double.
+func Stack/Nine(arg0: ptr<UInt8>, arg1: UInt64, arg2: Double, arg3: Double,
+                arg4: Double, arg5: Double, arg6: Double, arg7: Double,
+                arg8: Double) : Double {
+    return arg2 + arg3 + arg4 + arg5 + arg6 + arg7 + arg8
+}
+
+// Twelve arguments: parameters 8..11 all travel on the stack.
+func Stack/Twelve(arg0: Double, arg1: Double, arg2: Double, arg3: Double,
+                  arg4: Double, arg5: Double, arg6: Double, arg7: Double,
+                  arg8: Double, arg9: Double, arg10: Double,
+                  arg11: Double) : Double {
+    return arg8 + arg9 + arg10 + arg11
+}
+
+@entry
+func app/start() : Int32 {
+    var failures: Int32 = 0
+
+    let nine: ptr<UInt8> = cast<ptr<UInt8>>("x")
+    let sum9: Double = Stack/Nine(nine, 7, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)
+    if sum9 != 28.0 {
+        print("FAIL Stack/Nine arg8", sum9, "want 28")
+        failures = failures + 1
+    } else {
+        print("ok Stack/Nine ninth argument", sum9)
+    }
+
+    let sum12: Double = Stack/Twelve(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+                                     9.0, 10.0, 11.0, 12.0)
+    if sum12 != 42.0 {
+        print("FAIL Stack/Twelve stacked arguments", sum12, "want 42")
+        failures = failures + 1
+    } else {
+        print("ok Stack/Twelve stacked arguments", sum12)
+    }
+
+    if failures == 0 {
+        print("RESULT PASS")
+        return 0
+    }
+    print("RESULT FAIL", failures)
+    return 1
+}

@@ -700,6 +700,13 @@ func G/sidebar(s: ptr<G/State>, shell: Int32) : Void {
            UI/Theme/Role/Text, true, 0.0, UI/Text/Align/Left)
     G/text(s, brand/col, cast<ptr<UInt8>>("Aethelium gallery"), 11.0, 400, G/font/text(),
            UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+    // The two brand lines are shorter than the 40-DIP column (Core Text line
+    // boxes are tighter than DirectWrite's), so a top-aligned flow left the
+    // block hugging the column's top edge and visibly above the logo.  Centre
+    // the lines inside the column and the column inside the 48-DIP row so the
+    // block sits at the logo's vertical centre on every platform.
+    UI/Node/set/justify(G/node(s, brand/col), UI/Node/Justify/Center)
+    G/center(s, brand/col)
 
     G/spacer(s, side, 12.0)
     G/text(s, side, cast<ptr<UInt8>>("NAVIGATION"), 10.0, 600, G/font/text(),
